@@ -48,7 +48,7 @@ Verification status (2026-12-26 PT, commit `b9e8e40`):
 - `node benchmarks/bench_v3.mjs`: exit `0`; `profile_schemas` `21,794 B` -> `2,836 B` (`87%` cut); `concurrent_reads` `8/8 ok` in `44.7 ms`; `daemon_ipc` `0.037 ms` p50 (`0.03 ms` min, 39 pings); `journal_fold` 200 events in `53.64 ms`; `chrome_tabs_osa` warm `166.6 ms` vs subprocess `265.57 ms` (`1.59x`).
 - `make install`: installed v3.2.0 to `~/.gemini/config/plugins/computer-use/bin/agy-cu`; `--cli status` reports `ok: true, version: "3.2.0", ax: true, ax_reach: "all", screen_recording: true, tier: "ax+vision+capture"`.
 - Hygiene: `pgrep -fl "grip-helper"` = `none`; `~/.cache/agy-cu/approvals.json` = `clean`.
-- Backup zip: PENDING (recorded after debrief commit).
+- Backup zip: `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261226-0955-1e4a650.zip` (`1746 KB`, `68 files`, `HEAD 1e4a650`, `--no-drive`).
 
 ## Known limits
 
