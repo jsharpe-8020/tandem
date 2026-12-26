@@ -104,6 +104,14 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
 - **Unit Test Suite (`agy-cu-tests`):** **504/504 native checks pass, 0 failed** (`make test`).
 
+### What's New in v3.2.0 (OnlyTerp-Inspired Resilience & Verification Controls)
+
+- **macOS 27.3+ per-app Accessibility TCC detection (`ax_reach`):** Dynamically resolves `kAXTrustedCheckOptionTargetBundleIdentifier` / `kAXTrustedCheckTargetAllApplications` via `dlsym` to distinguish `none` / `some` / `all` in `cu_status` and fail closed with exact remediation when scoping an unpermitted app.
+- **Out-of-process stuck-key crash reaper (`--grip-helper`):** Live sessions stream held synthetic keys/buttons over an `F_DUPFD_CLOEXEC` pipe to a self-re-exec helper ignoring `SIGINT`/`SIGTERM`/`SIGHUP`; if the parent crashes or is `SIGKILL`'d, pipe EOF immediately posts LIFO release events.
+- **Context-aware destructive gates, key aliases, vault precision & URL exfiltration guard:** Normalizes disguised key aliases (`fwd_del`, `bksp`, `del`), separates anywhere vs. first-word commit verbs (`Post` vs. `"Like Priya's post"`, `Order` vs. `"Order by date"`), evaluates generic confirmation buttons (`OK`, `Yes`, `Continue`, `Next`) against surrounding dialog text, allows public password-manager marketing pages while catching self-hosted vaults, and blocks `cu_chrome` navigation URLs smuggling screen-visible secrets (plain, reversed, base64, hex).
+- **Zero-token post-click `outcome` diffs:** Every mutation reports `outcome` (`changed` | `no_op` | `toggled` | `alert_or_error` | `redirected_sensitive`) with inline `new_alerts`, toggle transitions (`target_before`/`target_after`), and `url_warning` before burning another observe turn.
+- **ScreenCaptureKit dirty-rect crop mode (`dirty_crops: true`):** Reads `SCStreamFrameInfo.dirtyRects` on warm `SCStream` frames, filters `< 400 px^2` noise, merges/pads regions, and crops to changed regions when union area `< 50%` of the frame.
+
 ### What's New in v3.1.0 (5 NOCA-Inspired Out-of-Model Controls)
 
 - **Pre-click occlusion & state/DOM hash binding:** `CGEvent` clicks and drags call `topmostWindowAtPoint` before dispatch and fail closed with `WINDOW_OCCLUDED` when another window slides over the target. Native mutations accept `expected_state_hash`; Chrome `eval`/`upload_file` accept `expected_dom_hash` (computed in-page via FNV-1a 64-bit, excluding password values) and fail closed with `STATE_MISMATCH` on drift.

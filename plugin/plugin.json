@@ -1,5 +1,5 @@
 {
   "name": "computer-use",
-  "version": "3.1.0",
-  "description": "Native macOS Computer Use MCP server v3.1 (5 NOCA-inspired out-of-model controls: pre-click occlusion & state/DOM hash binding, single-use exact-call approvals, retained AX progressive reads with 4-state availability, idempotency keys & tri-state dispatch reporting, declarative cu_chrome expect receipts; plus OSAKit/CDP Chrome bridge, resident daemon, --profile minimal, StuckDetector, SessionJournal reaper, JavaScriptCore cu_script, and cu_run micro-VM)."
+  "version": "3.2.0",
+  "description": "Native macOS Computer Use MCP server v3.2 (OnlyTerp-inspired resilience & verification controls: per-app Accessibility TCC reach detection, out-of-process Grip stuck-key crash reaper, context-aware generic buttons + key aliases + URL secret-exfiltration guard, zero-token post-click outcome diffs, ScreenCaptureKit dirty-rect crop mode; plus all v3.1 NOCA controls, OSAKit/CDP Chrome bridge, resident daemon, --profile minimal, StuckDetector, SessionJournal reaper, JavaScriptCore cu_script, and cu_run micro-VM)."
 }

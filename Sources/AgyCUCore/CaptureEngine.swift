@@ -38,6 +38,7 @@ public struct CaptureResult {
     public let cgImage: CGImage
     public let redactedSecretCount: Int
     public let captureSource: String
+    public let dirtyRegions: [ImageRect]
 
     public init(
         imageId: String,
@@ -49,7 +50,8 @@ public struct CaptureResult {
         transform: ImageTransform,
         cgImage: CGImage,
         redactedSecretCount: Int,
-        captureSource: String = "cold_sck"
+        captureSource: String = "cold_sck",
+        dirtyRegions: [ImageRect] = []
     ) {
         self.imageId = imageId
         self.imagePath = imagePath
@@ -61,6 +63,7 @@ public struct CaptureResult {
         self.cgImage = cgImage
         self.redactedSecretCount = redactedSecretCount
         self.captureSource = captureSource
+        self.dirtyRegions = dirtyRegions
     }
 }
 
@@ -69,11 +72,13 @@ public struct WarmFrameMetadata: Sendable {
     public let windowId: CGWindowID
     public let windowFrame: GlobalRect
     public let capturedAt: CFAbsoluteTime
+    public let dirtyRects: [ImageRect]
 
-    public init(windowId: CGWindowID, windowFrame: GlobalRect, capturedAt: CFAbsoluteTime) {
+    public init(windowId: CGWindowID, windowFrame: GlobalRect, capturedAt: CFAbsoluteTime, dirtyRects: [ImageRect] = []) {
         self.windowId = windowId
         self.windowFrame = windowFrame
         self.capturedAt = capturedAt
+        self.dirtyRects = dirtyRects
     }
 
     /// Returns true strictly when the warm frame matches `windowId`, is within `maxAgeSec`,
@@ -126,7 +131,7 @@ private final class WarmFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate,
         windowFrame: GlobalRect,
         lastMutationTime: CFAbsoluteTime,
         maxAgeSec: CFAbsoluteTime = 0.150
-    ) -> (image: CGImage, frame: GlobalRect)? {
+    ) -> (image: CGImage, frame: GlobalRect, dirtyRects: [ImageRect])? {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
         guard let meta = metadata,
@@ -141,12 +146,13 @@ private final class WarmFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate,
             lock.unlock()
             return nil
         }
+        let dirty = meta.dirtyRects
         lock.unlock()
 
         var cgOut: CGImage?
         let status = VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cgOut)
         guard status == noErr, let img = cgOut else { return nil }
-        return (img, meta.windowFrame)
+        return (img, meta.windowFrame, dirty)
     }
 
     func stop() -> SCStream? {
@@ -165,6 +171,17 @@ private final class WarmFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate,
               let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
+        var dirty: [ImageRect] = []
+        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[String: Any]],
+           let first = rawAttachments.first,
+           let rectDicts = first[SCStreamFrameInfo.dirtyRects.rawValue] as? [CFDictionary] {
+            dirty.reserveCapacity(rectDicts.count)
+            for dict in rectDicts {
+                if let r = CGRect(dictionaryRepresentation: dict), r.width > 0, r.height > 0 {
+                    dirty.append(ImageRect(x: Double(r.origin.x), y: Double(r.origin.y), width: Double(r.size.width), height: Double(r.size.height)))
+                }
+            }
+        }
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
         guard self.stream === stream, let wid = activeWindowId else {
@@ -172,7 +189,7 @@ private final class WarmFrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate,
             return
         }
         self.pixelBuffer = pb
-        self.metadata = WarmFrameMetadata(windowId: wid, windowFrame: activeFrame, capturedAt: now)
+        self.metadata = WarmFrameMetadata(windowId: wid, windowFrame: activeFrame, capturedAt: now, dirtyRects: dirty)
         lock.unlock()
     }
 
@@ -285,6 +302,56 @@ public final class CaptureEngine {
         }
     }
 
+    /// Merge, pad, noise-filter, and clamp ScreenCaptureKit dirty rectangles (adapted from OnlyTerp/gpuview).
+    public static func mergeDirtyRects(
+        _ rects: [ImageRect],
+        bounds: ImageRect,
+        minAreaPx: Double = 400,
+        padPx: Double = 12,
+        mergeGapPx: Double = 24,
+        maxRegions: Int = 6
+    ) -> [ImageRect] {
+        guard bounds.width > 0, bounds.height > 0 else { return [] }
+        var filtered: [ImageRect] = []
+        for r in rects {
+            guard r.width > 0, r.height > 0, (r.width * r.height) >= minAreaPx else { continue }
+            let x1 = max(bounds.x, r.x - padPx)
+            let y1 = max(bounds.y, r.y - padPx)
+            let x2 = min(bounds.maxX, r.maxX + padPx)
+            let y2 = min(bounds.maxY, r.maxY + padPx)
+            if x2 > x1 && y2 > y1 {
+                filtered.append(ImageRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1))
+            }
+        }
+        var changed = true
+        while changed && filtered.count > 1 {
+            changed = false
+            outer: for i in 0..<filtered.count {
+                for j in (i + 1)..<filtered.count {
+                    let a = filtered[i]
+                    let b = filtered[j]
+                    let near = !(a.maxX + mergeGapPx < b.x || b.maxX + mergeGapPx < a.x ||
+                                 a.maxY + mergeGapPx < b.y || b.maxY + mergeGapPx < a.y)
+                    if near {
+                        let ux1 = min(a.x, b.x)
+                        let uy1 = min(a.y, b.y)
+                        let ux2 = max(a.maxX, b.maxX)
+                        let uy2 = max(a.maxY, b.maxY)
+                        filtered[i] = ImageRect(x: ux1, y: uy1, width: ux2 - ux1, height: uy2 - uy1)
+                        filtered.remove(at: j)
+                        changed = true
+                        break outer
+                    }
+                }
+            }
+        }
+        filtered.sort { ($0.width * $0.height) > ($1.width * $1.height) }
+        if filtered.count > maxRegions {
+            filtered = Array(filtered.prefix(maxRegions))
+        }
+        return filtered
+    }
+
     /// Capture the target window (or an ROI within it), redact secret rects, resize to `maxEdge`, optionally draw grid, and save/encode.
     public func captureWindow(
         windowId: CGWindowID,
@@ -296,7 +363,8 @@ public final class CaptureEngine {
         quality: Double = 0.82,
         grid: Bool = false,
         secretRects: [GlobalRect] = [],
-        lastMutationTime: CFAbsoluteTime = 0
+        lastMutationTime: CFAbsoluteTime = 0,
+        dirtyCrops: Bool = false
     ) async throws -> CaptureResult {
         guard hasScreenRecordingPermission() else {
             throw CUError(
@@ -320,6 +388,7 @@ public final class CaptureEngine {
         let fullCG: CGImage
         let effectiveWindowFrame: GlobalRect
         let captureSource: String
+        var rawDirtyRects: [ImageRect] = []
 
         if windowFrame.width > 0, windowFrame.height > 0,
            let warm = warmBuffer.latestReusableImage(
@@ -330,6 +399,7 @@ public final class CaptureEngine {
            ) {
             fullCG = warm.image
             effectiveWindowFrame = warm.frame
+            rawDirtyRects = warm.dirtyRects
             captureSource = "warm_stream"
         } else {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -357,11 +427,33 @@ public final class CaptureEngine {
             ensureWarmStream(for: scWindow, frame: effectiveWindowFrame)
         }
 
+        let fullBounds = ImageRect(x: 0, y: 0, width: Double(fullCG.width), height: Double(fullCG.height))
+        let mergedDirty = rawDirtyRects.isEmpty ? [] : CaptureEngine.mergeDirtyRects(rawDirtyRects, bounds: fullBounds)
+        var effectiveROI = roiInWindow
+        if dirtyCrops && effectiveROI == nil && !mergedDirty.isEmpty && effectiveWindowFrame.width > 0 && effectiveWindowFrame.height > 0 {
+            let ux1 = mergedDirty.map(\.x).min() ?? 0
+            let uy1 = mergedDirty.map(\.y).min() ?? 0
+            let ux2 = mergedDirty.map(\.maxX).max() ?? 0
+            let uy2 = mergedDirty.map(\.maxY).max() ?? 0
+            let unionArea = (ux2 - ux1) * (uy2 - uy1)
+            let fullArea = fullBounds.width * fullBounds.height
+            if fullArea > 0 && unionArea > 0 && unionArea < (fullArea * 0.5) {
+                let pxPerPtX = Double(fullCG.width) / effectiveWindowFrame.width
+                let pxPerPtY = Double(fullCG.height) / effectiveWindowFrame.height
+                effectiveROI = WindowRect(
+                    x: ux1 / pxPerPtX,
+                    y: uy1 / pxPerPtY,
+                    width: (ux2 - ux1) / pxPerPtX,
+                    height: (uy2 - uy1) / pxPerPtY
+                )
+            }
+        }
+
         let fullWindowROI = WindowRect(x: 0, y: 0, width: effectiveWindowFrame.width, height: effectiveWindowFrame.height)
         let activeROI: WindowRect
         let croppedCG: CGImage
 
-        if let roi = roiInWindow, effectiveWindowFrame.width > 0, effectiveWindowFrame.height > 0 {
+        if let roi = effectiveROI, effectiveWindowFrame.width > 0, effectiveWindowFrame.height > 0 {
             let clampedX1 = max(0.0, min(effectiveWindowFrame.width, roi.x))
             let clampedY1 = max(0.0, min(effectiveWindowFrame.height, roi.y))
             let clampedX2 = max(0.0, min(effectiveWindowFrame.width, roi.maxX))
@@ -457,7 +549,8 @@ public final class CaptureEngine {
             transform: transform,
             cgImage: rendered.image,
             redactedSecretCount: rendered.redactedCount,
-            captureSource: captureSource
+            captureSource: captureSource,
+            dirtyRegions: mergedDirty
         )
     }
 

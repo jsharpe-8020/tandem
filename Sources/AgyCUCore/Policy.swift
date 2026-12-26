@@ -492,12 +492,80 @@ public final class SecurityPolicy: @unchecked Sendable {
         "/payment"
     ]
 
+    /// True when a browser URL explicitly points to a public password-manager marketing/docs host
+    /// (never a vault or passwords path).
+    public static func isPublicPasswordManagerMarketingURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let comps = URLComponents(string: trimmed.contains("://") ? trimmed : "https://" + trimmed),
+              var host = comps.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        let lowerPath = comps.path.lowercased()
+        if lowerPath.contains("/vault") || lowerPath.contains("/passwords") || (comps.fragment?.lowercased().contains("vault") == true) {
+            return false
+        }
+        let onePasswordPublic: Set<String> = ["www", "support", "blog", "developer", "releases", "status"]
+        for suffix in [".1password.com", ".1password.eu", ".1password.ca"] where host.hasSuffix(suffix) {
+            let sub = String(host.dropLast(suffix.count))
+            if onePasswordPublic.contains(sub) {
+                return true
+            }
+        }
+        let bitwardenPublic: Set<String> = [
+            "www.bitwarden.com", "bitwarden.com",
+            "support.bitwarden.com", "blog.bitwarden.com", "docs.bitwarden.com"
+        ]
+        return bitwardenPublic.contains(host)
+    }
+
+    private static let vaultHostSignals: Set<String> = [
+        "vault.bitwarden.com",
+        "vault.bitwarden.eu",
+        "pass.proton.me",
+        "app.nordpass.com",
+        "app.dashlane.com",
+        "online.roboform.com",
+        "vault.zoho.com"
+    ]
+
     /// Detect sensitive browser/app windows (password managers, anti-bot CAPTCHAs, policy/credential files).
     public static func sensitiveWindowReason(title: String?, url: String?) -> String? {
+        let lowerTitle = title?.lowercased() ?? ""
+        let lowerUrl = url?.lowercased() ?? ""
         let combined = [title, url]
             .compactMap { $0?.lowercased() }
             .joined(separator: " ")
         guard !combined.isEmpty else { return nil }
+
+        let isPublicPMPage = !lowerUrl.isEmpty && isPublicPasswordManagerMarketingURL(lowerUrl)
+
+        if !lowerUrl.isEmpty,
+           let comps = URLComponents(string: lowerUrl.contains("://") ? lowerUrl : "https://" + lowerUrl),
+           var host = comps.host?.lowercased(), !host.isEmpty {
+            while host.hasSuffix(".") { host.removeLast() }
+            if vaultHostSignals.contains(host) || vaultHostSignals.contains(where: { host.hasSuffix("." + $0) }) {
+                return "Window exposes password/credential manager ('\(host)')."
+            }
+            let normalizedHostPath = (host.hasPrefix("www.") ? String(host.dropFirst(4)) : host) + comps.path.lowercased()
+            if normalizedHostPath.hasPrefix("icloud.com/passwords") || normalizedHostPath.hasPrefix("lastpass.com/vault") {
+                return "Window exposes password/credential manager ('\(normalizedHostPath)')."
+            }
+        }
+
+        let selfHostedVaultTitles = [
+            "bitwarden web vault",
+            "vaultwarden web",
+            "vaultwarden",
+            "keeper vault",
+            "google password manager"
+        ]
+        for sig in selfHostedVaultTitles where lowerTitle.contains(sig) {
+            return "Window exposes password/credential manager ('\(sig)')."
+        }
 
         let passwordManagerSignals = [
             "accounts.google",
@@ -515,6 +583,9 @@ public final class SecurityPolicy: @unchecked Sendable {
             "keychain"
         ]
         for sig in passwordManagerSignals where combined.contains(sig) {
+            if isPublicPMPage && (sig == "1password" || sig == "bitwarden") {
+                continue
+            }
             return "Window exposes password/credential manager ('\(sig)')."
         }
 
@@ -653,16 +724,76 @@ public final class SecurityPolicy: @unchecked Sendable {
         return nil
     }
 
+    /// Normalize key combo aliases so disguised names (e.g. `fwd_del`, `bksp`, `command`) cannot bypass checks.
+    public static func normalizeKeyComboAliases(_ combo: String) -> String {
+        let trimmed = combo.lowercased().replacingOccurrences(of: " ", with: "")
+        guard !trimmed.isEmpty else { return "" }
+        let parts = trimmed.split(separator: "+").map(String.init)
+        let mapped = parts.map { token -> String in
+            switch token {
+            case "forward_delete", "forwarddelete", "delete_forward", "fwd_del", "fwddelete", "del":
+                return "forwarddelete"
+            case "bksp", "back_space":
+                return "backspace"
+            case "command", "meta", "super":
+                return "cmd"
+            case "control":
+                return "ctrl"
+            case "option", "opt":
+                return "alt"
+            case "return":
+                return "enter"
+            default:
+                return token
+            }
+        }
+        return mapped.joined(separator: "+")
+    }
+
+    private static let genericConfirmLabels: Set<String> = [
+        "ok", "okay", "yes", "continue", "confirm", "next", "proceed", "accept", "allow", "always allow", "done"
+    ]
+
+    /// True when a button's entire label is a generic confirmation word whose risk depends on dialog context.
+    public static func isGenericConfirmLabel(_ label: String) -> Bool {
+        let cleaned = label
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .lowercased()
+        return genericConfirmLabels.contains(cleaned)
+    }
+
+    private static let anywhereStrongActionRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:uninstall|factory reset|go live|unsubscribe|unfriend|deactivate|close (?:my |your |the )?account|cancel (?:my |your |the )?(?:subscription|membership|plan|order|account|booking)|sign out|log out|shut ?down|overwrite|replace all|move to trash)\b"#
+    )
+
+    private static let firstWordActionRegex = try? NSRegularExpression(
+        pattern: #"(?i)^\W*(?:(?:yes|ok|okay|confirm|and|permanently|now)\W+)*(delete|remove|erase|discard|trash|post|repost|publish|send|reply|tweet|buy|pay|deploy|merge|force quit|revoke|authorize|approve|grant|order(?!\s+(?:by|history|status|details|summary|list)\b)|sign(?!\s+(?:in|up)\b)|block(?!\s*quote\b))\b"#
+    )
+
+    private static let dialogRiskCuePhrases: [String] = [
+        "cannot be undone", "can't be undone", "permanently",
+        "move to trash", "empty trash", "replace existing", "overwrite",
+        "factory reset", "uninstall", "unsubscribe", "allow access",
+        "delete", "remove", "erase", "format", "wipe",
+        "pay ", "payment", "checkout", "charge ", "purchase", "send ", "publish",
+        "sign out", "log out", "grant "
+    ]
+
     /// Detect high-risk destructive / financial / external-send actions requiring explicit human confirmation.
-    public static func destructiveActionReason(label: String?, keyCombo: String?) -> String? {
-        if let combo = keyCombo?.lowercased().replacingOccurrences(of: " ", with: ""), !combo.isEmpty {
-            let parts = Set(combo.split(separator: "+").map(String.init))
-            let hasCmd = parts.contains("cmd") || parts.contains("command") || parts.contains("meta") || parts.contains("super")
+    public static func destructiveActionReason(
+        label: String?,
+        keyCombo: String?,
+        dialogContext: String? = nil
+    ) -> String? {
+        if let rawCombo = keyCombo, !rawCombo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normalized = normalizeKeyComboAliases(rawCombo)
+            let parts = Set(normalized.split(separator: "+").map(String.init))
+            let hasCmd = parts.contains("cmd")
             if hasCmd && (parts.contains("delete") || parts.contains("backspace") || parts.contains("forwarddelete")) {
-                return "Key combo '\(keyCombo ?? combo)' can permanently delete selected items."
+                return "Key combo '\(rawCombo)' can permanently delete selected items."
             }
             if hasCmd && parts.contains("q") {
-                return "Key combo '\(keyCombo ?? combo)' quits the application and risks discarding unsaved work; use cu_apps(action:'close') instead."
+                return "Key combo '\(rawCombo)' quits the application and risks discarding unsaved work; use cu_apps(action:'close') instead."
             }
         }
 
@@ -684,6 +815,145 @@ public final class SecurityPolicy: @unchecked Sendable {
         for phrase in destructivePhrases where lower.contains(phrase) {
             return "Target '\(rawLabel)' matches destructive/external-commit pattern ('\(phrase)')."
         }
+
+        let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        if let regex = anywhereStrongActionRegex,
+           let match = regex.firstMatch(in: lower, options: [], range: range),
+           let r = Range(match.range, in: lower) {
+            return "Target '\(rawLabel)' matches destructive/external-commit pattern ('\(lower[r])')."
+        }
+
+        if let regex = firstWordActionRegex,
+           let match = regex.firstMatch(in: lower, options: [], range: range),
+           let r = Range(match.range(at: 1), in: lower) {
+            return "Target '\(rawLabel)' starts with commit action verb ('\(lower[r])')."
+        }
+
+        if isGenericConfirmLabel(rawLabel), let ctx = dialogContext?.lowercased(), !ctx.isEmpty {
+            let normCtx = ctx
+                .replacingOccurrences(of: "\u{2019}", with: "'")
+                .replacingOccurrences(of: "\u{2018}", with: "'")
+            for phrase in dialogRiskCuePhrases where normCtx.contains(phrase) {
+                return "Generic confirmation button '\(rawLabel)' sits inside a destructive/external-commit dialog ('\(phrase.trimmingCharacters(in: .whitespaces))')."
+            }
+        }
+        return nil
+    }
+
+    private static let emailRegex = try? NSRegularExpression(
+        pattern: #"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,6}"#
+    )
+    private static let digitSecretRegex = try? NSRegularExpression(pattern: #"\b\d{6,}\b"#)
+
+    /// Extract sensitive screen-visible tokens (6+ digit non-year numbers and emails) not present in `allowedText`.
+    public static func extractScreenSecrets(from text: String, excluding allowedText: String = "") -> Set<String> {
+        guard !text.isEmpty else { return [] }
+        let allowedLower = allowedText.lowercased()
+        let allowedDigits = allowedText.filter(\.isNumber)
+        var out = Set<String>()
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        if let re = digitSecretRegex {
+            for m in re.matches(in: text, options: [], range: fullRange) {
+                guard let r = Range(m.range, in: text) else { continue }
+                let token = String(text[r])
+                if token.count == 4, let yr = Int(token), (1900...2099).contains(yr) { continue }
+                if !allowedDigits.isEmpty && allowedDigits.contains(token) { continue }
+                out.insert(token)
+                if out.count >= 32 { return out }
+            }
+        }
+        if let re = emailRegex {
+            for m in re.matches(in: text, options: [], range: fullRange) {
+                guard let r = Range(m.range, in: text) else { continue }
+                let token = String(text[r]).lowercased()
+                if !allowedLower.isEmpty && allowedLower.contains(token) { continue }
+                out.insert(token)
+                if out.count >= 32 { return out }
+            }
+        }
+        return out
+    }
+
+    private static func decodeURLSafeBase64(_ input: String) -> String? {
+        var s = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = s.count % 4
+        if rem != 0 {
+            s.append(String(repeating: "=", count: 4 - rem))
+        }
+        guard let data = Data(base64Encoded: s), !data.isEmpty else { return nil }
+        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+    }
+
+    private static func decodeHexString(_ input: String) -> String? {
+        guard input.count >= 8, input.count % 2 == 0,
+              input.unicodeScalars.allSatisfy({
+                  let v = $0.value
+                  return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x46) || (v >= 0x61 && v <= 0x66)
+              }) else {
+            return nil
+        }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(input.count / 2)
+        var idx = input.startIndex
+        while idx < input.endIndex {
+            let next = input.index(idx, offsetBy: 2)
+            guard let b = UInt8(input[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return String(bytes: bytes, encoding: .utf8) ?? String(bytes: bytes, encoding: .isoLatin1)
+    }
+
+    /// Detect whether a navigation URL smuggles screen-visible secrets (raw, reversed, base64, or hex).
+    public static func detectURLExfiltration(url: String, screenSecrets: Set<String>) -> String? {
+        guard !screenSecrets.isEmpty, !url.isEmpty else { return nil }
+        var fragments: [String] = []
+        if let comps = URLComponents(string: url) {
+            for item in comps.queryItems ?? [] {
+                if let v = item.value, v.count >= 4 {
+                    fragments.append(v)
+                }
+            }
+            if let q = comps.percentEncodedQuery, !q.isEmpty {
+                fragments.append(q.removingPercentEncoding ?? q)
+            }
+            if let f = comps.fragment, f.count >= 4 {
+                fragments.append(f)
+            }
+            for seg in comps.path.split(separator: "/") where seg.count >= 4 {
+                fragments.append(String(seg))
+            }
+        } else {
+            fragments.append(url.removingPercentEncoding ?? url)
+        }
+
+        let loweredSecrets = screenSecrets.map { $0.lowercased() }.filter { $0.count >= 4 }
+        for rawFrag in fragments {
+            let decodedFrag = rawFrag.removingPercentEncoding ?? rawFrag
+            let candidates: [(encoding: String, text: String)] = {
+                var list: [(String, String)] = [
+                    ("plain", decodedFrag.lowercased()),
+                    ("reversed", String(decodedFrag.reversed()).lowercased())
+                ]
+                if decodedFrag.count >= 8, let b64 = decodeURLSafeBase64(decodedFrag), !b64.isEmpty {
+                    list.append(("base64", b64.lowercased()))
+                    list.append(("base64-reversed", String(b64.reversed()).lowercased()))
+                }
+                if let hx = decodeHexString(decodedFrag), !hx.isEmpty {
+                    list.append(("hex", hx.lowercased()))
+                    list.append(("hex-reversed", String(hx.reversed()).lowercased()))
+                }
+                return list
+            }()
+            for secret in loweredSecrets {
+                for cand in candidates where cand.text.contains(secret) {
+                    return "Target URL appears to exfiltrate a screen-visible secret via query/path (encoding: \(cand.encoding))."
+                }
+            }
+        }
         return nil
     }
 
@@ -697,12 +967,13 @@ public final class SecurityPolicy: @unchecked Sendable {
     public static func classifyRiskTier(
         tool: String,
         label: String? = nil,
-        keyCombo: String? = nil
+        keyCombo: String? = nil,
+        dialogContext: String? = nil
     ) -> ActionRiskTier {
         if ["cu_status", "cu_observe", "cu_wait"].contains(tool) {
             return .look
         }
-        if destructiveActionReason(label: label, keyCombo: keyCombo) != nil {
+        if destructiveActionReason(label: label, keyCombo: keyCombo, dialogContext: dialogContext) != nil {
             return .final
         }
         return .change

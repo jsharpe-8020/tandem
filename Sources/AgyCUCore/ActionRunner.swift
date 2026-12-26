@@ -337,7 +337,8 @@ public final class ActionRunner {
                     let preferAX = step.preferAX ?? true
 
                     if let node = resolvedNode, let el = resolvedEl {
-                        if let destructive = SecurityPolicy.destructiveActionReason(label: node.bestLabel, keyCombo: nil) {
+                        let dialogCtx = AXEngine.dialogContextText(for: node, in: currentSnap)
+                        if let destructive = SecurityPolicy.destructiveActionReason(label: node.bestLabel, keyCombo: nil, dialogContext: dialogCtx) {
                             throw CUError(.confirmRequired, destructive, details: ["label": node.bestLabel])
                         }
                         targetSummary = "\(node.ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"

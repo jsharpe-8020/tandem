@@ -37,6 +37,13 @@ struct AgyCUEntrypoint {
             exit(0)
         }
 
+        // Out-of-process stuck-key/button crash reaper mode.
+        if args.contains("--grip-helper") {
+            let tag = flagValue(args, name: "--tag").flatMap(Int64.init) ?? 0x4147_5943_5500_0001
+            GripReaperClient.runHelperLoop(syntheticTag: tag)
+            exit(0)
+        }
+
         Task {
             await runAsyncMain(args: args)
         }

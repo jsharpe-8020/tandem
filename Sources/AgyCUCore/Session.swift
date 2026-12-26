@@ -196,6 +196,7 @@ public final class CUSession {
     private var lastSnapshotId: String?
     private var imageTransforms: [String: ImageTransform] = [:]
     private var sessionCapturePaths: [String] = []
+    private var recentScreenSecrets: Set<String> = []
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
     private var originalAXFlagsByPid: [pid_t: (enhanced: Bool, manual: Bool)] = [:]
@@ -206,7 +207,7 @@ public final class CUSession {
         policy: SecurityPolicy = SecurityPolicy(),
         ax: AXEngine = AXEngine(),
         capture: CaptureEngine = CaptureEngine(),
-        input: InputEngine = InputEngine(),
+        input: InputEngine? = nil,
         audit: AuditLogger = AuditLogger(),
         eventObserver: EventObserver = EventObserver(),
         planCache: PlanCache = PlanCache(filePath: PlanCache.defaultCachePath),
@@ -221,10 +222,11 @@ public final class CUSession {
         foregroundLockPath: String = ForegroundLock.defaultLockPath,
         startEventTap: Bool = true
     ) {
+        let resolvedInput = input ?? InputEngine(enableGripHelper: startEventTap)
         self.policy = policy
         self.ax = ax
         self.capture = capture
-        self.input = input
+        self.input = resolvedInput
         self.audit = audit
         self.eventObserver = eventObserver
         self.planCache = planCache
@@ -246,14 +248,14 @@ public final class CUSession {
         }
         self.runner = ActionRunner(
             ax: ax,
-            input: input,
+            input: resolvedInput,
             policy: policy,
             audit: audit,
             eventObserver: eventObserver,
             planCache: planCache
         )
         if startEventTap {
-            _ = input.watchdog.startTap()
+            _ = resolvedInput.watchdog.startTap()
             if ProcessInfo.processInfo.environment["AGY_CU_AUTO_REAP"] != "0" {
                 let cb = chromeBridge
                 DispatchQueue.global(qos: .background).async {
@@ -541,6 +543,7 @@ public final class CUSession {
         capture.stopWarmStream()
         eventObserver.stop()
         input.watchdog.stopTap()
+        input.shutdownGripHelper()
 
         onShutdownCleanupHook?()
 
@@ -962,6 +965,7 @@ public final class CUSession {
 
     private func handleStatus() throws -> ToolResponse {
         let axTrusted = ax.isTrusted()
+        let axReach = AXEngine.trustReach()
         let srGranted = capture.hasScreenRecordingPermission()
         let displays = DisplayGeometry.currentDisplays().map { $0.toDict() }
         let front = ax.frontmostAppInfo()
@@ -969,6 +973,8 @@ public final class CUSession {
         var remediation: [String] = []
         if !axTrusted {
             remediation.append("Enable Accessibility for your terminal host in System Settings -> Privacy & Security -> Accessibility.")
+        } else if axReach == .some {
+            remediation.append("macOS Accessibility permission covers some apps only; grant target apps in System Settings -> Privacy & Security -> Accessibility if scoping fails.")
         }
         if !srGranted {
             remediation.append("Screen Recording is off: AX-first mode works now, while pixel/OCR observation needs System Settings -> Privacy & Security -> Screen & System Audio Recording enabled for your terminal host.")
@@ -995,6 +1001,7 @@ public final class CUSession {
             "ok": true,
             "version": MCPServer.serverVersion,
             "ax": axTrusted,
+            "ax_reach": axReach.rawValue,
             "screen_recording": srGranted,
             "tier": srGranted ? "ax+vision+capture" : (axTrusted ? "ax_only" : "unavailable"),
             "displays": displays,
@@ -1312,6 +1319,7 @@ public final class CUSession {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(refreshed.windowId)])
         }
 
+        recordScreenSecrets(from: snap)
         lastSnapshot = snap
         lastSnapshotId = retainedSnapshots.store(snap)
         audit.record(tool: "cu_scope", windowId: refreshed.windowId, bundleId: refreshed.bundleId, ok: true, method: focus ? "scope+focus" : "scope", targetSummary: refreshed.title)
@@ -1506,6 +1514,7 @@ public final class CUSession {
         if let sensitive = SecurityPolicy.sensitiveWindowReason(title: snap.windowTitle, url: snap.urlHint) {
             throw CUError(.needsHuman, sensitive, details: ["window_id": Int(scope.descriptor.windowId)])
         }
+        recordScreenSecrets(from: snap)
         lastSnapshot = snap
         let snapId = retainedSnapshots.store(snap)
         lastSnapshotId = snapId
@@ -1578,6 +1587,7 @@ public final class CUSession {
             }
 
             let mutTime = stateLock.withLock { lastMutationTime }
+            let dirtyCrops = (args["dirty_crops"] as? Bool) ?? false
             let cap = try await capture.captureWindow(
                 windowId: scope.descriptor.windowId,
                 windowFrame: snap.windowFrame,
@@ -1587,14 +1597,15 @@ public final class CUSession {
                 format: format,
                 grid: grid,
                 secretRects: snap.secretRects,
-                lastMutationTime: mutTime
+                lastMutationTime: mutTime,
+                dirtyCrops: dirtyCrops
             )
             stateLock.withLock {
                 imageTransforms[cap.imageId] = cap.transform
                 sessionCapturePaths.append(cap.imagePath)
             }
 
-            payload["image"] = [
+            var imageDict: [String: Any] = [
                 "image_id": cap.imageId,
                 "image_path": cap.imagePath,
                 "mime_type": cap.mimeType,
@@ -1604,6 +1615,10 @@ public final class CUSession {
                 "pixel_secrets_redacted": cap.redactedSecretCount,
                 "transform": cap.transform.toMetadataDict()
             ]
+            if !cap.dirtyRegions.isEmpty {
+                imageDict["dirty_regions"] = cap.dirtyRegions.map { $0.toArray() }
+            }
+            payload["image"] = imageDict
 
             if mode == "ocr" || mode == "both" {
                 let boxes = try capture.runOCR(cgImage: cap.cgImage)
@@ -1728,10 +1743,13 @@ public final class CUSession {
 
         var method = "cgevent"
         var resolvedTarget = ""
+        var clickedRef: String?
 
         if let ref = args["ref"] as? String {
+            clickedRef = ref
             let (node, axEl) = try resolveRef(ref, in: beforeSnap)
-            if let destructive = SecurityPolicy.destructiveActionReason(label: node.bestLabel, keyCombo: nil) {
+            let dialogCtx = AXEngine.dialogContextText(for: node, in: beforeSnap)
+            if let destructive = SecurityPolicy.destructiveActionReason(label: node.bestLabel, keyCombo: nil, dialogContext: dialogCtx) {
                 if !dryRun {
                     try enforceConfirmGate(
                         tool: "cu_click",
@@ -1746,7 +1764,7 @@ public final class CUSession {
             resolvedTarget = "\(ref) (\(node.bestLabel.isEmpty ? node.role : node.bestLabel))"
 
             if dryRun {
-                let tier = SecurityPolicy.classifyRiskTier(tool: "cu_click", label: node.bestLabel)
+                let tier = SecurityPolicy.classifyRiskTier(tool: "cu_click", label: node.bestLabel, dialogContext: dialogCtx)
                 return ToolResponse(payload: [
                     "ok": true,
                     "dry_run": true,
@@ -1806,7 +1824,8 @@ public final class CUSession {
             method: method,
             resolvedTarget: resolvedTarget,
             startedAt: t0,
-            obsWait: obsWait
+            obsWait: obsWait,
+            targetRef: clickedRef
         )
     }
 
@@ -2193,6 +2212,7 @@ public final class CUSession {
                 webOnly: scopedWebOnly,
                 isBrowser: isBrowser
             )
+            recordScreenSecrets(from: snap)
             lastSnapshot = snap
 
             var satisfied = true
@@ -3006,6 +3026,32 @@ public final class CUSession {
         try foregroundLock.acquire()
     }
 
+    private func recordScreenSecrets(from snap: AXSnapshot) {
+        let combined = snap.nodes
+            .filter { ($0.role == "AXStaticText" || $0.role == "AXHeading") && !$0.isSecret }
+            .map { $0.valueText.isEmpty ? $0.bestLabel : $0.valueText }
+            .joined(separator: " ")
+        if !combined.isEmpty {
+            recordScreenSecrets(from: combined)
+        }
+    }
+
+    private func recordScreenSecrets(from text: String) {
+        let extracted = SecurityPolicy.extractScreenSecrets(from: text)
+        guard !extracted.isEmpty else { return }
+        stateLock.lock()
+        for tok in extracted where recentScreenSecrets.count < 32 {
+            recentScreenSecrets.insert(tok)
+        }
+        stateLock.unlock()
+    }
+
+    private func snapshotScreenSecrets() -> Set<String> {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return recentScreenSecrets
+    }
+
     private func clearScope(markHardKilled: Bool = false) {
         input.releaseAllHeldInputs()
         foregroundLock.release()
@@ -3031,6 +3077,7 @@ public final class CUSession {
         retainedSnapshots.clear()
         imageTransforms.removeAll()
         sessionCapturePaths.removeAll()
+        recentScreenSecrets.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
         stateLock.unlock()
@@ -3082,6 +3129,7 @@ public final class CUSession {
             isBrowser: isBrowser,
             includeMenus: includeMenus
         )
+        recordScreenSecrets(from: snap)
         lastSnapshot = snap
         return snap
     }
@@ -3417,6 +3465,9 @@ public final class CUSession {
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'new_tab') requires url.")
             }
+            if let exfil = SecurityPolicy.detectURLExfiltration(url: url, screenSecrets: snapshotScreenSecrets()) {
+                throw CUError(.needsHuman, exfil)
+            }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             let prefWin = (wIdx == nil && bg) ? ownedResources.preferredOwnedChromeWindowId() : nil
@@ -3439,6 +3490,9 @@ public final class CUSession {
         case "new_window":
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'new_window') requires url.")
+            }
+            if let exfil = SecurityPolicy.detectURLExfiltration(url: url, screenSecrets: snapshotScreenSecrets()) {
+                throw CUError(.needsHuman, exfil)
             }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
@@ -3479,6 +3533,9 @@ public final class CUSession {
             guard let url = args["url"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'navigate') requires url.")
             }
+            if let exfil = SecurityPolicy.detectURLExfiltration(url: url, screenSecrets: snapshotScreenSecrets()) {
+                throw CUError(.needsHuman, exfil)
+            }
             let waitReady = (args["wait_ready"] as? Bool) ?? false
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             out = try chromeBridge.navigate(url: url, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, waitReady: waitReady, timeoutMs: timeoutMs)
@@ -3495,6 +3552,9 @@ public final class CUSession {
             }
         case "extract_page":
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            if let pageText = out["text"] as? String, !pageText.isEmpty {
+                recordScreenSecrets(from: pageText)
+            }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -3831,6 +3891,7 @@ public final class CUSession {
                 webOnly: false,
                 rootElement: curSheetEl
             )
+            recordScreenSecrets(from: snap)
             lastSnapshot = snap
             if confirmOpen && !clickedOpen {
                 let btn = snap.nodes.first { node in
@@ -3903,7 +3964,8 @@ public final class CUSession {
         resolvedTarget: String,
         startedAt: ContinuousClock.Instant,
         obsWait: (fired: Bool, notification: String?, elapsedMs: Double),
-        auditExtra: [String: Any] = [:]
+        auditExtra: [String: Any] = [:],
+        targetRef: String? = nil
     ) throws -> ToolResponse {
         try input.watchdog.checkForUserTakeover()
 
@@ -3945,6 +4007,13 @@ public final class CUSession {
         let totalMs = Double(totalDur.components.seconds) * 1000.0 + Double(totalDur.components.attoseconds) / 1e15
 
         let changes = AXEngine.diff(before: beforeSnap, after: afterSnap, cap: 25)
+        let outcome = AXEngine.analyzeMutationOutcome(
+            tool: tool,
+            targetRef: targetRef,
+            before: beforeSnap,
+            after: afterSnap,
+            diffChanges: changes
+        )
         audit.record(
             tool: tool,
             windowId: scope.descriptor.windowId,
@@ -3963,6 +4032,7 @@ public final class CUSession {
             "epoch_after": epochAfter,
             "focus_ref": afterSnap.focusRef as Any,
             "changed": changes,
+            "outcome": outcome.toDict(),
             "timing": [
                 "total_ms": (totalMs * 1000.0).rounded() / 1000.0,
                 "ax_ms": (axMs * 1000.0).rounded() / 1000.0,

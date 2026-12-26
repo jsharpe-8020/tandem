@@ -260,10 +260,20 @@ public final class InputEngine {
     private let source: CGEventSource?
     public let watchdog: EventTapWatchdog
     public let heldInputs = HeldInputTracker()
+    public let gripClient: GripReaperClient?
 
-    public init(watchdog: EventTapWatchdog = EventTapWatchdog()) {
+    public init(watchdog: EventTapWatchdog = EventTapWatchdog(), enableGripHelper: Bool = false) {
         self.source = CGEventSource(stateID: .hidSystemState)
         self.watchdog = watchdog
+        if enableGripHelper, let spec = GripReaperClient.defaultHelperSpec(syntheticTag: watchdog.sessionSyntheticTag) {
+            self.gripClient = GripReaperClient(helper: spec)
+        } else {
+            self.gripClient = nil
+        }
+    }
+
+    public func shutdownGripHelper() {
+        gripClient?.close()
     }
 
     @discardableResult
@@ -359,11 +369,13 @@ public final class InputEngine {
             }
             watchdog.markSyntheticEvent(cursor: point)
             heldInputs.recordMouseDown(button, at: point)
+            gripClient?.recordMouseDown(button)
             down.post(tap: .cghidEventTap)
             usleep(6_000)
             watchdog.markSyntheticEvent(cursor: point)
             up.post(tap: .cghidEventTap)
             heldInputs.recordMouseUp(button)
+            gripClient?.recordMouseUp(button)
             if clickIndex < clicks { usleep(20_000) }
         }
 
@@ -415,11 +427,13 @@ public final class InputEngine {
         down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent(cursor: start)
         heldInputs.recordMouseDown(.left, at: start)
+        gripClient?.recordMouseDown(.left)
         down.post(tap: .cghidEventTap)
         var mouseDownActive = true
         defer {
             if mouseDownActive {
                 heldInputs.releaseAll(source: source, watchdog: watchdog)
+                gripClient?.recordMouseUp(.left)
             }
         }
         usleep(8_000)
@@ -448,6 +462,7 @@ public final class InputEngine {
         watchdog.markSyntheticEvent(cursor: end)
         up.post(tap: .cghidEventTap)
         heldInputs.recordMouseUp(.left)
+        gripClient?.recordMouseUp(.left)
         mouseDownActive = false
 
         if restoreCursor {
@@ -635,9 +650,11 @@ public final class InputEngine {
         down.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         up.setIntegerValueField(.eventSourceUserData, value: watchdog.sessionSyntheticTag)
         watchdog.markSyntheticEvent()
+        gripClient?.recordKeyDown(keyCode)
         down.post(tap: .cghidEventTap)
         usleep(4_000)
         watchdog.markSyntheticEvent()
         up.post(tap: .cghidEventTap)
+        gripClient?.recordKeyUp(keyCode)
     }
 }

@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "3.1.0"
+    public static let serverVersion = "3.2.0"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",
@@ -25,12 +25,13 @@ public final class MCPServer: @unchecked Sendable {
     ]
 
     public static let serverInstructions = """
-        agy-cu v3.1 rules:
+        agy-cu v3.2 rules:
         - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope.
         - Window IDs: cu_apps(list) returns CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` & `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope/cu_observe.
         - Chrome isolation: use new_window(background:true) or persistent `tab_id` instead of the user's active tab.
         - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` tokens are blocked.
         - v3.1 controls: `expected_state_hash` (native) & `expected_dom_hash` (Chrome); retained AX reads on cu_observe (`snapshot_id`, `search`, `expand_ref`, `inspect_ref`, `read_text_ref`); `idempotency_key` + `dispatch_status` (never blindly retry `uncertain`); `expect` receipts on cu_chrome; approve CONFIRM_REQUIRED via `agy-cu --cli approve <id>` + `confirm_token`.
+        - v3.2 controls: `ax_reach` per-app TCC detection; out-of-process `--grip-helper` stuck-key crash reaper; context-aware generic buttons + key aliases + URL secret-exfil guard; zero-token `outcome` diffs on mutations; optional `dirty_crops: true` on `cu_observe`.
         - Menus: `include_menus: true` on cu_observe/cu_run (auto in cu_run for MenuBarItem/MenuItem).
         - Watchdog: untagged CGEvent/AppleScript trips USER_TOOK_OVER. Use cu_* tools, `background: true` for coexistence, and re-call cu_scope after USER_TOOK_OVER.
         - Prefer cu_script (JSC, all 16 tools) for multi-step flows; call cu_release() when done.
@@ -177,7 +178,8 @@ public final class MCPServer: @unchecked Sendable {
                         "read_text_ref": ["type": "string", "description": "Slice text from retained non-secret ref."],
                         "offset": ["type": "integer", "description": "Offset for retained search/read_text_ref."],
                         "limit": ["type": "integer", "description": "Page size for retained search/expand_ref."],
-                        "length": ["type": "integer", "description": "Max chars for read_text_ref (default 4096)."]
+                        "length": ["type": "integer", "description": "Max chars for read_text_ref (default 4096)."],
+                        "dirty_crops": ["type": "boolean", "description": "Crop warm capture to changed dirty rects (<50% area)."]
                     ]
                 ]
             ],

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 
 @_silgen_name("_AXUIElementGetWindow")
@@ -261,6 +262,13 @@ public final class AXSnapshot {
     }
 }
 
+/// Accessibility TCC grant scope (macOS 27.3+ supports per-app Accessibility grants).
+public enum AXTrustReach: String, Sendable {
+    case none
+    case some
+    case all
+}
+
 /// Pure AX semantic tree engine, window enumerator, ref table builder, semantic resolver, and snapshot differ.
 public final class AXEngine {
     public static let interactiveRoles: Set<String> = [
@@ -274,6 +282,45 @@ public final class AXEngine {
     public static let displayRoles: Set<String> = [
         "AXStaticText", "AXHeading", "AXImage", "AXProgressIndicator"
     ]
+
+    private static func axTrustSymbol(_ name: String) -> String? {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) else {
+            return nil
+        }
+        return sym.assumingMemoryBound(to: CFString?.self).pointee as String?
+    }
+
+    private static let targetBundleOption = axTrustSymbol("kAXTrustedCheckOptionTargetBundleIdentifier")
+    private static let allAppsTarget = axTrustSymbol("kAXTrustedCheckTargetAllApplications")
+
+    private static func queryPerBundleTrust(_ bundleId: String?) -> Bool? {
+        guard let opt = targetBundleOption, let bid = bundleId, !bid.isEmpty else {
+            return nil
+        }
+        return AXIsProcessTrustedWithOptions([opt: bid] as CFDictionary)
+    }
+
+    public static func evaluateTrustReach(anyTrusted: Bool, allTrusted: Bool?) -> AXTrustReach {
+        !anyTrusted ? .none : (allTrusted ?? true ? .all : .some)
+    }
+
+    public static func trustReach() -> AXTrustReach {
+        evaluateTrustReach(
+            anyTrusted: AXIsProcessTrusted(),
+            allTrusted: queryPerBundleTrust(allAppsTarget)
+        )
+    }
+
+    public static func coversBundle(
+        _ bundleId: String,
+        anyTrusted: Bool? = nil,
+        perBundleQuery: ((String) -> Bool?)? = nil
+    ) -> Bool {
+        let any = anyTrusted ?? AXIsProcessTrusted()
+        guard any else { return false }
+        let specific = perBundleQuery != nil ? perBundleQuery?(bundleId) : queryPerBundleTrust(bundleId)
+        return specific ?? true
+    }
 
     public init() {}
 
@@ -446,6 +493,17 @@ public final class AXEngine {
                 "app_name": desc.appName,
                 "window_id": Int(desc.windowId)
             ])
+        }
+
+        if !desc.bundleId.isEmpty && !AXEngine.coversBundle(desc.bundleId) {
+            throw CUError(
+                .needsPermission,
+                "macOS Accessibility permission covers some apps only, and '\(desc.appName)' (\(desc.bundleId)) is not permitted. Grant access in System Settings -> Privacy & Security -> Accessibility.",
+                details: [
+                    "bundle_id": desc.bundleId,
+                    "ax_reach": AXEngine.trustReach().rawValue
+                ]
+            )
         }
 
         let appEl = AXUIElementCreateApplication(desc.pid)
@@ -1365,5 +1423,202 @@ public final class AXEngine {
         if let s = obj as? String { return s }
         if let n = obj as? NSNumber { return n.stringValue }
         return ""
+    }
+
+    // MARK: - Dialog Context & Zero-Token Outcome Diffing (TerpPilot-inspired)
+
+    private static let contextTextRoles: Set<String> = ["AXStaticText", "AXHeading", "AXSheet", "AXDialog"]
+    private static let alertErrorRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:error|invalid|failed|failure|required|already exists|not found|denied|forbidden|cannot|can't|unable to|incorrect|must be|warning|expired|try again|something went wrong)\b"#
+    )
+    private static let sensitiveRedirectRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:log|sign)[ _-]?in\b|\b(?:signin|login|captcha|401|403|404|expired)\b"#
+    )
+    private static let togglePairs: [(String, String)] = [
+        ("play", "pause"), ("show", "hide"), ("expand", "collapse"),
+        ("start", "stop"), ("open", "close"), ("more", "less"),
+        ("join", "leave"), ("add", "remove"), ("follow", "following"),
+        ("subscribe", "subscribed"), ("enable", "disable"), ("mute", "unmute"),
+        ("lock", "unlock"), ("connect", "disconnect")
+    ]
+
+    /// Extract non-secret dialog message text surrounding a generic confirmation button (e.g. "OK", "Yes", "Continue").
+    public static func dialogContextText(
+        for node: AXNodeInfo,
+        in snapshot: AXSnapshot,
+        maxChars: Int = 400
+    ) -> String? {
+        guard SecurityPolicy.isGenericConfirmLabel(node.bestLabel) else { return nil }
+        let isSheetOrDialogNode = node.pathTag.lowercased().contains("sheet") || node.pathTag.lowercased().contains("dialog")
+        let hasSheetOrDialog = snapshot.nodes.contains { $0.role == "AXSheet" || $0.role == "AXDialog" }
+
+        let candidates: [AXNodeInfo]
+        if isSheetOrDialogNode {
+            let parts = node.pathTag.split(separator: "/")
+            let prefix = parts.count > 1 ? parts.dropLast().joined(separator: "/") : node.pathTag
+            let scoped = snapshot.nodes.filter {
+                contextTextRoles.contains($0.role) && !$0.isSecret && ($0.pathTag.hasPrefix(prefix) || $0.role == "AXSheet" || $0.role == "AXDialog")
+            }
+            candidates = scoped.isEmpty ? snapshot.nodes.filter { contextTextRoles.contains($0.role) && !$0.isSecret } : scoped
+        } else {
+            let textNodes = snapshot.nodes.filter { contextTextRoles.contains($0.role) && !$0.isSecret }
+            guard hasSheetOrDialog || textNodes.count <= 15 else { return nil }
+            candidates = textNodes
+        }
+
+        var seen = Set<String>()
+        var chunks: [String] = []
+        var totalLen = 0
+        for c in candidates {
+            let pieces = [c.title, c.valueText, c.descriptionText]
+            for raw in pieces {
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { continue }
+                let key = t.lowercased()
+                guard seen.insert(key).inserted else { continue }
+                chunks.append(t)
+                totalLen += t.count + 1
+                if totalLen >= maxChars {
+                    let joined = chunks.joined(separator: " ")
+                    return String(joined.prefix(maxChars))
+                }
+            }
+        }
+        guard !chunks.isEmpty else { return nil }
+        return chunks.joined(separator: " ")
+    }
+
+    public struct MutationOutcome: Sendable {
+        public let status: String
+        public let stateChanged: Bool
+        public let targetBefore: String?
+        public let targetAfter: String?
+        public let newAlerts: [String]
+        public let urlWarning: String?
+
+        public func toDict() -> [String: Any] {
+            var d: [String: Any] = [
+                "status": status,
+                "state_changed": stateChanged
+            ]
+            if let targetBefore { d["target_before"] = targetBefore }
+            if let targetAfter { d["target_after"] = targetAfter }
+            if !newAlerts.isEmpty { d["new_alerts"] = newAlerts }
+            if let urlWarning { d["url_warning"] = urlWarning }
+            return d
+        }
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex, !text.isEmpty else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    private static func isToggleTransition(from oldLabel: String, to newLabel: String) -> Bool {
+        let a = oldLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let b = newLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !a.isEmpty, !b.isEmpty, a != b else { return false }
+        for (x, y) in togglePairs {
+            if (a == x && b == y) || (a == y && b == x) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Zero-token deterministic comparison of before/after AX snapshots to classify click/mutation outcome.
+    public static func analyzeMutationOutcome(
+        tool: String,
+        targetRef: String?,
+        before: AXSnapshot,
+        after: AXSnapshot,
+        diffChanges: [String]? = nil
+    ) -> MutationOutcome {
+        _ = tool
+        let effectiveChanges = diffChanges ?? AXEngine.diff(before: before, after: after, cap: 5)
+        let stateChanged = (before.stateHash != after.stateHash) || !effectiveChanges.isEmpty
+
+        var urlWarning: String?
+        let beforeURL = before.urlHint ?? ""
+        let afterURL = after.urlHint ?? ""
+        if !afterURL.isEmpty && afterURL != beforeURL &&
+           matchesRegex(sensitiveRedirectRegex, in: afterURL) &&
+           !matchesRegex(sensitiveRedirectRegex, in: beforeURL) {
+            urlWarning = "URL transitioned to auth/error destination: \(afterURL)"
+        }
+
+        func collectTextSet(_ snap: AXSnapshot) -> Set<String> {
+            var out = Set<String>()
+            for n in snap.nodes where contextTextRoles.contains(n.role) && !n.isSecret {
+                let s = (n.valueText.isEmpty ? n.bestLabel : n.valueText).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty {
+                    out.insert(s.lowercased())
+                }
+            }
+            return out
+        }
+        let beforeTexts = collectTextSet(before)
+        var newAlerts: [String] = []
+        var seenAlerts = Set<String>()
+        for n in after.nodes where contextTextRoles.contains(n.role) && !n.isSecret {
+            let s = (n.valueText.isEmpty ? n.bestLabel : n.valueText).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard s.count >= 4, s.count <= 180 else { continue }
+            let key = s.lowercased()
+            guard !beforeTexts.contains(key), seenAlerts.insert(key).inserted else { continue }
+            if matchesRegex(alertErrorRegex, in: s) {
+                newAlerts.append(s)
+                if newAlerts.count >= 5 { break }
+            }
+        }
+
+        var targetBefore: String?
+        var targetAfter: String?
+        var toggled = false
+        if let targetRef, let bNode = before.nodes.first(where: { $0.ref == targetRef }) {
+            let aNode = after.nodes.first(where: { $0.ref == targetRef && $0.role == bNode.role })
+                ?? after.nodes.first(where: {
+                    $0.role == bNode.role &&
+                    abs($0.frame.center.x - bNode.frame.center.x) <= 8.0 &&
+                    abs($0.frame.center.y - bNode.frame.center.y) <= 8.0
+                })
+            if let aNode {
+                let bLabel = bNode.bestLabel
+                let aLabel = aNode.bestLabel
+                let bVal = bNode.valueText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let aVal = aNode.valueText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let valFlipped = (bVal == "0" && aVal == "1") || (bVal == "1" && aVal == "0") ||
+                    (bVal == "false" && aVal == "true") || (bVal == "true" && aVal == "false")
+                if isToggleTransition(from: bLabel, to: aLabel) {
+                    targetBefore = bLabel
+                    targetAfter = aLabel
+                    toggled = true
+                } else if valFlipped {
+                    targetBefore = bVal
+                    targetAfter = aVal
+                    toggled = true
+                }
+            }
+        }
+
+        let status: String
+        if urlWarning != nil {
+            status = "redirected_sensitive"
+        } else if !newAlerts.isEmpty {
+            status = "alert_or_error"
+        } else if toggled {
+            status = "toggled"
+        } else {
+            status = stateChanged ? "changed" : "no_op"
+        }
+
+        return MutationOutcome(
+            status: status,
+            stateChanged: stateChanged,
+            targetBefore: targetBefore,
+            targetAfter: targetAfter,
+            newAlerts: newAlerts,
+            urlWarning: urlWarning
+        )
     }
 }

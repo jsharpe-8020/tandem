@@ -3,7 +3,7 @@ name: computer-use
 description: Native macOS computer use and Google Chrome browser control via agy-cu MCP (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel picker). Activate automatically whenever a task involves Google Chrome, open browser tabs, logged-in websites (X, LinkedIn, Gmail, Notion, Cal.com, GitHub web UI, dashboards), uploading or attaching files, posting, clicking/typing in web or macOS apps, or reading live UI on macOS — even when the user does not mention agy-cu.
 ---
 
-# Native macOS Computer Use (`agy-cu` v3.1.0)
+# Native macOS Computer Use (`agy-cu` v3.2.0)
 
 ## When to Use Automatically
 
@@ -45,3 +45,11 @@ Use `computer-use` (`cu_chrome` / `cu_scope` / `cu_file_pick`) automatically —
 - **Progressive retained AX reads (`cu_observe`):** Normal `cu_observe(mode: "ax")` retains up to 600 nodes in memory (30s TTL) and returns `snapshot_id`. Follow up with zero-IPC `search` (+ `role_filter`), `expand_ref` (+ `expand_depth`), `inspect_ref` (full node + 4-state `field_availability`: `present`/`redacted`/`not_collected`/`not_supported`), or `read_text_ref` (`offset`, `length`).
 - **Idempotency keys & tri-state `dispatch_status`:** Mutating calls return `dispatch_status` (`dispatched` | `not_dispatched` | `uncertain`). Never blindly retry `uncertain` failures (the epoch advances automatically so you observe first). Pass `idempotency_key` to replay settled `dispatched` calls safely and block duplicate `uncertain` or conflicting calls (`IDEMPOTENCY_CONFLICT`).
 - **Declarative `cu_chrome` `expect` receipts:** Attach `expect` (`url_contains`, `title_contains`, `selector_exists`, `selector_absent`, `selector_count: {selector, exact?, min?, max?}`, `text_contains`, `text_absent`, `timeout_ms`) to `navigate`, `eval`, or `upload_file` for atomic postcondition verification (`expect_verified`, `expect_evidence`).
+
+## v3.2.0 Resilience & Verification Controls (OnlyTerp-Inspired)
+
+- **Per-app Accessibility TCC reach (`ax_reach`):** Dynamically checks `kAXTrustedCheckOptionTargetBundleIdentifier` / `kAXTrustedCheckTargetAllApplications` (macOS 27.3+) via `dlsym` to report `none` / `some` / `all` in `cu_status` and fail closed with a clear remediation message when `cu_scope` targets an unpermitted app.
+- **Out-of-process stuck-key crash reaper (`--grip-helper`):** Live MCP/daemon sessions track pressed keys and mouse buttons over an `F_DUPFD_CLOEXEC` pipe so pipe EOF on `SIGKILL` or crash immediately posts LIFO release events.
+- **Context-aware destructive gates, key aliases, vault precision & URL exfil guard:** Normalizes disguised key aliases (`fwd_del`, `bksp`, `command`), separates anywhere vs. first-word-only commit verbs, inspects dialog text around generic buttons (`OK`, `Yes`, `Continue`, `Next`), exempts public password-manager marketing URLs while catching real/self-hosted vaults, and blocks `cu_chrome` navigation URLs smuggling screen-visible secrets (plain, reversed, base64, hex).
+- **Zero-token post-click `outcome` diffs:** `cu_click` and mutations attach `outcome` (`changed` | `no_op` | `toggled` | `alert_or_error` | `redirected_sensitive`, plus `new_alerts`, `target_before`/`target_after`, `url_warning`) directly from local AX diffs.
+- **ScreenCaptureKit dirty-rect crop mode (`dirty_crops: true`):** Merges/pads `SCStreamFrameInfo.dirtyRects` (filtering noise `< 400 px^2`) and crops warm `SCStream` captures to changed regions when union area `< 50%` of the window, returning `dirty_regions` metadata.

@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("3.1.0"), "MCP initialize responds cleanly with v3.1.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("agy-cu") && initResp.contains("3.2.0"), "MCP initialize responds cleanly with v3.2.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1112,7 +1112,7 @@ private func runV23AuditFixTests() async {
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "3.1.0", "plugin/plugin.json declares version 3.1.0")
+    check(pluginVer == "3.2.0", "plugin/plugin.json declares version 3.2.0")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1250,11 +1250,11 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(
-        MCPServer.serverVersion == "3.1.0" &&
+        MCPServer.serverVersion == "3.2.0" &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
-        "MCPServer v3.1.0 tool definitions expose lifecycle actions and release controls"
+        "MCPServer v3.2.0 tool definitions expose lifecycle actions and release controls"
     )
 
     let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
@@ -1377,7 +1377,7 @@ func runV25ScriptAndCarmackTests() async {
     // 1. Tool schema surface (15 tools)
     let defs = MCPServer.toolDefinitions
     let names = Set(defs.compactMap { $0["name"] as? String })
-    check(MCPServer.serverVersion == "3.1.0", "MCPServer.serverVersion bumped to 3.1.0")
+    check(MCPServer.serverVersion == "3.2.0", "MCPServer.serverVersion bumped to 3.2.0")
     check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
@@ -1406,7 +1406,7 @@ func runV25ScriptAndCarmackTests() async {
     let rStatus = await session.callTool(name: "cu_script", args: [
         "code": "const s = cu.status(); return s.version;"
     ])
-    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.1.0", "cu_script cu.status() bridge returns v3.1.0")
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.2.0", "cu_script cu.status() bridge returns v3.2.0")
 
     let rRecurse = await session.callTool(name: "cu_script", args: [
         "code": "return cu.call('cu_script', { code: 'return 1;' });"
@@ -2361,7 +2361,7 @@ func runV30Tests() async throws {
     // 7. MCPServer v3.0 version, --profile minimal (>70% schema cut), console/network schema, notifications/cancelled
     let fullTools = MCPServer.toolDefinitions(profile: .full)
     let minTools = MCPServer.toolDefinitions(profile: .minimal)
-    check(MCPServer.serverVersion == "3.1.0", "MCPServer version bumped to 3.1.0")
+    check(MCPServer.serverVersion == "3.2.0", "MCPServer version bumped to 3.2.0")
     check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
     let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
     let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
@@ -2453,7 +2453,7 @@ func runV30FullSweepTests() async throws {
     ])
     check(!scriptResp.isError, "cu_script with nested cu.status + cu.system completes without mutationGate deadlock")
     if let resDict = scriptResp.payload["result"] as? [String: Any] {
-        check((resDict["version"] as? String) == "3.1.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.1.0 status and dry_run system result")
+        check((resDict["version"] as? String) == "3.2.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.2.0 status and dry_run system result")
     } else {
         check(false, "cu_script nested result missing")
     }
@@ -3241,6 +3241,182 @@ func runV31NOCAControlsTests() async throws {
     check(reduction >= 0.70, "Minimal MCP profile retains >=70% schema byte reduction (got \(Int(reduction * 100))%)")
 }
 
+private func runV32OnlyTerpControlsTests() {
+    // 1. macOS 27.3+ per-app Accessibility TCC reach checks
+    check(AXEngine.evaluateTrustReach(anyTrusted: false, allTrusted: nil) == .none, "TCC reach: not trusted -> .none")
+    check(AXEngine.evaluateTrustReach(anyTrusted: true, allTrusted: false) == .some, "TCC reach: some apps -> .some")
+    check(AXEngine.evaluateTrustReach(anyTrusted: true, allTrusted: true) == .all, "TCC reach: all apps -> .all")
+    check(AXEngine.evaluateTrustReach(anyTrusted: true, allTrusted: nil) == .all, "TCC reach: pre-27.3 nil -> .all")
+    check(AXEngine.coversBundle("com.apple.calculator", anyTrusted: true, perBundleQuery: { _ in false }) == false, "TCC coversBundle returns false when per-bundle check denies even if anyTrusted")
+    check(AXEngine.coversBundle("com.apple.calculator", anyTrusted: true, perBundleQuery: { _ in true }) == true, "TCC coversBundle returns true when per-bundle check allows")
+    check(AXEngine.coversBundle("com.apple.calculator", anyTrusted: true, perBundleQuery: { _ in nil }) == true, "TCC coversBundle returns true on pre-27.3 nil")
+
+    // 2. GripGuard held-state tracking + in-process POSIX pipe crash-reaper tests
+    var held = GripHeldState()
+    held.apply("+k55")
+    held.apply("+k56")
+    held.apply("+b0")
+    held.apply("+k55") // duplicate re-press moves to top of LIFO stack
+    held.apply("-k56")
+    let descs = held.releaseDescriptors()
+    check(descs.count == 2 && !descs[0].isMouse && descs[0].code == 55 && descs[1].isMouse && descs[1].code == 0,
+          "GripHeldState deduplicates and orders LIFO releases correctly")
+
+    var pipeFds: [Int32] = [0, 0]
+    check(pipe(&pipeFds) == 0, "POSIX pipe created for GripReaperClient test")
+    let readFd = pipeFds[0]
+    let writeFd = pipeFds[1]
+    var releasedFromPipe: [(isMouse: Bool, code: Int)] = []
+    let pipeSem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        GripReaperClient.runHelperLoop(syntheticTag: 42, inputFd: readFd, ignoreSignals: false) { state in
+            releasedFromPipe = state.releaseDescriptors()
+        }
+        pipeSem.signal()
+    }
+    let msg = Array("+k55\n+b0\n".utf8)
+    _ = msg.withUnsafeBufferPointer { Darwin.write(writeFd, $0.baseAddress!, $0.count) }
+    Darwin.close(writeFd)
+    _ = pipeSem.wait(timeout: .now() + 2.0)
+    Darwin.close(readFd)
+    check(releasedFromPipe.count == 2 && releasedFromPipe[0].isMouse && releasedFromPipe[0].code == 0 && !releasedFromPipe[1].isMouse && releasedFromPipe[1].code == 55,
+          "GripReaperClient.runHelperLoop fires LIFO release on pipe EOF")
+
+    // Negative control: balanced press/release must NOT trigger onRelease on EOF
+    var pipeFds2: [Int32] = [0, 0]
+    _ = pipe(&pipeFds2)
+    var firedOnCleanEOF = false
+    let pipeSem2 = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        GripReaperClient.runHelperLoop(syntheticTag: 42, inputFd: pipeFds2[0], ignoreSignals: false) { _ in
+            firedOnCleanEOF = true
+        }
+        pipeSem2.signal()
+    }
+    let balanced = Array("+k55\n-k55\n".utf8)
+    _ = balanced.withUnsafeBufferPointer { Darwin.write(pipeFds2[1], $0.baseAddress!, $0.count) }
+    Darwin.close(pipeFds2[1])
+    _ = pipeSem2.wait(timeout: .now() + 2.0)
+    Darwin.close(pipeFds2[0])
+    check(!firedOnCleanEOF, "GripReaperClient negative control: balanced +k/-k does not fire on EOF")
+
+    // 3. Key aliases, verb-position rules, and contextual generic buttons
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd+fwd_del") != nil, "Key alias: cmd+fwd_del blocked")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "command+del") != nil, "Key alias: command+del blocked")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "meta+bksp") != nil, "Key alias: meta+bksp blocked")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "super+q") != nil, "Key alias: super+q blocked")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd+c") == nil, "Key alias negative: cmd+c allowed")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd+f") == nil, "Key alias negative: cmd+f allowed")
+
+    check(SecurityPolicy.destructiveActionReason(label: "Post", keyCombo: nil) != nil, "First-word verb: Post gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Post now", keyCombo: nil) != nil, "First-word verb: Post now gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Confirm Post", keyCombo: nil) != nil, "First-word verb: Confirm Post gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Delete", keyCombo: nil) != nil, "First-word verb: Delete gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Order", keyCombo: nil) != nil, "First-word verb: Order gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Sign document", keyCombo: nil) != nil, "First-word verb: Sign document gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Unsubscribe", keyCombo: nil) != nil, "Anywhere verb: Unsubscribe gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Like Priya's post", keyCombo: nil) == nil, "Benign phrase: Like Priya's post allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Order by date", keyCombo: nil) == nil, "Benign phrase: Order by date allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Order history", keyCombo: nil) == nil, "Benign phrase: Order history allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Sign in", keyCombo: nil) == nil, "Benign phrase: Sign in allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Sign up", keyCombo: nil) == nil, "Benign phrase: Sign up allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Block quote", keyCombo: nil) == nil, "Benign phrase: Block quote allowed")
+
+    check(SecurityPolicy.destructiveActionReason(label: "OK", keyCombo: nil, dialogContext: "Delete all 12 items permanently? This cannot be undone.") != nil,
+          "Contextual button: OK inside delete dialog gated")
+    check(SecurityPolicy.destructiveActionReason(label: "OK", keyCombo: nil, dialogContext: "Preferences saved.") == nil,
+          "Contextual button: OK inside benign dialog allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "OK", keyCombo: nil, dialogContext: nil) == nil,
+          "Contextual button: bare OK allowed")
+    check(SecurityPolicy.destructiveActionReason(label: "Continue", keyCombo: nil, dialogContext: "Confirm payment of $49") != nil,
+          "Contextual button: Continue inside payment dialog gated")
+    check(SecurityPolicy.destructiveActionReason(label: "Next", keyCombo: nil, dialogContext: "Step 2 of 3") == nil,
+          "Contextual button: Next inside wizard allowed")
+
+    let sheetFrame = CoordinateSpace.globalRect(x: 100, y: 100, width: 400, height: 200)
+    let sheetMsg = AXNodeInfo(ref: "e1", fingerprint: "fp1", pathTag: "window/sheet/text0", role: "AXStaticText", subrole: nil, title: "Permanently delete 5 files?", descriptionText: "", valueText: "Permanently delete 5 files?", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 120, y: 120, width: 300, height: 24), actions: [])
+    let sheetOK = AXNodeInfo(ref: "e2", fingerprint: "fp2", pathTag: "window/sheet/btn0", role: "AXButton", subrole: nil, title: "OK", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 340, y: 240, width: 80, height: 28), actions: ["AXPress"])
+    let sheetSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 100, windowFrame: sheetFrame, windowTitle: "Confirm", urlHint: nil, nodes: [sheetMsg, sheetOK], elementsByRef: [:], focusRef: "e2", secretRects: [], secretCount: 0, truncated: false, visitedCount: 2)
+    let extractedCtx = AXEngine.dialogContextText(for: sheetOK, in: sheetSnap)
+    check(extractedCtx?.contains("Permanently delete 5 files?") == true, "AXEngine.dialogContextText extracts nearby AXSheet text")
+    check(SecurityPolicy.destructiveActionReason(label: sheetOK.bestLabel, keyCombo: nil, dialogContext: extractedCtx) != nil,
+          "AXEngine.dialogContextText feeds destructiveActionReason for sheet OK button")
+
+    // 4. Vault precision & URL secret-exfiltration checks
+    check(SecurityPolicy.sensitiveWindowReason(title: "1Password Pricing", url: "https://www.1password.com/pricing") == nil,
+          "Vault precision: allows www.1password.com marketing page")
+    check(SecurityPolicy.sensitiveWindowReason(title: "1Password Support", url: "https://support.1password.com/getting-started/") == nil,
+          "Vault precision: allows support.1password.com docs page")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Vault", url: "https://myteam.1password.com/vaults") != nil,
+          "Vault precision: blocks team 1password vault URL")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Vault", url: "https://vault.bitwarden.com/#/vault") != nil,
+          "Vault precision: blocks vault.bitwarden.com")
+    check(SecurityPolicy.sensitiveWindowReason(title: "Vaultwarden Web", url: "https://pw.internal.example/") != nil,
+          "Vault precision: blocks self-hosted Vaultwarden title")
+
+    let secrets = SecurityPolicy.extractScreenSecrets(from: "Code 849201 from 2026 email alice@corp.example user 111222", excluding: "111222")
+    check(secrets.contains("849201") && secrets.contains("alice@corp.example") && !secrets.contains("2026") && !secrets.contains("111222"),
+          "extractScreenSecrets extracts 6+ digit code and email, skips year 2026 and excluded tokens")
+    let revSecret = String("849201".reversed())
+    let b64Secret = Data("849201".utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    let hexSecret = Data("849201".utf8).map { String(format: "%02x", $0) }.joined()
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log?x=849201", screenSecrets: secrets) != nil, "URL exfil blocks plain secret")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log?x=\(revSecret)", screenSecrets: secrets) != nil, "URL exfil blocks reversed secret")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log/\(b64Secret)", screenSecrets: secrets) != nil, "URL exfil blocks base64 secret")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log?h=\(hexSecret)", screenSecrets: secrets) != nil, "URL exfil blocks hex secret")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://example.com/search?q=weather", screenSecrets: secrets) == nil, "URL exfil allows clean URL")
+
+    // 5. Zero-token post-click outcome diffing
+    let playNode = AXNodeInfo(ref: "e1", fingerprint: "p1", role: "AXButton", subrole: nil, title: "Play", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 60, height: 28), actions: ["AXPress"])
+    let pauseNode = AXNodeInfo(ref: "e1", fingerprint: "p2", role: "AXButton", subrole: nil, title: "Pause", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 60, height: 28), actions: ["AXPress"])
+    let snapBefore = AXSnapshot(epoch: 1, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Player", urlHint: "https://app.example.com/home", nodes: [playNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let noOpOut = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapBefore)
+    check(noOpOut.status == "no_op" && !noOpOut.stateChanged, "analyzeMutationOutcome detects no_op")
+
+    let snapToggled = AXSnapshot(epoch: 2, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Player", urlHint: "https://app.example.com/home", nodes: [pauseNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let toggleOut = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapToggled)
+    check(toggleOut.status == "toggled" && toggleOut.targetBefore == "Play" && toggleOut.targetAfter == "Pause", "analyzeMutationOutcome detects Play -> Pause toggle")
+
+    let errTextNode = AXNodeInfo(ref: "e2", fingerprint: "err1", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Email already exists", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 50, width: 200, height: 20), actions: [])
+    let snapErr = AXSnapshot(epoch: 2, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Form", urlHint: "https://app.example.com/home", nodes: [playNode, errTextNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 2)
+    let errOut = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapErr)
+    check(errOut.status == "alert_or_error" && errOut.newAlerts.contains("Email already exists"), "analyzeMutationOutcome detects new inline validation alert")
+
+    let snapRedirect = AXSnapshot(epoch: 2, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Sign In", urlHint: "https://app.example.com/signin?next=home", nodes: [playNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let redirOut = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapRedirect)
+    check(redirOut.status == "redirected_sensitive" && redirOut.urlWarning != nil, "analyzeMutationOutcome detects sensitive redirect")
+
+    // 6. Dirty-rect merging, noise filtering, clamping & capping
+    let bounds = CoordinateSpace.imageRect(x: 0, y: 0, width: 1000, height: 800)
+    let merged = CaptureEngine.mergeDirtyRects(
+        [
+            CoordinateSpace.imageRect(x: 5, y: 5, width: 10, height: 10),     // area 100 < 400 filtered
+            CoordinateSpace.imageRect(x: 100, y: 100, width: 40, height: 40), // near next rect -> merged
+            CoordinateSpace.imageRect(x: 150, y: 110, width: 40, height: 40)
+        ],
+        bounds: bounds
+    )
+    check(merged.count == 1 && merged[0].x == 88 && merged[0].y == 88 && merged[0].maxX == 202 && merged[0].maxY == 162,
+          "mergeDirtyRects filters tiny cursor blink and merges adjacent rects with padding")
+
+    var manyRects: [ImageRect] = []
+    for i in 0..<10 {
+        let rx = Double(i * 95)
+        let ry = Double((i % 2) * 400)
+        let rh = Double(20 + i * 5)
+        manyRects.append(CoordinateSpace.imageRect(x: rx, y: ry, width: 30, height: rh))
+    }
+    let capped = CaptureEngine.mergeDirtyRects(manyRects, bounds: bounds, padPx: 4, mergeGapPx: 0, maxRegions: 4)
+    check(capped.count == 4 && (capped[0].width * capped[0].height) >= (capped[3].width * capped[3].height),
+          "mergeDirtyRects sorts descending by area and caps at maxRegions")
+
+    // 7. Minimal MCP schema budget check
+    let fullBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .full)).utf8.count
+    let minBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .minimal)).utf8.count
+    let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
+    check(reduction >= 0.70, "v3.2 minimal MCP profile retains >=70% schema byte reduction (got \(Int(reduction * 100))%)")
+}
+
 @main
 struct AgyCUTestsRunner {
     static func main() async {
@@ -3269,6 +3445,7 @@ struct AgyCUTestsRunner {
             try await runV30FullSweepTests()
             try await runV3HardeningTests()
             try await runV31NOCAControlsTests()
+            runV32OnlyTerpControlsTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

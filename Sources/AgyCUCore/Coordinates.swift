@@ -118,6 +118,9 @@ public struct ImageRect: Equatable, Sendable {
         self.height = max(0, height)
     }
 
+    public var maxX: Double { x + width }
+    public var maxY: Double { y + height }
+
     public var center: ImagePoint { ImagePoint(x: x + width / 2.0, y: y + height / 2.0) }
 
     public func toArray() -> [Int] {
