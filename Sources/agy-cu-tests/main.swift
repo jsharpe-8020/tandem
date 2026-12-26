@@ -3415,6 +3415,58 @@ private func runV32OnlyTerpControlsTests() {
     let minBytes = JSONCodec.stringify(MCPServer.toolDefinitions(profile: .minimal)).utf8.count
     let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
     check(reduction >= 0.70, "v3.2 minimal MCP profile retains >=70% schema byte reduction (got \(Int(reduction * 100))%)")
+
+    // 8. Step-2 adversarial review regressions (F1, F2, F3, F5, F6)
+    let bgNoise = AXNodeInfo(ref: "e0", fingerprint: "bg0", pathTag: "0.0", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Tip: you can delete old drafts from Settings. " + String(repeating: "x", count: 420), enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 300, height: 20), actions: [])
+    let realSheet = AXNodeInfo(ref: "e1", fingerprint: "sh1", pathTag: "0.9", role: "AXSheet", subrole: nil, title: "", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: sheetFrame, actions: [])
+    let realSheetWarn = AXNodeInfo(ref: "e2", fingerprint: "sh2", pathTag: "0.9.0", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Permanently delete 3 items?", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 120, y: 120, width: 250, height: 20), actions: [])
+    let realSheetOK = AXNodeInfo(ref: "e3", fingerprint: "sh3", pathTag: "0.9.1", role: "AXButton", subrole: nil, title: "OK", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 320, y: 220, width: 80, height: 28), actions: ["AXPress"])
+    let f1aSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Win", urlHint: nil, nodes: [bgNoise, realSheet, realSheetWarn, realSheetOK], elementsByRef: [:], focusRef: "e3", secretRects: [], secretCount: 0, truncated: false, visitedCount: 4)
+    let f1aCtx = AXEngine.dialogContextText(for: realSheetOK, in: f1aSnap)
+    check(f1aCtx?.contains("Permanently delete 3 items?") == true && SecurityPolicy.destructiveActionReason(label: "OK", keyCombo: nil, dialogContext: f1aCtx) != nil,
+          "Regression F1a: dot-path AXSheet scopes to sheet subtree without background truncation")
+
+    let benignSheetWarn = AXNodeInfo(ref: "e2", fingerprint: "bs2", pathTag: "0.9.0", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Preferences saved.", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 120, y: 120, width: 250, height: 20), actions: [])
+    let f1bSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Win", urlHint: nil, nodes: [bgNoise, realSheet, benignSheetWarn, realSheetOK], elementsByRef: [:], focusRef: "e3", secretRects: [], secretCount: 0, truncated: false, visitedCount: 4)
+    let f1bCtx = AXEngine.dialogContextText(for: realSheetOK, in: f1bSnap)
+    check(f1bCtx?.contains("delete old drafts") != true && SecurityPolicy.destructiveActionReason(label: "OK", keyCombo: nil, dialogContext: f1bCtx) == nil,
+          "Regression F1b: benign dot-path AXSheet does not inherit background 'delete' text")
+
+    let rootSheetMsg = AXNodeInfo(ref: "e1", fingerprint: "rs1", pathTag: "sheet.1.0", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Save complete.", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 10, width: 100, height: 20), actions: [])
+    let rootSheetOK = AXNodeInfo(ref: "e2", fingerprint: "rs2", pathTag: "sheet.1.1", role: "AXButton", subrole: nil, title: "OK", descriptionText: "", valueText: "", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 10, y: 40, width: 60, height: 24), actions: ["AXPress"])
+    let rootOther = AXNodeInfo(ref: "e3", fingerprint: "rs3", pathTag: "sheet.2.0", role: "AXStaticText", subrole: nil, title: "", descriptionText: "", valueText: "Unrelated help: delete cache.", enabled: true, focused: false, isSecret: false, frame: CoordinateSpace.globalRect(x: 200, y: 10, width: 150, height: 20), actions: [])
+    let f1cSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Sheet", urlHint: nil, nodes: [rootSheetMsg, rootSheetOK, rootOther], elementsByRef: [:], focusRef: "e2", secretRects: [], secretCount: 0, truncated: false, visitedCount: 3)
+    let f1cCtx = AXEngine.dialogContextText(for: rootSheetOK, in: f1cSnap)
+    check(f1cCtx?.contains("Save complete.") == true && f1cCtx?.contains("delete cache") != true,
+          "Regression F1c: dot-path root sheet isolates siblings by '.' separator")
+
+    let requiredSignals = ["pass.proton.me", "app.nordpass.com", "online.roboform.com", "vault.zoho.com", "vaultwarden", "keeper vault", "google password manager"]
+    check(requiredSignals.allSatisfy { SecurityPolicy.chromeSensitiveSignals.contains($0) },
+          "Regression F2b: chromeSensitiveSignals covers new v3.2 vault hosts and titles")
+    check(SecurityPolicy.sensitiveWindowReason(title: "1Password Vault", url: "https://bitwarden.com/pricing") != nil,
+          "Regression F2c: cross-vendor public PM URL cannot suppress another vendor's vault title")
+
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd\t+\tdelete") != nil,
+          "Regression F3: tab whitespace inside cmd+delete is blocked")
+    check(SecurityPolicy.destructiveActionReason(label: nil, keyCombo: "cmd\n+\tq") != nil,
+          "Regression F3: newline whitespace inside cmd+q is blocked")
+
+    let dateFiltered = SecurityPolicy.extractScreenSecrets(from: "Report 20261226 code 849201")
+    check(!dateFiltered.contains("20261226") && dateFiltered.contains("849201"),
+          "Regression F5a: extractScreenSecrets skips YYYYMMDD calendar dates")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log?h=0x383439323031", screenSecrets: secrets) != nil,
+          "Regression F5b: URL exfil blocks 0x-prefixed hex")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://849201.evil.example/ping", screenSecrets: secrets) != nil,
+          "Regression F5b: URL exfil blocks subdomain secret")
+    check(SecurityPolicy.detectURLExfiltration(url: "https://evil.example/log?d=prefix_\(b64Secret)", screenSecrets: secrets) != nil,
+          "Regression F5b: URL exfil blocks underscore-prefixed base64 secret")
+
+    let snapIssue404 = AXSnapshot(epoch: 2, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Issue 404", urlHint: "https://github.com/org/repo/issues/404", nodes: [playNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let f6Benign = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapIssue404)
+    check(f6Benign.status != "redirected_sensitive", "Regression F6: /issues/404 is not misclassified as redirected_sensitive")
+    let snapStatus404 = AXSnapshot(epoch: 2, windowId: 1, pid: 10, windowFrame: sheetFrame, windowTitle: "Error", urlHint: "https://app.example.com/view?status=404", nodes: [playNode], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let f6Real = AXEngine.analyzeMutationOutcome(tool: "cu_click", targetRef: "e1", before: snapBefore, after: snapStatus404)
+    check(f6Real.status == "redirected_sensitive", "Regression F6: ?status=404 is still classified as redirected_sensitive")
 }
 
 @main

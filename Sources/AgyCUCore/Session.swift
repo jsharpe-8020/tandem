@@ -3036,10 +3036,12 @@ public final class CUSession {
         }
     }
 
-    private func recordScreenSecrets(from text: String) {
+    private func recordScreenSecrets(from text: String, replace: Bool = false) {
         let extracted = SecurityPolicy.extractScreenSecrets(from: text)
-        guard !extracted.isEmpty else { return }
         stateLock.lock()
+        if replace {
+            recentScreenSecrets.removeAll()
+        }
         for tok in extracted where recentScreenSecrets.count < 32 {
             recentScreenSecrets.insert(tok)
         }
@@ -3552,8 +3554,8 @@ public final class CUSession {
             }
         case "extract_page":
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
-            if let pageText = out["text"] as? String, !pageText.isEmpty {
-                recordScreenSecrets(from: pageText)
+            if let pageText = out["text"] as? String {
+                recordScreenSecrets(from: pageText, replace: true)
             }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)

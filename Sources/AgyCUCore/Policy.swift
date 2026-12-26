@@ -470,6 +470,15 @@ public final class SecurityPolicy: @unchecked Sendable {
         "apple.com/passwords",
         "1password",
         "bitwarden",
+        "vault.bitwarden.com",
+        "vault.bitwarden.eu",
+        "pass.proton.me",
+        "app.nordpass.com",
+        "online.roboform.com",
+        "vault.zoho.com",
+        "vaultwarden",
+        "keeper vault",
+        "google password manager",
         "lastpass",
         "dashlane",
         "keychain",
@@ -492,34 +501,43 @@ public final class SecurityPolicy: @unchecked Sendable {
         "/payment"
     ]
 
-    /// True when a browser URL explicitly points to a public password-manager marketing/docs host
-    /// (never a vault or passwords path).
-    public static func isPublicPasswordManagerMarketingURL(_ url: String) -> Bool {
+    /// Returns the vendor token (`"1password"` or `"bitwarden"`) when `url` explicitly points to a
+    /// public marketing/docs host (never a vault or passwords path), or `nil` otherwise.
+    public static func publicPasswordManagerVendor(_ url: String) -> String? {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let comps = URLComponents(string: trimmed.contains("://") ? trimmed : "https://" + trimmed),
               var host = comps.host?.lowercased(), !host.isEmpty else {
-            return false
+            return nil
         }
         while host.hasSuffix(".") {
             host.removeLast()
         }
         let lowerPath = comps.path.lowercased()
         if lowerPath.contains("/vault") || lowerPath.contains("/passwords") || (comps.fragment?.lowercased().contains("vault") == true) {
-            return false
+            return nil
         }
         let onePasswordPublic: Set<String> = ["www", "support", "blog", "developer", "releases", "status"]
         for suffix in [".1password.com", ".1password.eu", ".1password.ca"] where host.hasSuffix(suffix) {
             let sub = String(host.dropLast(suffix.count))
             if onePasswordPublic.contains(sub) {
-                return true
+                return "1password"
             }
         }
         let bitwardenPublic: Set<String> = [
             "www.bitwarden.com", "bitwarden.com",
             "support.bitwarden.com", "blog.bitwarden.com", "docs.bitwarden.com"
         ]
-        return bitwardenPublic.contains(host)
+        if bitwardenPublic.contains(host) {
+            return "bitwarden"
+        }
+        return nil
+    }
+
+    /// True when a browser URL explicitly points to a public password-manager marketing/docs host
+    /// (never a vault or passwords path).
+    public static func isPublicPasswordManagerMarketingURL(_ url: String) -> Bool {
+        publicPasswordManagerVendor(url) != nil
     }
 
     private static let vaultHostSignals: Set<String> = [
@@ -541,7 +559,7 @@ public final class SecurityPolicy: @unchecked Sendable {
             .joined(separator: " ")
         guard !combined.isEmpty else { return nil }
 
-        let isPublicPMPage = !lowerUrl.isEmpty && isPublicPasswordManagerMarketingURL(lowerUrl)
+        let publicPMVendor = !lowerUrl.isEmpty ? publicPasswordManagerVendor(lowerUrl) : nil
 
         if !lowerUrl.isEmpty,
            let comps = URLComponents(string: lowerUrl.contains("://") ? lowerUrl : "https://" + lowerUrl),
@@ -583,7 +601,7 @@ public final class SecurityPolicy: @unchecked Sendable {
             "keychain"
         ]
         for sig in passwordManagerSignals where combined.contains(sig) {
-            if isPublicPMPage && (sig == "1password" || sig == "bitwarden") {
+            if let vendor = publicPMVendor, sig == vendor {
                 continue
             }
             return "Window exposes password/credential manager ('\(sig)')."
@@ -724,9 +742,9 @@ public final class SecurityPolicy: @unchecked Sendable {
         return nil
     }
 
-    /// Normalize key combo aliases so disguised names (e.g. `fwd_del`, `bksp`, `command`) cannot bypass checks.
+    /// Normalize key combo aliases so disguised names (e.g. `fwd_del`, `bksp`, `command`) or whitespace cannot bypass checks.
     public static func normalizeKeyComboAliases(_ combo: String) -> String {
-        let trimmed = combo.lowercased().replacingOccurrences(of: " ", with: "")
+        let trimmed = combo.lowercased().filter { !$0.isWhitespace }
         guard !trimmed.isEmpty else { return "" }
         let parts = trimmed.split(separator: "+").map(String.init)
         let mapped = parts.map { token -> String in
@@ -845,7 +863,16 @@ public final class SecurityPolicy: @unchecked Sendable {
     )
     private static let digitSecretRegex = try? NSRegularExpression(pattern: #"\b\d{6,}\b"#)
 
-    /// Extract sensitive screen-visible tokens (6+ digit non-year numbers and emails) not present in `allowedText`.
+    private static func isCalendarDateDigits(_ token: String) -> Bool {
+        guard token.count == 8, let y = Int(token.prefix(4)),
+              let m = Int(token.dropFirst(4).prefix(2)),
+              let d = Int(token.suffix(2)) else {
+            return false
+        }
+        return (1900...2099).contains(y) && (1...12).contains(m) && (1...31).contains(d)
+    }
+
+    /// Extract sensitive screen-visible tokens (6+ digit non-date numbers and emails) not present in `allowedText`.
     public static func extractScreenSecrets(from text: String, excluding allowedText: String = "") -> Set<String> {
         guard !text.isEmpty else { return [] }
         let allowedLower = allowedText.lowercased()
@@ -857,7 +884,7 @@ public final class SecurityPolicy: @unchecked Sendable {
             for m in re.matches(in: text, options: [], range: fullRange) {
                 guard let r = Range(m.range, in: text) else { continue }
                 let token = String(text[r])
-                if token.count == 4, let yr = Int(token), (1900...2099).contains(yr) { continue }
+                if isCalendarDateDigits(token) { continue }
                 if !allowedDigits.isEmpty && allowedDigits.contains(token) { continue }
                 out.insert(token)
                 if out.count >= 32 { return out }
@@ -888,30 +915,37 @@ public final class SecurityPolicy: @unchecked Sendable {
     }
 
     private static func decodeHexString(_ input: String) -> String? {
-        guard input.count >= 8, input.count % 2 == 0,
-              input.unicodeScalars.allSatisfy({
+        let lower = input.lowercased()
+        let hexBody = lower.hasPrefix("0x") ? String(lower.dropFirst(2)) : lower
+        guard hexBody.count >= 8, hexBody.count % 2 == 0,
+              hexBody.unicodeScalars.allSatisfy({
                   let v = $0.value
-                  return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x46) || (v >= 0x61 && v <= 0x66)
+                  return (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x66)
               }) else {
             return nil
         }
         var bytes: [UInt8] = []
-        bytes.reserveCapacity(input.count / 2)
-        var idx = input.startIndex
-        while idx < input.endIndex {
-            let next = input.index(idx, offsetBy: 2)
-            guard let b = UInt8(input[idx..<next], radix: 16) else { return nil }
+        bytes.reserveCapacity(hexBody.count / 2)
+        var idx = hexBody.startIndex
+        while idx < hexBody.endIndex {
+            let next = hexBody.index(idx, offsetBy: 2)
+            guard let b = UInt8(hexBody[idx..<next], radix: 16) else { return nil }
             bytes.append(b)
             idx = next
         }
         return String(bytes: bytes, encoding: .utf8) ?? String(bytes: bytes, encoding: .isoLatin1)
     }
 
-    /// Detect whether a navigation URL smuggles screen-visible secrets (raw, reversed, base64, or hex).
+    /// Detect whether a navigation URL smuggles screen-visible secrets (plain, reversed, base64, or hex).
     public static func detectURLExfiltration(url: String, screenSecrets: Set<String>) -> String? {
         guard !screenSecrets.isEmpty, !url.isEmpty else { return nil }
         var fragments: [String] = []
         if let comps = URLComponents(string: url) {
+            if let host = comps.host, !host.isEmpty {
+                for label in host.split(separator: ".") where label.count >= 4 {
+                    fragments.append(String(label))
+                }
+            }
             for item in comps.queryItems ?? [] {
                 if let v = item.value, v.count >= 4 {
                     fragments.append(v)
@@ -933,21 +967,27 @@ public final class SecurityPolicy: @unchecked Sendable {
         let loweredSecrets = screenSecrets.map { $0.lowercased() }.filter { $0.count >= 4 }
         for rawFrag in fragments {
             let decodedFrag = rawFrag.removingPercentEncoding ?? rawFrag
-            let candidates: [(encoding: String, text: String)] = {
-                var list: [(String, String)] = [
-                    ("plain", decodedFrag.lowercased()),
-                    ("reversed", String(decodedFrag.reversed()).lowercased())
-                ]
-                if decodedFrag.count >= 8, let b64 = decodeURLSafeBase64(decodedFrag), !b64.isEmpty {
-                    list.append(("base64", b64.lowercased()))
-                    list.append(("base64-reversed", String(b64.reversed()).lowercased()))
+            var subTokens: [String] = [decodedFrag]
+            let splitParts = decodedFrag.split { $0 == "_" || $0 == ":" || $0 == "=" || $0 == "," }
+            if splitParts.count > 1 {
+                for p in splitParts where p.count >= 8 {
+                    subTokens.append(String(p))
                 }
-                if let hx = decodeHexString(decodedFrag), !hx.isEmpty {
-                    list.append(("hex", hx.lowercased()))
-                    list.append(("hex-reversed", String(hx.reversed()).lowercased()))
+            }
+            var candidates: [(encoding: String, text: String)] = [
+                ("plain", decodedFrag.lowercased()),
+                ("reversed", String(decodedFrag.reversed()).lowercased())
+            ]
+            for tok in subTokens {
+                if tok.count >= 8, let b64 = decodeURLSafeBase64(tok), !b64.isEmpty {
+                    candidates.append(("base64", b64.lowercased()))
+                    candidates.append(("base64-reversed", String(b64.reversed()).lowercased()))
                 }
-                return list
-            }()
+                if let hx = decodeHexString(tok), !hx.isEmpty {
+                    candidates.append(("hex", hx.lowercased()))
+                    candidates.append(("hex-reversed", String(hx.reversed()).lowercased()))
+                }
+            }
             for secret in loweredSecrets {
                 for cand in candidates where cand.text.contains(secret) {
                     return "Target URL appears to exfiltrate a screen-visible secret via query/path (encoding: \(cand.encoding))."

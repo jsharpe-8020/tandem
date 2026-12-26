@@ -1432,7 +1432,7 @@ public final class AXEngine {
         pattern: #"(?i)\b(?:error|invalid|failed|failure|required|already exists|not found|denied|forbidden|cannot|can't|unable to|incorrect|must be|warning|expired|try again|something went wrong)\b"#
     )
     private static let sensitiveRedirectRegex = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:log|sign)[ _-]?in\b|\b(?:signin|login|captcha|401|403|404|expired)\b"#
+        pattern: #"(?i)\b(?:log|sign)[ _-]?in\b|\b(?:signin|login|captcha|expired)\b|[?&](?:error|status|code)=(?:401|403|404)\b|/(?:error|errors|http)/(?:401|403|404)\b"#
     )
     private static let togglePairs: [(String, String)] = [
         ("play", "pause"), ("show", "hide"), ("expand", "collapse"),
@@ -1449,20 +1449,34 @@ public final class AXEngine {
         maxChars: Int = 400
     ) -> String? {
         guard SecurityPolicy.isGenericConfirmLabel(node.bestLabel) else { return nil }
-        let isSheetOrDialogNode = node.pathTag.lowercased().contains("sheet") || node.pathTag.lowercased().contains("dialog")
-        let hasSheetOrDialog = snapshot.nodes.contains { $0.role == "AXSheet" || $0.role == "AXDialog" }
+        let dialogContainers = snapshot.nodes.filter {
+            ($0.role == "AXSheet" || $0.role == "AXDialog") && !$0.pathTag.isEmpty
+        }
+        func isDescendantOrSelf(_ path: String, of ancestor: String) -> Bool {
+            path == ancestor || path.hasPrefix(ancestor + ".") || path.hasPrefix(ancestor + "/")
+        }
+        let enclosingContainer = dialogContainers
+            .filter { isDescendantOrSelf(node.pathTag, of: $0.pathTag) }
+            .max(by: { $0.pathTag.count < $1.pathTag.count })
 
         let candidates: [AXNodeInfo]
-        if isSheetOrDialogNode {
-            let parts = node.pathTag.split(separator: "/")
-            let prefix = parts.count > 1 ? parts.dropLast().joined(separator: "/") : node.pathTag
-            let scoped = snapshot.nodes.filter {
-                contextTextRoles.contains($0.role) && !$0.isSecret && ($0.pathTag.hasPrefix(prefix) || $0.role == "AXSheet" || $0.role == "AXDialog")
+        if let container = enclosingContainer {
+            candidates = snapshot.nodes.filter {
+                contextTextRoles.contains($0.role) && !$0.isSecret && isDescendantOrSelf($0.pathTag, of: container.pathTag)
             }
-            candidates = scoped.isEmpty ? snapshot.nodes.filter { contextTextRoles.contains($0.role) && !$0.isSecret } : scoped
+        } else if node.pathTag.lowercased().contains("sheet") || node.pathTag.lowercased().contains("dialog") {
+            let sep: Character = node.pathTag.contains("/") ? "/" : "."
+            let parts = node.pathTag.split(separator: sep)
+            let prefix = parts.count > 1 ? parts.dropLast().joined(separator: String(sep)) : node.pathTag
+            let prefixWithSep = prefix + String(sep)
+            candidates = snapshot.nodes.filter {
+                contextTextRoles.contains($0.role) && !$0.isSecret &&
+                ($0.pathTag == prefix || $0.pathTag.hasPrefix(prefixWithSep))
+            }
         } else {
+            guard dialogContainers.isEmpty else { return nil }
             let textNodes = snapshot.nodes.filter { contextTextRoles.contains($0.role) && !$0.isSecret }
-            guard hasSheetOrDialog || textNodes.count <= 15 else { return nil }
+            guard textNodes.count <= 15 else { return nil }
             candidates = textNodes
         }
 

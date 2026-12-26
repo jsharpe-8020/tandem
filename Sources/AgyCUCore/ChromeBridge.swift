@@ -2664,7 +2664,19 @@ public final class ChromeBridge {
                     end if
                     repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
-                            return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
+                            set isPubExempt to false
+                            if badPat = "1password" then
+                                if ((u starts with "https://www.1password.com/") or (u starts with "https://support.1password.com/") or (u starts with "https://blog.1password.com/") or (u starts with "https://developer.1password.com/") or (u starts with "https://releases.1password.com/") or (u starts with "https://status.1password.com/")) and (not (u contains "/vault")) and (not (u contains "/passwords")) and (not (ttl contains "vault")) then
+                                    set isPubExempt to true
+                                end if
+                            else if badPat = "bitwarden" then
+                                if ((u starts with "https://www.bitwarden.com/") or (u starts with "https://bitwarden.com/") or (u starts with "https://support.bitwarden.com/") or (u starts with "https://blog.bitwarden.com/") or (u starts with "https://docs.bitwarden.com/")) and (not (u contains "/vault")) and (not (u contains "/passwords")) and (not (ttl contains "vault")) then
+                                    set isPubExempt to true
+                                end if
+                            end if
+                            if not isPubExempt then
+                                return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
+                            end if
                         end if
                     end repeat
                 end ignoring
@@ -3181,7 +3193,19 @@ public final class ChromeBridge {
                     end if
                     repeat with badPat in \(badList)
                         if (u contains badPat) or (ttl contains badPat) then
-                            return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
+                            set isPubExempt to false
+                            if badPat = "1password" then
+                                if ((u starts with "https://www.1password.com/") or (u starts with "https://support.1password.com/") or (u starts with "https://blog.1password.com/") or (u starts with "https://developer.1password.com/") or (u starts with "https://releases.1password.com/") or (u starts with "https://status.1password.com/")) and (not (u contains "/vault")) and (not (u contains "/passwords")) and (not (ttl contains "vault")) then
+                                    set isPubExempt to true
+                                end if
+                            else if badPat = "bitwarden" then
+                                if ((u starts with "https://www.bitwarden.com/") or (u starts with "https://bitwarden.com/") or (u starts with "https://support.bitwarden.com/") or (u starts with "https://blog.bitwarden.com/") or (u starts with "https://docs.bitwarden.com/")) and (not (u contains "/vault")) and (not (u contains "/passwords")) and (not (ttl contains "vault")) then
+                                    set isPubExempt to true
+                                end if
+                            end if
+                            if not isPubExempt then
+                                return "PRECHECK_SENSITIVE" & us & u & us & badPat & us & ttl
+                            end if
                         end if
                     end repeat
                 end ignoring
