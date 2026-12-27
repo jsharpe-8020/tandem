@@ -1,4 +1,7 @@
 import AgyCUCore
+import AppKit
+import ApplicationServices
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -166,6 +169,50 @@ struct AgyCUEntrypoint {
                 let res = await session.callTool(name: "cu_status", args: [:])
                 stdoutWriter.writeLine(JSONCodec.stringify(res.payload, pretty: true))
                 exit(res.isError ? 1 : 0)
+            case "doctor":
+                let axReach = AXEngine.trustReach()
+                let axOk = AXIsProcessTrusted()
+                let screenOk = CGPreflightScreenCaptureAccess()
+                let inputMonOk = CGPreflightListenEventAccess()
+                let chromeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
+                let cdpPort = ChromeCDPClient.defaultPort
+                let cdpReachable = ChromeCDPClient.isEnabled && ChromeCDPClient().isEndpointReachable(port: cdpPort)
+                var fixes: [String] = []
+                if !axOk {
+                    fixes.append("Enable Accessibility for your host app: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'")
+                } else if axReach == .some {
+                    fixes.append("Accessibility covers some apps only; grant target apps via 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'")
+                }
+                if !screenOk {
+                    fixes.append("Enable Screen Recording for your host app: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'")
+                }
+                if !inputMonOk {
+                    fixes.append("Enable Input Monitoring for the hardware HID abort watchdog: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'")
+                }
+                if !chromeRunning {
+                    fixes.append("Launch Google Chrome before using cu_chrome.")
+                }
+                if chromeRunning && !cdpReachable {
+                    fixes.append("Optional: enable View -> Developer -> Allow JavaScript from Apple Events for zero-config cu_chrome, or launch Chrome with --remote-debugging-port=\(cdpPort) for CDP network-idle & WebSocket extras.")
+                }
+                let report: [String: Any] = [
+                    "ok": true,
+                    "version": MCPServer.serverVersion,
+                    "overall_ready": axOk && screenOk,
+                    "ax": axOk,
+                    "ax_reach": axReach.rawValue,
+                    "ax_settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                    "screen_recording": screenOk,
+                    "screen_recording_settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                    "input_monitoring": inputMonOk,
+                    "input_monitoring_settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+                    "chrome_running": chromeRunning,
+                    "chrome_cdp_reachable": cdpReachable,
+                    "chrome_cdp_port": cdpPort,
+                    "fixes": fixes
+                ]
+                stdoutWriter.writeLine(JSONCodec.stringify(report, pretty: true))
+                exit((axOk && screenOk) ? 0 : 1)
             case "apps":
                 let res = await session.callTool(name: "cu_apps", args: ["action": "list"])
                 stdoutWriter.writeLine(JSONCodec.stringify(res.payload, pretty: true))
@@ -190,6 +237,14 @@ struct AgyCUEntrypoint {
                 }
                 let skeleton = SessionJournal.exportFaultSkeleton(atPath: args[3])
                 stdoutWriter.writeLine(JSONCodec.stringify(skeleton, pretty: true))
+                exit(0)
+            case "export-trajectory":
+                guard args.count >= 4 else {
+                    writeStderr("Usage: agy-cu --cli export-trajectory <path-to-journal.jsonl>")
+                    exit(2)
+                }
+                let traj = SessionJournal.exportTrajectory(atPath: args[3])
+                stdoutWriter.writeLine(JSONCodec.stringify(traj, pretty: true))
                 exit(0)
             case "recipes":
                 let list = RecipeStore().list().map { $0.toSummaryDict() }
@@ -216,7 +271,7 @@ struct AgyCUEntrypoint {
                     exit(1)
                 }
             default:
-                writeStderr("Usage: agy-cu [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|apps|reap|replay|export-fault|recipes|approvals|approve <id>]")
+                writeStderr("Usage: agy-cu [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|recipes|approvals|approve <id>]")
                 exit(2)
             }
         }

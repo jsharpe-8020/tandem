@@ -197,6 +197,9 @@ public final class CUSession {
     private var imageTransforms: [String: ImageTransform] = [:]
     private var sessionCapturePaths: [String] = []
     private var recentScreenSecrets: Set<String> = []
+    private var taintDetectedInjection: Bool = false
+    private var taintOrigin: String? = nil
+    private var taintSignals: [String] = []
     private var watchdogTripped: Bool = false
     private var sessionReleasedByHardKill: Bool = false
     private var originalAXFlagsByPid: [pid_t: (enhanced: Bool, manual: Bool)] = [:]
@@ -312,7 +315,7 @@ public final class CUSession {
     ]
 
     private static let readOnlyChromeActions: Set<String> = [
-        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors"
+        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "webmcp_list", "audit_layout"
     ]
 
     private static let mutatingTools: Set<String> = [
@@ -320,7 +323,7 @@ public final class CUSession {
     ]
 
     private static let mutatingChromeActions: Set<String> = [
-        "navigate", "eval", "upload_file", "new_tab", "new_window", "close_tab", "close_window"
+        "navigate", "eval", "upload_file", "new_tab", "new_window", "close_tab", "close_window", "click_index", "type_index", "webmcp_call"
     ]
 
     private static func isEffectiveMutation(name: String, args: [String: Any]) -> Bool {
@@ -1237,13 +1240,56 @@ public final class CUSession {
 
     private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
-        let wid = widNum.map { CGWindowID($0) }
-        let bid = args["bundle_id"] as? String
+        var wid = widNum.map { CGWindowID($0) }
+        var bid = args["bundle_id"] as? String
+        if wid == nil, let chromeTabId = try parseStrictInt(args["chrome_tab_id"]) {
+            guard chromeTabId >= 1 else {
+                throw CUError(.invalidParams, "cu_scope chrome_tab_id must be >= 1 (got \(chromeTabId)).")
+            }
+            if let proc = resolveChromeProcess(),
+               let tabsOut = try? chromeBridge.tabs(),
+               let tabItems = tabsOut["tabs"] as? [[String: Any]],
+               let winItems = tabsOut["windows"] as? [[String: Any]],
+               let matchedTab = tabItems.first(where: { ($0["tab_id"] as? Int) == chromeTabId }),
+               let targetChromeWinId = matchedTab["chrome_window_id"] as? Int {
+                let cgWins = ax.listWindows(policy: policy, filterPid: proc.pid).map { ($0.windowId, $0.frame) }
+                let chromeWins: [(chromeWindowId: Int, bounds: GlobalRect?)] = winItems.compactMap { entry in
+                    guard let cwId = entry["chrome_window_id"] as? Int else { return nil }
+                    var rect: GlobalRect?
+                    if let arr = entry["bounds"] as? [Any], arr.count == 4 {
+                        let nums = arr.compactMap { ($0 as? NSNumber)?.doubleValue }
+                        if nums.count == 4 {
+                            rect = GlobalRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                        }
+                    }
+                    return (cwId, rect)
+                }
+                let mapping = ChromeBridge.matchChromeWindowsToCGWindows(chromeWindows: chromeWins, cgWindows: cgWins)
+                if let resolvedCG = mapping[targetChromeWinId] {
+                    wid = resolvedCG
+                }
+            }
+            if wid == nil {
+                bid = "com.google.Chrome"
+            }
+        }
         let background = (args["background"] as? Bool) ?? false
         let focus = background ? false : ((args["focus"] as? Bool) ?? true)
 
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
         let desc = resolved.descriptor
+
+        let taint = snapshotTaintState()
+        if taint.detected && desc.bundleId.lowercased() != "com.google.chrome" && scopedBundleId?.lowercased() != desc.bundleId.lowercased() {
+            try enforceConfirmGate(
+                tool: "cu_scope",
+                args: args,
+                stateBinding: "taint:scope:\(desc.bundleId.lowercased()):\(desc.windowId)",
+                reason: "Untrusted content contained prompt-injection signals (\(taint.signals.joined(separator: ", "))); confirm before switching native scope to '\(desc.bundleId)'.",
+                preview: "cu_scope -> \(desc.bundleId) (\(desc.windowId))",
+                extraDetails: ["injection_signals": taint.signals, "taint_origin": taint.origin ?? ""]
+            )
+        }
 
         let prevWindowId = scopedWindowId
         if focus || !background {
@@ -1563,6 +1609,10 @@ public final class CUSession {
             }
             payload["ax_truncated"] = snap.truncated || snap.nodes.count > maxNodes
             payload["ax_visited"] = snap.visitedCount
+            if snap.windowFrame.width >= 200 && snap.windowFrame.height >= 200 && snap.nodes.count <= 3 && !snap.webRootFound {
+                payload["ax_sparse"] = true
+                payload["grounding_hint"] = "AX tree is sparse (<=3 nodes in window >=200x200). Re-observe with mode:'both', som:true or mode:'ocr' to ground custom canvas/WebGL controls."
+            }
         }
 
         var imageBase64: String?
@@ -1570,7 +1620,21 @@ public final class CUSession {
 
         if mode == "image" || mode == "ocr" || mode == "both" {
             var roiInWindow: WindowRect?
-            if let regionArr = args["region"] as? [Any], regionArr.count == 4 {
+            if let zoomRef = (args["zoom_ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !zoomRef.isEmpty {
+                guard let node = snap.nodes.first(where: { $0.ref == zoomRef }) else {
+                    throw CUError(.staleRef, "Unknown zoom_ref '\(zoomRef)' in current AX snapshot.")
+                }
+                let pad = max(0.0, min(200.0, (args["zoom_pad"] as? NSNumber)?.doubleValue ?? 24.0))
+                let localX = node.frame.x - snap.windowFrame.x - pad
+                let localY = node.frame.y - snap.windowFrame.y - pad
+                let clampedX = max(0.0, localX)
+                let clampedY = max(0.0, localY)
+                let maxW = max(1.0, snap.windowFrame.width - clampedX)
+                let maxH = max(1.0, snap.windowFrame.height - clampedY)
+                let roiW = min(maxW, node.frame.width + pad * 2.0 + min(0.0, localX))
+                let roiH = min(maxH, node.frame.height + pad * 2.0 + min(0.0, localY))
+                roiInWindow = CoordinateSpace.windowRect(x: clampedX, y: clampedY, width: max(1.0, roiW), height: max(1.0, roiH))
+            } else if let regionArr = args["region"] as? [Any], regionArr.count == 4 {
                 let nums = regionArr.compactMap { ($0 as? NSNumber)?.doubleValue }
                 guard nums.count == 4 else {
                     throw CUError(.invalidParams, "region must be [x, y, width, height].")
@@ -1588,6 +1652,17 @@ public final class CUSession {
 
             let mutTime = stateLock.withLock { lastMutationTime }
             let dirtyCrops = (args["dirty_crops"] as? Bool) ?? false
+            let somEnabled = (args["som"] as? Bool) ?? false
+            let somNodes: [(ref: String, rect: GlobalRect)] = somEnabled ? snap.nodes.compactMap { node in
+                guard !node.isSecret, node.frame.width >= 8, node.frame.height >= 8 else { return nil }
+                // Pre-exclude nodes intersecting any secret rect; CaptureEngine also redacts secrets AFTER drawing SOM.
+                if snap.secretRects.contains(where: { sr in
+                    node.frame.x < sr.maxX && node.frame.maxX > sr.x && node.frame.y < sr.maxY && node.frame.maxY > sr.y
+                }) {
+                    return nil
+                }
+                return (ref: node.ref, rect: node.frame)
+            } : []
             let cap = try await capture.captureWindow(
                 windowId: scope.descriptor.windowId,
                 windowFrame: snap.windowFrame,
@@ -1598,7 +1673,8 @@ public final class CUSession {
                 grid: grid,
                 secretRects: snap.secretRects,
                 lastMutationTime: mutTime,
-                dirtyCrops: dirtyCrops
+                dirtyCrops: dirtyCrops,
+                somNodes: somNodes
             )
             stateLock.withLock {
                 imageTransforms[cap.imageId] = cap.transform
@@ -1615,6 +1691,9 @@ public final class CUSession {
                 "pixel_secrets_redacted": cap.redactedSecretCount,
                 "transform": cap.transform.toMetadataDict()
             ]
+            if somEnabled {
+                imageDict["som_count"] = cap.somCount
+            }
             if !cap.dirtyRegions.isEmpty {
                 imageDict["dirty_regions"] = cap.dirtyRegions.map { $0.toArray() }
             }
@@ -1624,6 +1703,11 @@ public final class CUSession {
                 let boxes = try capture.runOCR(cgImage: cap.cgImage)
                 payload["ocr"] = boxes.map { $0.toDict() }
                 payload["ocr_count"] = boxes.count
+                let ocrJoined = boxes.map(\.text).joined(separator: " ")
+                let hits = OutputGuard.annotateInjectionSignals(&payload, text: ocrJoined)
+                if !hits.isEmpty {
+                    recordPromptInjectionTaint(origin: snap.urlHint ?? scope.descriptor.bundleId, signals: hits)
+                }
             }
 
             if inlineImage && (mode == "image" || mode == "both") {
@@ -3054,11 +3138,51 @@ public final class CUSession {
         return recentScreenSecrets
     }
 
+    public static func originOfURL(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty,
+              let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        if let port = comps.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    public func recordPromptInjectionTaint(origin: String?, signals: [String]) {
+        guard !signals.isEmpty else { return }
+        stateLock.lock()
+        taintDetectedInjection = true
+        if let origin, !origin.isEmpty {
+            taintOrigin = origin
+        }
+        var merged = Set(taintSignals)
+        for s in signals { merged.insert(s) }
+        taintSignals = merged.sorted()
+        stateLock.unlock()
+    }
+
+    public func snapshotTaintState() -> (detected: Bool, origin: String?, signals: [String]) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (taintDetectedInjection, taintOrigin, taintSignals)
+    }
+
+    public func clearTaintState() {
+        stateLock.lock()
+        taintDetectedInjection = false
+        taintOrigin = nil
+        taintSignals.removeAll()
+        stateLock.unlock()
+    }
+
     private func clearScope(markHardKilled: Bool = false) {
         input.releaseAllHeldInputs()
         foregroundLock.release()
-        if let wid = scopedWindowId, let lt = leaseTable {
-            lt.releaseWindow(wid, clientId: clientId)
+        if let lt = leaseTable {
+            lt.releaseAll(clientId: clientId)
         }
         capture.stopWarmStream()
         eventObserver.stop()
@@ -3080,6 +3204,9 @@ public final class CUSession {
         imageTransforms.removeAll()
         sessionCapturePaths.removeAll()
         recentScreenSecrets.removeAll()
+        taintDetectedInjection = false
+        taintOrigin = nil
+        taintSignals.removeAll()
         watchdogTripped = false
         sessionReleasedByHardKill = markHardKilled
         stateLock.unlock()
@@ -3332,7 +3459,7 @@ public final class CUSession {
         }
 
         // Default to most recent owned tab for mutating/inspecting actions if no tab_id/window_index/tab_index was passed, avoiding user active-tab hijacks.
-        let tabTargetedActions: Set<String> = ["navigate", "dom_snapshot", "extract_page", "eval", "upload_file"]
+        let tabTargetedActions: Set<String> = ["navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "click_index", "type_index", "webmcp_list", "webmcp_call", "audit_layout"]
         let tabId: Int? = {
             if let explicitTabId { return explicitTabId }
             if wIdx == nil && tIdx == nil && tabTargetedActions.contains(action) {
@@ -3373,10 +3500,14 @@ public final class CUSession {
             }
             modalSheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: proc.pid)
             if action != "tabs", let sheetTitle = modalSheetTitle {
+                var sheetDetails: [String: Any] = ["sheet_title": sheetTitle]
+                if let cgId = ax.listWindows(policy: policy, filterPid: proc.pid).first?.windowId {
+                    sheetDetails["cg_window_id"] = Int(cgId)
+                }
                 throw CUError(
                     .modalSheetOpen,
                     "Google Chrome has an open macOS modal sheet ('\(sheetTitle)') which blocks Apple Events. Wait or ask the human if this dialog belongs to them, or call cu_file_pick(path) / cu_observe(web_only: false) first.",
-                    details: ["sheet_title": sheetTitle]
+                    details: sheetDetails
                 )
             }
         } else if action == "tabs" {
@@ -3417,6 +3548,10 @@ public final class CUSession {
 
         let expectedDomHash = args["expected_dom_hash"] as? String
         let expectSpec = try ChromeBridge.ChromeExpectSpec.parse(args["expect"])
+
+        if let lt = leaseTable, let targetTid = tabId, Self.mutatingChromeActions.contains(action) {
+            try lt.acquireTab(targetTid, clientId: clientId)
+        }
 
         var out: [String: Any]
         switch action {
@@ -3475,6 +3610,7 @@ public final class CUSession {
             let prefWin = (wIdx == nil && bg) ? ownedResources.preferredOwnedChromeWindowId() : nil
             out = try chromeBridge.newTab(url: url, windowIndex: wIdx, background: bg, waitReady: waitReady, timeoutMs: timeoutMs, preferredWindowId: prefWin)
             if let tid = out["tab_id"] as? Int {
+                try? leaseTable?.acquireTab(tid, clientId: clientId)
                 ownedResources.recordChromeTab(
                     tabId: tid,
                     chromeWindowId: out["chrome_window_id"] as? Int,
@@ -3517,6 +3653,7 @@ public final class CUSession {
                 }
             }
             if let tid = out["tab_id"] as? Int {
+                try? leaseTable?.acquireTab(tid, clientId: clientId)
                 ownedResources.recordChromeTab(
                     tabId: tid,
                     chromeWindowId: out["chrome_window_id"] as? Int,
@@ -3547,7 +3684,19 @@ public final class CUSession {
             }
         case "dom_snapshot":
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
-            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            let compact = (args["compact"] as? Bool) ?? false
+            let delta = (args["delta"] as? Bool) ?? false
+            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, compact: compact, delta: delta)
+            var labelText = ""
+            if let els = out["elements"] as? [[String: Any]] {
+                labelText = els.compactMap { $0["label"] as? String }.joined(separator: " ")
+            } else if let lines = out["dom_lines"] as? [String] {
+                labelText = lines.joined(separator: " ")
+            }
+            let hits = OutputGuard.annotateInjectionSignals(&out, text: labelText)
+            if !hits.isEmpty {
+                recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
+            }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -3556,6 +3705,10 @@ public final class CUSession {
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
             if let pageText = out["text"] as? String {
                 recordScreenSecrets(from: pageText, replace: true)
+                let hits = OutputGuard.annotateInjectionSignals(&out, text: pageText)
+                if !hits.isEmpty {
+                    recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
+                }
             }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
@@ -3570,9 +3723,81 @@ public final class CUSession {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
+        case "click_index":
+            guard let idx = try parseStrictInt(args["index"]) else {
+                throw CUError(.invalidParams, "cu_chrome(action:'click_index') requires integer index.")
+            }
+            let info = try chromeBridge.inspectDomIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+            if let destructive = SecurityPolicy.destructiveActionReason(label: info.label, keyCombo: nil) {
+                try enforceConfirmGate(
+                    tool: "cu_chrome",
+                    args: args,
+                    stateBinding: "chrome:click_index:\(tabId ?? 0):\(info.domHash):\(idx)",
+                    reason: destructive,
+                    preview: "click_index [\(idx)] \(info.tag) '\(info.label)'"
+                )
+            }
+            out = try chromeBridge.clickIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? info.domHash)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
+            }
+        case "type_index":
+            guard let idx = try parseStrictInt(args["index"]) else {
+                throw CUError(.invalidParams, "cu_chrome(action:'type_index') requires integer index.")
+            }
+            guard let text = args["text"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'type_index') requires text.")
+            }
+            let clearFirst = (args["clear_first"] as? Bool) ?? true
+            let info = try chromeBridge.inspectDomIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+            if info.isSecret {
+                throw CUError(.secretFieldBlocked, "Blocked type_index into secret/credential field at index \(idx).")
+            }
+            out = try chromeBridge.typeIndex(index: idx, text: text, clearFirst: clearFirst, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? info.domHash)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
+            }
+        case "webmcp_list":
+            out = try chromeBridge.webmcpList(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        case "webmcp_call":
+            guard let toolName = args["tool_name"] as? String, !toolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw CUError(.invalidParams, "cu_chrome(action:'webmcp_call') requires tool_name.")
+            }
+            let toolArgs = (args["tool_args"] as? [String: Any]) ?? [:]
+            if let destructive = SecurityPolicy.destructiveActionReason(label: toolName, keyCombo: nil) {
+                try enforceConfirmGate(
+                    tool: "cu_chrome",
+                    args: args,
+                    stateBinding: "chrome:webmcp_call:\(tabId ?? 0):\(toolName)",
+                    reason: destructive,
+                    preview: "webmcp_call \(toolName)"
+                )
+            }
+            out = try chromeBridge.webmcpCall(toolName: toolName, toolArgs: toolArgs, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+        case "audit_layout":
+            out = try chromeBridge.auditLayout(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
         case "upload_file":
             guard let path = args["path"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'upload_file') requires path.")
+            }
+            let taint = snapshotTaintState()
+            let strictTaint = ProcessInfo.processInfo.environment["AGY_CU_STRICT_TAINT"] == "1"
+            let tabURL = tabId.flatMap { ownedResources.ownedChromeTab($0)?.lastAgentURL }
+            let crossOriginTaint = strictTaint && taint.origin != nil && CUSession.originOfURL(tabURL) != taint.origin
+            if taint.detected || crossOriginTaint {
+                let reason = taint.detected
+                    ? "Untrusted content contained prompt-injection signals (\(taint.signals.joined(separator: ", "))); confirm before uploading local file."
+                    : "Cross-origin upload after reading untrusted origin '\(taint.origin ?? "")'; confirm before uploading local file."
+                try enforceConfirmGate(
+                    tool: "cu_chrome",
+                    args: args,
+                    stateBinding: "taint:upload_file:\(tabId ?? 0):\(path)",
+                    reason: reason,
+                    preview: "upload_file \(URL(fileURLWithPath: path).lastPathComponent)",
+                    extraDetails: ["injection_signals": taint.signals, "taint_origin": taint.origin ?? ""]
+                )
             }
             let selector = args["selector"] as? String
             let triggerSelector = args["trigger_selector"] as? String
@@ -3620,6 +3845,7 @@ public final class CUSession {
             )
             let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
             if isClosed {
+                leaseTable?.releaseTab(targetTid, clientId: clientId)
                 ownedResources.removeChromeTab(tabId: targetTid)
                 journal.recordTabClosed(tabId: targetTid)
             } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
@@ -3655,6 +3881,7 @@ public final class CUSession {
             )
             if let closedIds = out["closed_tab_ids"] as? [Int] {
                 for tid in closedIds {
+                    leaseTable?.releaseTab(tid, clientId: clientId)
                     ownedResources.removeChromeTab(tabId: tid)
                 }
             }
@@ -3674,10 +3901,10 @@ public final class CUSession {
             let urlContains = args["url_contains"] as? String
             out = chromeBridge.networkErrors(urlContains: urlContains, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId)
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|upload_file|close_tab|close_window|console_errors|network_errors.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors.")
         }
 
-        if let expectSpec, ["navigate", "eval", "upload_file"].contains(action) {
+        if let expectSpec, ["navigate", "eval", "upload_file", "click_index", "type_index", "webmcp_call"].contains(action) {
             do {
                 let evidence = try chromeBridge.verifyExpect(
                     expectSpec,
@@ -3780,6 +4007,17 @@ public final class CUSession {
         let expandedPath = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
         if let sensitive = SecurityPolicy.isSensitiveFilePath(expandedPath) {
             throw CUError(.needsHuman, sensitive, details: ["path": expandedPath])
+        }
+        let taint = snapshotTaintState()
+        if taint.detected {
+            try enforceConfirmGate(
+                tool: "cu_file_pick",
+                args: args,
+                stateBinding: "taint:file_pick:\(expandedPath)",
+                reason: "Untrusted content contained prompt-injection signals (\(taint.signals.joined(separator: ", "))); confirm before picking local file.",
+                preview: "cu_file_pick \(URL(fileURLWithPath: expandedPath).lastPathComponent)",
+                extraDetails: ["injection_signals": taint.signals, "taint_origin": taint.origin ?? ""]
+            )
         }
         guard FileManager.default.fileExists(atPath: expandedPath) else {
             throw CUError(.invalidParams, "File does not exist at path '\(expandedPath)'.")

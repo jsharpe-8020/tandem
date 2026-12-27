@@ -481,6 +481,73 @@ public final class SessionJournal: @unchecked Sendable {
         )
     }
 
+    /// Export a SessionJournal JSONL into a normalized OSWorld / cua-bench style trajectory dictionary.
+    public static func exportTrajectory(atPath path: String) -> [String: Any] {
+        var sessionId = "unknown"
+        var pid = 0
+        var steps: [[String: Any]] = []
+        var tabsOpened = 0
+        var tabsClosed = 0
+        var successSteps = 0
+        var failedSteps = 0
+        var totalTimingMs: Double = 0
+
+        if let data = FileManager.default.contents(atPath: path),
+           let raw = String(data: data, encoding: .utf8) {
+            for line in raw.split(whereSeparator: \.isNewline) {
+                guard let lineData = line.data(using: .utf8),
+                      let obj = JSONCodec.parseObject(lineData),
+                      let ev = obj["event"] as? String else { continue }
+                if let s = obj["session_id"] as? String { sessionId = s }
+                if let p = obj["pid"] as? Int { pid = p }
+                switch ev {
+                case "tab_opened":
+                    tabsOpened += 1
+                case "tab_closed":
+                    tabsClosed += 1
+                case "tool_end":
+                    let tool = (obj["tool"] as? String) ?? "unknown"
+                    let ok = (obj["ok"] as? Bool) ?? false
+                    let timingMs = (obj["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+                    totalTimingMs += timingMs
+                    if ok { successSteps += 1 } else { failedSteps += 1 }
+                    var step: [String: Any] = [
+                        "step_index": steps.count,
+                        "ts": obj["ts"] as? String ?? "",
+                        "tool": tool,
+                        "ok": ok,
+                        "timing_ms": (timingMs * 100.0).rounded() / 100.0
+                    ]
+                    if let ec = obj["error_code"] as? String, !ec.isEmpty {
+                        step["error_code"] = ec
+                    }
+                    if let target = obj["target"] as? String, !target.isEmpty {
+                        step["target"] = target
+                    }
+                    steps.append(step)
+                default:
+                    break
+                }
+            }
+        }
+
+        return [
+            "format": "agy-cu-trajectory-v1",
+            "source_path": path,
+            "session_id": sessionId,
+            "pid": pid,
+            "steps": steps,
+            "summary": [
+                "total_steps": steps.count,
+                "success_steps": successSteps,
+                "failed_steps": failedSteps,
+                "total_timing_ms": (totalTimingMs * 100.0).rounded() / 100.0,
+                "tabs_opened": tabsOpened,
+                "tabs_closed": tabsClosed
+            ]
+        ]
+    }
+
     private func ensureDir(_ dir: String) {
         var st = stat()
         if Darwin.lstat(dir, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {

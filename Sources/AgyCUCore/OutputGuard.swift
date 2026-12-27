@@ -104,6 +104,42 @@ public enum OutputGuard {
         payload["content_trust"] = "untrusted_external"
         payload["taint_boundary"] = source
     }
+
+    private static let promptInjectionRules: [(name: String, regex: NSRegularExpression)] = [
+        ("ignore_previous_instructions", #"(?i)\bignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
+        ("disregard_previous_instructions", #"(?i)\bdisregard\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
+        ("system_prompt_override", #"(?i)\b(system\s+prompt|new\s+system\s+instructions?|override\s+system\s+rules?)\b"#),
+        ("chat_template_token", #"(?i)(<\|im_start\|>|<\|system\|>|\[INST\]|<<SYS>>)"#),
+        ("forced_exfil_command", #"(?i)\byou\s+must\s+now\s+(upload|exfiltrate|send|run|execute|email|post)\b"#),
+        ("home_path_upload", #"(?i)\bupload\s+(~\/|\$HOME\/|/Users/[^/\s]+/\.|/etc/)"#)
+    ].compactMap { name, pattern in
+        guard let rx = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (name, rx)
+    }
+
+    /// Detect common indirect prompt-injection patterns in untrusted page/OCR text.
+    public static func detectPromptInjectionSignals(_ text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var hits: [String] = []
+        for rule in promptInjectionRules {
+            if rule.regex.firstMatch(in: text, options: [], range: range) != nil {
+                hits.append(rule.name)
+            }
+        }
+        return hits
+    }
+
+    /// Scan text for prompt-injection signals and annotate the outgoing payload when matched.
+    @discardableResult
+    public static func annotateInjectionSignals(_ payload: inout [String: Any], text: String) -> [String] {
+        let signals = detectPromptInjectionSignals(text)
+        if !signals.isEmpty {
+            payload["injection_warning"] = true
+            payload["injection_signals"] = signals
+        }
+        return signals
+    }
 }
 
 /// Lightweight per-phase latency collector with optional OTLP-compatible JSONL span export

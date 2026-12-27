@@ -70,7 +70,7 @@ public final class ChromeBridge {
     public let osaWorker: PersistentOSAWorker
     public let cdpClient: ChromeCDPClient
     private let domSnapshotLock = NSLock()
-    private var previousDOMFingerprints: [String: (url: String, counts: [String: Int])] = [:]
+    private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
 
     public init(
         osaCache: OSAScriptCache = OSAScriptCache(),
@@ -82,6 +82,32 @@ public final class ChromeBridge {
         self.cdpClient = cdpClient
     }
 
+    public static func formatCompactDOMLine(_ el: [String: Any]) -> String {
+        let idx = (el["index"] as? NSNumber)?.intValue ?? -1
+        let tag = (el["tag"] as? String) ?? "el"
+        let role = (el["role"] as? String) ?? ""
+        let kind = role.isEmpty ? tag : role
+        let label = ((el["label"] as? String) ?? "").replacingOccurrences(of: "\"", with: "\\\"")
+        var parts = ["[\(idx)] \(kind)"]
+        if !label.isEmpty {
+            parts.append("\"\(label)\"")
+        }
+        if let val = el["value"] as? String, !val.isEmpty {
+            let clean = val.replacingOccurrences(of: "\"", with: "\\\"")
+            parts.append("val=\"\(clean)\"")
+        }
+        if (el["redacted"] as? Bool) == true {
+            parts.append("[redacted]")
+        }
+        if (el["disabled"] as? Bool) == true {
+            parts.append("[disabled]")
+        }
+        if (el["is_new"] as? Bool) == true {
+            parts.append("[new]")
+        }
+        return parts.joined(separator: " ")
+    }
+
     /// Annotate newly surfaced interactive DOM elements with `is_new: true` compared
     /// to the previous snapshot of the same tab + URL using length-prefixed multiset counts.
     public func annotateNewElements(
@@ -89,6 +115,16 @@ public final class ChromeBridge {
         url: String,
         elements: [[String: Any]]
     ) -> (elements: [[String: Any]], newCount: Int) {
+        let res = annotateNewElementsWithDelta(tabKey: tabKey, url: url, domHash: "", elements: elements)
+        return (res.elements, res.newCount)
+    }
+
+    public func annotateNewElementsWithDelta(
+        tabKey: String,
+        url: String,
+        domHash: String,
+        elements: [[String: Any]]
+    ) -> (elements: [[String: Any]], newCount: Int, removedCount: Int, unchanged: Bool) {
         func fingerprint(_ el: [String: Any]) -> String {
             let tag = el["tag"] as? String ?? ""
             let role = el["role"] as? String ?? ""
@@ -107,11 +143,14 @@ public final class ChromeBridge {
         if previousDOMFingerprints.count >= 32 {
             previousDOMFingerprints.removeAll()
         }
-        previousDOMFingerprints[tabKey] = (url: url, counts: currentCounts)
+        previousDOMFingerprints[tabKey] = (url: url, domHash: domHash, counts: currentCounts)
         domSnapshotLock.unlock()
 
         guard let prev, prev.url == url else {
-            return (elements, 0)
+            return (elements, 0, 0, false)
+        }
+        if !domHash.isEmpty && !prev.domHash.isEmpty && prev.domHash == domHash && prev.counts == currentCounts {
+            return (elements, 0, 0, true)
         }
         var remaining = prev.counts
         var newCount = 0
@@ -125,7 +164,8 @@ public final class ChromeBridge {
             newCount += 1
             return copy
         }
-        return (tagged, newCount)
+        let removedCount = remaining.values.reduce(0, +)
+        return (tagged, newCount, removedCount, false)
     }
 
     // MARK: - Fail-Closed Security Validators
@@ -2044,16 +2084,9 @@ public final class ChromeBridge {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    public func domSnapshot(
-        maxElements: Int = 120,
-        windowIndex: Int? = nil,
-        tabIndex: Int? = nil,
-        tabId: Int? = nil,
-        expectedUrlContains: String? = nil
-    ) throws -> [String: Any] {
-        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+    public static func domSnapshotScript(maxElements: Int = 120) -> String {
         let clampedMax = min(max(10, maxElements), 300)
-        let js = """
+        return """
         (() => {
           const href = (location.href || '').toLowerCase();
           if (!href.startsWith('http://') && !href.startsWith('https://')) {
@@ -2062,35 +2095,95 @@ public final class ChromeBridge {
           \(ChromeBridge.domHashHelperJS)
           const maxEl = \(clampedMax);
           const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
-          const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+          const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick]';
           let shadowRootsVisited = 0;
+          function isMatchedInteractive(el, style) {
+            if (!el || el.nodeType !== 1) return false;
+            if (el.matches && el.matches(sel)) return true;
+            if (style && style.cursor === 'pointer') {
+              const tag = (el.tagName || '').toLowerCase();
+              if (tag !== 'html' && tag !== 'body' && tag !== 'main' && tag !== 'section' && tag !== 'article') {
+                return true;
+              }
+            }
+            return false;
+          }
           function collectMatching(root, maxScan) {
             const out = [];
-            const walk = (n) => {
+            const seen = new Set();
+            const walk = (n, hasInteractiveAncestor) => {
               if (!n || out.length >= maxScan) return;
-              if (n.nodeType === 1 && n.matches && n.matches(sel)) out.push(n);
-              if (n.shadowRoot) { shadowRootsVisited++; walk(n.shadowRoot); }
+              let matchedSelf = false;
+              if (n.nodeType === 1) {
+                const directMatch = !!(n.matches && n.matches(sel));
+                let cursorMatch = false;
+                if (!directMatch && !hasInteractiveAncestor && typeof window.getComputedStyle === 'function') {
+                  const tag = (n.tagName || '').toLowerCase();
+                  if (tag !== 'html' && tag !== 'body' && tag !== 'svg' && tag !== 'path') {
+                    try {
+                      const cs = window.getComputedStyle(n);
+                      cursorMatch = (cs && cs.cursor === 'pointer' && isMatchedInteractive(n, cs));
+                    } catch (_) {}
+                  }
+                }
+                if (directMatch || cursorMatch) {
+                  if (!seen.has(n)) {
+                    seen.add(n);
+                    out.push(n);
+                  }
+                  matchedSelf = true;
+                }
+              }
+              if (n.shadowRoot) { shadowRootsVisited++; walk(n.shadowRoot, false); }
               if (n.tagName === 'IFRAME') {
-                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body); } catch (_) {}
+                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body, false); } catch (_) {}
               }
               const kids = n.children || [];
-              for (let i = 0; i < kids.length && out.length < maxScan; i++) walk(kids[i]);
+              const nextAnc = hasInteractiveAncestor || matchedSelf;
+              for (let i = 0; i < kids.length && out.length < maxScan; i++) walk(kids[i], nextAnc);
             };
-            walk(root);
+            walk(root, false);
             return out;
+          }
+          function isOccludedByPaintOrder(el, rect) {
+            if (typeof document.elementsFromPoint !== 'function') return false;
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            if (vw <= 0 || vh <= 0) return false;
+            if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) return false;
+            const cx = Math.min(vw - 1, Math.max(0, Math.round(rect.left + rect.width / 2)));
+            const cy = Math.min(vh - 1, Math.max(0, Math.round(rect.top + rect.height / 2)));
+            const hits = document.elementsFromPoint(cx, cy);
+            if (!hits || !hits.length) return false;
+            const top = hits[0];
+            if (!top || top === el) return false;
+            if (typeof el.contains === 'function' && el.contains(top)) return false;
+            if (top.tagName === 'LABEL') {
+              if (typeof top.contains === 'function' && top.contains(el)) return false;
+              if (el.id && top.htmlFor === el.id) return false;
+            }
+            return true;
           }
           const nodes = collectMatching(document.body || document.documentElement, 2500);
           const items = [];
+          const refNodes = [];
           let redactedCount = 0;
+          let occludedCount = 0;
           for (let i = 0; i < nodes.length && items.length < maxEl; i++) {
             const el = nodes[i];
-            const tag = el.tagName.toLowerCase();
+            const tag = (el.tagName || '').toLowerCase();
             const type = (el.getAttribute('type') || '').toLowerCase();
             const rect = el.getBoundingClientRect();
             const isHiddenFile = (tag === 'input' && type === 'file');
             if (!isHiddenFile && (rect.width < 2 || rect.height < 2)) continue;
             const style = window.getComputedStyle(el);
             if (!isHiddenFile && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) continue;
+            if (!isHiddenFile && style.pointerEvents === 'none') continue;
+            if (!isHiddenFile && el.closest && el.closest('[inert]')) continue;
+            if (!isHiddenFile && isOccludedByPaintOrder(el, rect)) {
+              occludedCount++;
+              continue;
+            }
             const role = el.getAttribute('role') || '';
             const aria = el.getAttribute('aria-label') || '';
             const name = el.getAttribute('name') || '';
@@ -2120,8 +2213,9 @@ public final class ChromeBridge {
               ? (aria || assocLabel || placeholder || name || id || '')
               : (aria || assocLabel || el.innerText || el.textContent || placeholder || name || id || '');
             const label = rawLabel.replace(/\\s+/g, ' ').trim().slice(0, 120);
+            const idx = items.length;
             items.push({
-              index: items.length,
+              index: idx,
               tag,
               type: type || undefined,
               role: role || undefined,
@@ -2132,20 +2226,51 @@ public final class ChromeBridge {
               rect: [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)],
               disabled: !!el.disabled
             });
+            refNodes.push(el);
           }
+          const domHash = __agyDomHash();
+          if (typeof window !== 'undefined') {
+            window.__agyDomRefs = { dom_hash: domHash, items: refNodes };
+          }
+          const scroller = document.scrollingElement || document.documentElement || document.body;
+          const scrollTop = Math.max(0, Math.round(window.scrollY || (scroller && scroller.scrollTop) || 0));
+          const scrollHeight = Math.max(0, Math.round((scroller && scroller.scrollHeight) || 0));
+          const vh = Math.max(0, Math.round(window.innerHeight || 0));
+          const pixelsAbove = scrollTop;
+          const pixelsBelow = Math.max(0, scrollHeight - scrollTop - vh);
           return JSON.stringify({
             title: document.title || '',
             url: location.href || '',
-            dom_hash: __agyDomHash(),
+            dom_hash: domHash,
             viewport: [window.innerWidth, window.innerHeight],
+            scroll: {
+              top: scrollTop,
+              height: scrollHeight,
+              viewport_height: vh,
+              pixels_above: pixelsAbove,
+              pixels_below: pixelsBelow
+            },
             element_count: items.length,
+            occluded_count: occludedCount,
             redacted_count: redactedCount,
             shadow_roots_visited: shadowRootsVisited,
             elements: items
           });
         })()
         """
+    }
 
+    public func domSnapshot(
+        maxElements: Int = 120,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        compact: Bool = false,
+        delta: Bool = false
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.domSnapshotScript(maxElements: maxElements)
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
@@ -2169,10 +2294,517 @@ public final class ChromeBridge {
         if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         if let elems = parsed["elements"] as? [[String: Any]] {
             let tabKey = execResult.tabId.map { "tab:\($0)" } ?? "url:\(execResult.url)"
-            let annotated = annotateNewElements(tabKey: tabKey, url: execResult.url, elements: elems)
-            parsed["elements"] = annotated.elements
+            let domHash = (parsed["dom_hash"] as? String) ?? ""
+            let annotated = annotateNewElementsWithDelta(tabKey: tabKey, url: execResult.url, domHash: domHash, elements: elems)
             parsed["new_element_count"] = annotated.newCount
+            var outputElems = annotated.elements
+            if delta {
+                parsed["delta_mode"] = true
+                parsed["unchanged"] = annotated.unchanged
+                parsed["removed_count"] = annotated.removedCount
+                if annotated.unchanged {
+                    outputElems = []
+                } else {
+                    outputElems = annotated.elements.filter { ($0["is_new"] as? Bool) == true }
+                }
+            }
+            if compact {
+                parsed.removeValue(forKey: "elements")
+                parsed["dom_lines"] = outputElems.map { ChromeBridge.formatCompactDOMLine($0) }
+                parsed["compact"] = true
+            } else {
+                parsed["elements"] = outputElems
+            }
         }
+        return parsed
+    }
+
+    // MARK: - Indexed DOM Actions (browser-use style WeakRef/index registry)
+
+    private static let domIndexSecretCheckJS: String = """
+      const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
+      function __agyIsSecretEl(el) {
+        const tag = (el.tagName || '').toLowerCase();
+        const type = (el.getAttribute && (el.getAttribute('type') || '')).toLowerCase();
+        const autocomplete = (el.getAttribute && (el.getAttribute('autocomplete') || '')).toLowerCase();
+        const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+        const name = (el.getAttribute && el.getAttribute('name')) || '';
+        const id = el.id || '';
+        const placeholder = (el.getAttribute && el.getAttribute('placeholder')) || '';
+        let assocLabel = '';
+        if (id && document.querySelector) {
+          const lbl = document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+          if (lbl) assocLabel = (lbl.innerText || lbl.textContent || '').trim();
+        }
+        const meta = [type, name, id, aria, assocLabel, placeholder, autocomplete].join(' ');
+        const isSecret = (tag === 'input' && type === 'password')
+          || autocomplete === 'one-time-code'
+          || autocomplete.includes('password')
+          || autocomplete.startsWith('cc-')
+          || secretRe.test(meta);
+        const rawLabel = isSecret
+          ? (aria || assocLabel || placeholder || name || id || '')
+          : (aria || assocLabel || el.innerText || el.textContent || placeholder || name || id || '');
+        return {
+          tag,
+          type,
+          role: (el.getAttribute && el.getAttribute('role')) || '',
+          label: rawLabel.replace(/\\s+/g, ' ').trim().slice(0, 120),
+          is_secret: isSecret
+        };
+      }
+    """
+
+    public static func inspectDomIndexScript(index: Int, expectedDomHash: String? = nil) -> String {
+        let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return """
+        (() => {
+          \(ChromeBridge.domHashHelperJS)
+          \(ChromeBridge.domIndexSecretCheckJS)
+          const refs = (typeof window !== 'undefined') ? window.__agyDomRefs : null;
+          if (!refs || !Array.isArray(refs.items)) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', message: 'No dom_snapshot refs cached on this page; run dom_snapshot first.' });
+          }
+          const actualHash = __agyDomHash();
+          const expectedHash = \(ChromeBridge.jsStringLiteral(exp)) || refs.dom_hash || '';
+          if (expectedHash && actualHash !== expectedHash) {
+            return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedHash, actual_dom_hash: actualHash });
+          }
+          const idx = \(index);
+          const el = refs.items[idx];
+          if (!el || el.isConnected === false) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', index: idx, count: refs.items.length });
+          }
+          const info = __agyIsSecretEl(el);
+          return JSON.stringify({
+            ok: true,
+            index: idx,
+            tag: info.tag,
+            type: info.type,
+            role: info.role,
+            label: info.label,
+            is_secret: info.is_secret,
+            dom_hash: actualHash
+          });
+        })()
+        """
+    }
+
+    public static func clickIndexScript(index: Int, expectedDomHash: String? = nil) -> String {
+        let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return """
+        (() => {
+          \(ChromeBridge.domHashHelperJS)
+          \(ChromeBridge.domIndexSecretCheckJS)
+          const refs = (typeof window !== 'undefined') ? window.__agyDomRefs : null;
+          if (!refs || !Array.isArray(refs.items)) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', message: 'No dom_snapshot refs cached on this page; run dom_snapshot first.' });
+          }
+          const beforeHash = __agyDomHash();
+          const expectedHash = \(ChromeBridge.jsStringLiteral(exp)) || refs.dom_hash || '';
+          if (expectedHash && beforeHash !== expectedHash) {
+            return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedHash, actual_dom_hash: beforeHash });
+          }
+          const idx = \(index);
+          const el = refs.items[idx];
+          if (!el || el.isConnected === false) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', index: idx, count: refs.items.length });
+          }
+          const info = __agyIsSecretEl(el);
+          if (typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+          }
+          if (typeof el.focus === 'function') el.focus();
+          if (typeof el.click === 'function') el.click();
+          const afterHash = __agyDomHash();
+          return JSON.stringify({
+            ok: true,
+            action: 'click_index',
+            index: idx,
+            tag: info.tag,
+            label: info.label,
+            dom_hash_before: beforeHash,
+            dom_hash_after: afterHash,
+            changed: afterHash !== beforeHash
+          });
+        })()
+        """
+    }
+
+    public static func typeIndexScript(index: Int, text: String, clearFirst: Bool = true, expectedDomHash: String? = nil) -> String {
+        let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return """
+        (() => {
+          \(ChromeBridge.domHashHelperJS)
+          \(ChromeBridge.domIndexSecretCheckJS)
+          const refs = (typeof window !== 'undefined') ? window.__agyDomRefs : null;
+          if (!refs || !Array.isArray(refs.items)) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', message: 'No dom_snapshot refs cached on this page; run dom_snapshot first.' });
+          }
+          const beforeHash = __agyDomHash();
+          const expectedHash = \(ChromeBridge.jsStringLiteral(exp)) || refs.dom_hash || '';
+          if (expectedHash && beforeHash !== expectedHash) {
+            return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedHash, actual_dom_hash: beforeHash });
+          }
+          const idx = \(index);
+          const el = refs.items[idx];
+          if (!el || el.isConnected === false) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', index: idx, count: refs.items.length });
+          }
+          const info = __agyIsSecretEl(el);
+          if (info.is_secret) {
+            return JSON.stringify({ ok: false, error: 'SECRET_FIELD_BLOCKED', index: idx, label: info.label });
+          }
+          if (typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+          }
+          if (typeof el.focus === 'function') el.focus();
+          const incoming = \(ChromeBridge.jsStringLiteral(text));
+          const clearFirst = \(clearFirst ? "true" : "false");
+          if (info.tag === 'input' || info.tag === 'textarea') {
+            const nextVal = clearFirst ? incoming : String(el.value || '') + incoming;
+            const proto = (info.tag === 'textarea' && typeof HTMLTextAreaElement !== 'undefined')
+              ? HTMLTextAreaElement.prototype
+              : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+            const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+            if (desc && typeof desc.set === 'function') {
+              desc.set.call(el, nextVal);
+            } else {
+              el.value = nextVal;
+            }
+          } else {
+            el.textContent = clearFirst ? incoming : String(el.textContent || '') + incoming;
+          }
+          if (typeof el.dispatchEvent === 'function' && typeof Event === 'function') {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const afterHash = __agyDomHash();
+          return JSON.stringify({
+            ok: true,
+            action: 'type_index',
+            index: idx,
+            tag: info.tag,
+            label: info.label,
+            length: incoming.length,
+            dom_hash_before: beforeHash,
+            dom_hash_after: afterHash,
+            changed: afterHash !== beforeHash
+          });
+        })()
+        """
+    }
+
+    public struct DomIndexInfo: Sendable {
+        public let index: Int
+        public let tag: String
+        public let type: String
+        public let role: String
+        public let label: String
+        public let isSecret: Bool
+        public let domHash: String
+    }
+
+    public func inspectDomIndex(
+        index: Int,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
+    ) throws -> DomIndexInfo {
+        guard index >= 0 else {
+            throw CUError(.invalidParams, "DOM element index must be >= 0 (got \(index)).")
+        }
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.inspectDomIndexScript(index: index, expectedDomHash: expectedDomHash)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              let parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse inspectDomIndex result.")
+        }
+        if (parsed["ok"] as? Bool) != true {
+            let err = (parsed["error"] as? String) ?? ""
+            if err == "DOM_HASH_MISMATCH" {
+                throw CUError(.stateMismatch, "Chrome DOM changed before indexed action (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")'). Run dom_snapshot again.")
+            }
+            throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
+        }
+        return DomIndexInfo(
+            index: (parsed["index"] as? NSNumber)?.intValue ?? index,
+            tag: (parsed["tag"] as? String) ?? "",
+            type: (parsed["type"] as? String) ?? "",
+            role: (parsed["role"] as? String) ?? "",
+            label: (parsed["label"] as? String) ?? "",
+            isSecret: (parsed["is_secret"] as? Bool) ?? false,
+            domHash: (parsed["dom_hash"] as? String) ?? ""
+        )
+    }
+
+    public func clickIndex(
+        index: Int,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
+    ) throws -> [String: Any] {
+        guard index >= 0 else {
+            throw CUError(.invalidParams, "DOM element index must be >= 0 (got \(index)).")
+        }
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.clickIndexScript(index: index, expectedDomHash: expectedDomHash)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse click_index result.")
+        }
+        if (parsed["ok"] as? Bool) != true {
+            let err = (parsed["error"] as? String) ?? ""
+            if err == "DOM_HASH_MISMATCH" {
+                throw CUError(.stateMismatch, "Chrome DOM changed before click_index (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
+            }
+            throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return parsed
+    }
+
+    public func typeIndex(
+        index: Int,
+        text: String,
+        clearFirst: Bool = true,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
+    ) throws -> [String: Any] {
+        guard index >= 0 else {
+            throw CUError(.invalidParams, "DOM element index must be >= 0 (got \(index)).")
+        }
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.typeIndexScript(index: index, text: text, clearFirst: clearFirst, expectedDomHash: expectedDomHash)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse type_index result.")
+        }
+        if (parsed["ok"] as? Bool) != true {
+            let err = (parsed["error"] as? String) ?? ""
+            if err == "SECRET_FIELD_BLOCKED" {
+                throw CUError(.secretFieldBlocked, "Blocked type_index into secret/credential field at index \(index).")
+            }
+            if err == "DOM_HASH_MISMATCH" {
+                throw CUError(.stateMismatch, "Chrome DOM changed before type_index (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
+            }
+            throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return parsed
+    }
+
+    // MARK: - WebMCP Discovery & Calling (navigator.modelContext)
+
+    public static func webmcpListScript() -> String {
+        """
+        (() => {
+          const ctx = (typeof navigator !== 'undefined' && navigator.modelContext)
+            ? navigator.modelContext
+            : (typeof window !== 'undefined' ? window.__webmcp : null);
+          if (!ctx) {
+            return JSON.stringify({ ok: true, action: 'webmcp_list', supported: false, count: 0, tools: [] });
+          }
+          let rawTools = [];
+          if (typeof ctx.getTools === 'function') {
+            rawTools = ctx.getTools() || [];
+          } else if (typeof ctx.listTools === 'function') {
+            rawTools = ctx.listTools() || [];
+          } else if (Array.isArray(ctx.tools)) {
+            rawTools = ctx.tools;
+          } else if (ctx.tools && typeof ctx.tools === 'object') {
+            rawTools = Object.keys(ctx.tools).map(k => Object.assign({ name: k }, ctx.tools[k]));
+          }
+          const tools = Array.from(rawTools).map(t => ({
+            name: String((t && t.name) || ''),
+            description: String((t && t.description) || ''),
+            inputSchema: (t && t.inputSchema) || null
+          })).filter(t => t.name.length > 0);
+          return JSON.stringify({ ok: true, action: 'webmcp_list', supported: true, count: tools.length, tools });
+        })()
+        """
+    }
+
+    public static func webmcpCallScript(toolName: String, toolArgsJSON: String, expectedDomHash: String? = nil) -> String {
+        let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return """
+        (() => {
+          \(ChromeBridge.domHashHelperJS)
+          const expectedHash = \(ChromeBridge.jsStringLiteral(exp));
+          if (expectedHash) {
+            const actualHash = __agyDomHash();
+            if (actualHash !== expectedHash) {
+              return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedHash, actual_dom_hash: actualHash });
+            }
+          }
+          const ctx = (typeof navigator !== 'undefined' && navigator.modelContext)
+            ? navigator.modelContext
+            : (typeof window !== 'undefined' ? window.__webmcp : null);
+          if (!ctx) {
+            return JSON.stringify({ ok: false, error: 'WEBMCP_UNSUPPORTED', message: 'Page does not expose navigator.modelContext.' });
+          }
+          const name = \(ChromeBridge.jsStringLiteral(toolName));
+          let parsedArgs = {};
+          try { parsedArgs = JSON.parse(\(ChromeBridge.jsStringLiteral(toolArgsJSON))); } catch (_) {}
+          let res;
+          if (typeof ctx.callTool === 'function') {
+            res = ctx.callTool(name, parsedArgs);
+          } else if (ctx.tools && ctx.tools[name] && typeof ctx.tools[name].execute === 'function') {
+            res = ctx.tools[name].execute(parsedArgs);
+          } else if (Array.isArray(ctx.tools)) {
+            const found = ctx.tools.find(t => t && t.name === name);
+            if (!found || typeof found.execute !== 'function') {
+              return JSON.stringify({ ok: false, error: 'WEBMCP_TOOL_NOT_FOUND', tool_name: name });
+            }
+            res = found.execute(parsedArgs);
+          } else {
+            return JSON.stringify({ ok: false, error: 'WEBMCP_TOOL_NOT_FOUND', tool_name: name });
+          }
+          if (res && typeof res.then === 'function') {
+            return JSON.stringify({ ok: false, error: 'ASYNC_TOOL_REQUIRES_CDP', tool_name: name });
+          }
+          return JSON.stringify({ ok: true, action: 'webmcp_call', tool_name: name, result: res === undefined ? null : res });
+        })()
+        """
+    }
+
+    public func webmcpList(
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let execResult = try executeAtomicJS(ChromeBridge.webmcpListScript(), windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse webmcp_list result.")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return parsed
+    }
+
+    public func webmcpCall(
+        toolName: String,
+        toolArgs: [String: Any] = [:],
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
+    ) throws -> [String: Any] {
+        let trimmed = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CUError(.invalidParams, "cu_chrome(action:'webmcp_call') requires tool_name.")
+        }
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let argsJSON = JSONCodec.stringify(toolArgs)
+        let js = ChromeBridge.webmcpCallScript(toolName: trimmed, toolArgsJSON: argsJSON, expectedDomHash: expectedDomHash)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse webmcp_call result.")
+        }
+        if (parsed["ok"] as? Bool) != true {
+            let err = (parsed["error"] as? String) ?? ""
+            if err == "DOM_HASH_MISMATCH" {
+                throw CUError(.stateMismatch, "Chrome DOM changed before webmcp_call.")
+            }
+            if err == "ASYNC_TOOL_REQUIRES_CDP" {
+                throw CUError(.actionFailed, "WebMCP tool '\(trimmed)' returned a Promise; synchronous Apple Events cannot await promises. Connect CDP (--remote-debugging-port=9222) for async tools.")
+            }
+            throw CUError(.actionFailed, (parsed["message"] as? String) ?? "WebMCP tool '\(trimmed)' failed (\(err)).")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return parsed
+    }
+
+    // MARK: - Live Layout Audit (chrome-devtools-mcp inspired)
+
+    public static func auditLayoutScript() -> String {
+        """
+        (() => {
+          const docEl = document.documentElement || document.body;
+          const vw = Math.round(window.innerWidth || 0);
+          const vh = Math.round(window.innerHeight || 0);
+          const sw = Math.round((docEl && docEl.scrollWidth) || 0);
+          const overflowPx = Math.max(0, sw - vw);
+          const brokenImages = [];
+          const imgs = document.querySelectorAll ? document.querySelectorAll('img') : [];
+          for (let i = 0; i < imgs.length && brokenImages.length < 20; i++) {
+            const img = imgs[i];
+            if (img && img.complete && img.naturalWidth === 0) {
+              brokenImages.push({
+                src: String(img.currentSrc || img.getAttribute('src') || '').slice(0, 180),
+                alt: String(img.getAttribute('alt') || '').slice(0, 80)
+              });
+            }
+          }
+          let clippedTextCount = 0;
+          const allEls = document.querySelectorAll ? document.querySelectorAll('p,span,a,button,h1,h2,h3,h4,li,label,td,th') : [];
+          const scanLimit = Math.min(allEls.length, 600);
+          for (let i = 0; i < scanLimit; i++) {
+            const el = allEls[i];
+            if (!el || !el.clientWidth || el.clientWidth < 10) continue;
+            if (el.scrollWidth > el.clientWidth + 2) {
+              const cs = window.getComputedStyle(el);
+              if (cs && cs.overflowX === 'hidden') {
+                clippedTextCount++;
+              }
+            }
+          }
+          return JSON.stringify({
+            ok: true,
+            action: 'audit_layout',
+            viewport: [vw, vh],
+            scroll_width: sw,
+            horizontal_overflow_px: overflowPx,
+            broken_image_count: brokenImages.length,
+            broken_images: brokenImages,
+            clipped_text_count: clippedTextCount
+          });
+        })()
+        """
+    }
+
+    public func auditLayout(
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let execResult = try executeAtomicJS(ChromeBridge.auditLayoutScript(), windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse audit_layout result.")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
         return parsed
     }
 
@@ -2185,6 +2817,43 @@ public final class ChromeBridge {
           }
           const root = document.querySelector('article') || document.querySelector('main') || document.body;
           const h1 = (document.querySelector('h1')?.innerText || '').trim();
+          let hiddenNodesStripped = 0;
+          function isHiddenElement(el) {
+            if (!el || el.nodeType !== 1) return false;
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return true;
+            if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+            if (el.hidden) return true;
+            if (typeof window.getComputedStyle === 'function') {
+              const s = window.getComputedStyle(el);
+              if (s) {
+                if (s.display === 'none' || s.visibility === 'hidden') return true;
+                const op = parseFloat(s.opacity);
+                if (!isNaN(op) && op < 0.05) return true;
+                const fs = parseFloat(s.fontSize);
+                if (!isNaN(fs) && fs < 2) return true;
+                const bg = (s.backgroundColor || '').trim().toLowerCase();
+                const fg = (s.color || '').trim().toLowerCase();
+                if (fg && bg && fg === bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return true;
+                if (typeof el.getBoundingClientRect === 'function') {
+                  const r = el.getBoundingClientRect();
+                  if (s.overflow === 'hidden' && (r.width < 1 || r.height < 1)) return true;
+                  if (r.width > 0 && r.height > 0 && (r.right < -50 || r.left > (window.innerWidth || 1280) + 5000)) return true;
+                }
+              }
+            }
+            return false;
+          }
+          function hasHiddenAncestor(el) {
+            let cur = el;
+            let depth = 0;
+            while (cur && cur.nodeType === 1 && depth < 16) {
+              if (isHiddenElement(cur)) return true;
+              cur = cur.parentElement;
+              depth++;
+            }
+            return false;
+          }
           function queryAllDeep(node, sel, limit) {
             const out = [];
             const walk = (n) => {
@@ -2212,12 +2881,24 @@ public final class ChromeBridge {
               const pTag = p ? p.tagName : '';
               if (pTag === 'STYLE' || pTag === 'SCRIPT' || pTag === 'NOSCRIPT' || pTag === 'TEMPLATE') continue;
               const txt = (cur.nodeValue || '').trim();
-              if (txt) parts.push(txt);
+              if (!txt) continue;
+              if (p && hasHiddenAncestor(p)) {
+                hiddenNodesStripped++;
+                continue;
+              }
+              parts.push(txt);
             }
             return parts.join(' ').trim();
           }
           function extractDeepText(node, limit) {
-            const base = ((node && node.innerText) || '').replace(/\\n{3,}/g, '\\n\\n');
+            let base = '';
+            const ownerDoc = (node && node.ownerDocument) || document;
+            if (node && ownerDoc && typeof ownerDoc.createTreeWalker === 'function') {
+              base = collectVisibleTextFromRoot(node);
+            } else {
+              base = ((node && node.innerText) || '');
+            }
+            base = base.replace(/\\n{3,}/g, '\\n\\n');
             const shadowParts = [];
             const seenRoots = [];
             const walkShadow = (n) => {
@@ -2231,7 +2912,7 @@ public final class ChromeBridge {
               if (n.tagName === 'IFRAME') {
                 try {
                   if (n.contentDocument && n.contentDocument.body) {
-                    const it = (n.contentDocument.body.innerText || '').trim();
+                    const it = collectVisibleTextFromRoot(n.contentDocument.body);
                     if (it) shadowParts.push(it);
                     walkShadow(n.contentDocument.body);
                   }
@@ -2245,11 +2926,13 @@ public final class ChromeBridge {
             return combined.replace(/\\n{3,}/g, '\\n\\n').slice(0, limit);
           }
           const headings = queryAllDeep(root, 'h1,h2,h3', 30)
-            .map(h => (h.innerText || '').replace(/\\s+/g, ' ').trim())
+            .filter(h => !hasHiddenAncestor(h))
+            .map(h => (h.innerText || h.textContent || '').replace(/\\s+/g, ' ').trim())
             .filter(Boolean);
           const links = queryAllDeep(root, 'a[href]', 80)
+            .filter(a => !hasHiddenAncestor(a))
             .map(a => ({
-              text: (a.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
+              text: (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
               href: a.href
             }))
             .filter(x => x.href && (x.href.startsWith('http://') || x.href.startsWith('https://')))
@@ -2261,6 +2944,7 @@ public final class ChromeBridge {
             h1,
             headings,
             links,
+            hidden_nodes_stripped: hiddenNodesStripped,
             text
           });
         })()

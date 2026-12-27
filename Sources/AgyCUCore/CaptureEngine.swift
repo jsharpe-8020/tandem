@@ -26,6 +26,17 @@ public struct OCRBox: Sendable {
     }
 }
 
+/// Zero-ML Set-of-Marks bounding box drawn in image pixel coordinates (top-left origin).
+public struct SOMBox: Sendable {
+    public let ref: String
+    public let rect: ImageRect
+
+    public init(ref: String, rect: ImageRect) {
+        self.ref = ref
+        self.rect = rect
+    }
+}
+
 /// Result of a window-targeted ScreenCaptureKit screenshot + coordinate transform.
 public struct CaptureResult {
     public let imageId: String
@@ -39,6 +50,7 @@ public struct CaptureResult {
     public let redactedSecretCount: Int
     public let captureSource: String
     public let dirtyRegions: [ImageRect]
+    public let somCount: Int
 
     public init(
         imageId: String,
@@ -51,7 +63,8 @@ public struct CaptureResult {
         cgImage: CGImage,
         redactedSecretCount: Int,
         captureSource: String = "cold_sck",
-        dirtyRegions: [ImageRect] = []
+        dirtyRegions: [ImageRect] = [],
+        somCount: Int = 0
     ) {
         self.imageId = imageId
         self.imagePath = imagePath
@@ -64,6 +77,7 @@ public struct CaptureResult {
         self.redactedSecretCount = redactedSecretCount
         self.captureSource = captureSource
         self.dirtyRegions = dirtyRegions
+        self.somCount = somCount
     }
 }
 
@@ -364,7 +378,8 @@ public final class CaptureEngine {
         grid: Bool = false,
         secretRects: [GlobalRect] = [],
         lastMutationTime: CFAbsoluteTime = 0,
-        dirtyCrops: Bool = false
+        dirtyCrops: Bool = false,
+        somNodes: [(ref: String, rect: GlobalRect)] = []
     ) async throws -> CaptureResult {
         guard hasScreenRecordingPermission() else {
             throw CUError(
@@ -516,14 +531,20 @@ public final class CaptureEngine {
             imageHeight: targetH
         )
 
-        // Render resized image, redact secret fields in pixel space, and optionally draw grid
+        let somBoxes: [SOMBox] = somNodes.compactMap { entry in
+            guard let imgRect = transform.toImageRect(entry.rect) else { return nil }
+            return SOMBox(ref: entry.ref, rect: imgRect)
+        }
+
+        // Render resized image, optionally draw Set-of-Marks BEFORE blacking out secret fields in pixel space, and optionally draw grid
         let rendered = try renderImage(
             croppedCG,
             targetWidth: targetW,
             targetHeight: targetH,
             transform: transform,
             secretRects: secretRects,
-            drawGrid: grid
+            drawGrid: grid,
+            somBoxes: somBoxes
         )
 
         // Encode to JPEG (default) or PNG
@@ -550,19 +571,21 @@ public final class CaptureEngine {
             cgImage: rendered.image,
             redactedSecretCount: rendered.redactedCount,
             captureSource: captureSource,
-            dirtyRegions: mergedDirty
+            dirtyRegions: mergedDirty,
+            somCount: rendered.somCount
         )
     }
 
-    /// Render source CGImage to target pixel dimensions, redact secret rectangles in-place, and optionally draw grid.
+    /// Render source CGImage to target pixel dimensions, optionally draw Set-of-Marks, redact secret rectangles LAST, and optionally draw grid.
     public func renderImage(
         _ source: CGImage,
         targetWidth: Int,
         targetHeight: Int,
         transform: ImageTransform,
         secretRects: [GlobalRect],
-        drawGrid: Bool
-    ) throws -> (image: CGImage, redactedCount: Int) {
+        drawGrid: Bool,
+        somBoxes: [SOMBox] = []
+    ) throws -> (image: CGImage, redactedCount: Int, somCount: Int) {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(
@@ -580,6 +603,12 @@ public final class CaptureEngine {
         ctx.interpolationQuality = .high
         ctx.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
 
+        var somCount = 0
+        if !somBoxes.isEmpty {
+            somCount = drawSetOfMarks(in: ctx, imageWidth: targetWidth, imageHeight: targetHeight, boxes: somBoxes)
+        }
+
+        // CRITICAL INVARIANT: redact secret fields AFTER drawing SOM overlays so zero labels or secret fringe survive.
         var redactedCount = 0
         if !secretRects.isEmpty {
             let imageRects = secretRects.compactMap { transform.toImageRect($0) }
@@ -593,7 +622,71 @@ public final class CaptureEngine {
         guard let out = ctx.makeImage() else {
             throw CUError(.actionFailed, "Failed to finalize rendered CGImage.")
         }
-        return (out, redactedCount)
+        return (out, redactedCount, somCount)
+    }
+
+    /// Draw compact, non-overlapping zero-ML Set-of-Marks (`e1`, `e2`, ...) badges in top-left image space.
+    @discardableResult
+    public func drawSetOfMarks(
+        in ctx: CGContext,
+        imageWidth: Int,
+        imageHeight: Int,
+        boxes: [SOMBox],
+        maxMarks: Int = 80
+    ) -> Int {
+        guard !boxes.isEmpty, imageWidth > 0, imageHeight > 0 else { return 0 }
+        ctx.saveGState()
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, 10.0, nil)
+        let fgColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let badgeBg = CGColor(red: 0.09, green: 0.34, blue: 0.86, alpha: 0.92)
+        let strokeColor = CGColor(red: 0.12, green: 0.45, blue: 0.96, alpha: 0.82)
+        let attrs: [NSAttributedString.Key: Any] = [
+            kCTFontAttributeName as NSAttributedString.Key: font,
+            kCTForegroundColorAttributeName as NSAttributedString.Key: fgColor
+        ]
+
+        var occupiedCells = Set<Int>()
+        var drawn = 0
+        for box in boxes {
+            if drawn >= maxMarks { break }
+            let r = box.rect
+            guard r.width >= 8, r.height >= 8 else { continue }
+            guard r.x < Double(imageWidth), r.y < Double(imageHeight), r.maxX > 0, r.maxY > 0 else { continue }
+
+            let cellX = Int((max(0, r.x)) / 24.0)
+            let cellY = Int((max(0, r.y)) / 16.0)
+            let cellKey = cellY * 10000 + cellX
+            if occupiedCells.contains(cellKey) { continue }
+            occupiedCells.insert(cellKey)
+
+            let bx = max(0.0, r.x)
+            let by = max(0.0, r.y)
+            let bw = min(Double(imageWidth) - bx, r.width)
+            let bh = min(Double(imageHeight) - by, r.height)
+            guard bw >= 8, bh >= 8 else { continue }
+
+            let cgRectY = Double(imageHeight) - (by + bh)
+            ctx.setStrokeColor(strokeColor)
+            ctx.setLineWidth(1.5)
+            ctx.stroke(CGRect(x: bx, y: cgRectY, width: bw, height: bh))
+
+            let attrStr = NSAttributedString(string: box.ref, attributes: attrs)
+            let line = CTLineCreateWithAttributedString(attrStr)
+            let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+            let pillW = ceil(bounds.width) + 6
+            let pillH = ceil(bounds.height) + 4
+            let pillX = min(max(0.0, bx), max(0.0, Double(imageWidth) - pillW))
+            let pillTopY = min(max(0.0, by), max(0.0, Double(imageHeight) - pillH))
+            let pillCGY = Double(imageHeight) - pillTopY - pillH
+
+            ctx.setFillColor(badgeBg)
+            ctx.fill(CGRect(x: pillX, y: pillCGY, width: pillW, height: pillH))
+            ctx.textPosition = CGPoint(x: pillX + 3, y: pillCGY + 2)
+            CTLineDraw(line, ctx)
+            drawn += 1
+        }
+        ctx.restoreGState()
+        return drawn
     }
 
     /// Black out secret rectangles (top-left `ImageRect` space) inside a standard bottom-left `CGContext`.

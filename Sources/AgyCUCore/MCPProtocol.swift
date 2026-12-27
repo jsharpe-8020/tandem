@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "agy-cu"
-    public static let serverVersion = "3.2.0"
+    public static let serverVersion = "3.3.0"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",
@@ -25,16 +25,14 @@ public final class MCPServer: @unchecked Sendable {
     ]
 
     public static let serverInstructions = """
-        agy-cu v3.2 rules:
-        - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/eval/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope.
-        - Window IDs: cu_apps(list) returns CGWindowID (`window_id`) for cu_scope/cu_observe/cu_run. cu_chrome returns AppleScript `chrome_window_id` & `tab_id` (plus `cg_window_id` on new_window). Never pass `chrome_window_id` to cu_scope/cu_observe.
-        - Chrome isolation: use new_window(background:true) or persistent `tab_id` instead of the user's active tab.
-        - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` tokens are blocked.
-        - v3.1 controls: `expected_state_hash` (native) & `expected_dom_hash` (Chrome); retained AX reads on cu_observe (`snapshot_id`, `search`, `expand_ref`, `inspect_ref`, `read_text_ref`); `idempotency_key` + `dispatch_status` (never blindly retry `uncertain`); `expect` receipts on cu_chrome; approve CONFIRM_REQUIRED via `agy-cu --cli approve <id>` + `confirm_token`.
-        - v3.2 controls: `ax_reach` per-app TCC detection; out-of-process `--grip-helper` stuck-key crash reaper; context-aware generic buttons + key aliases + URL secret-exfil guard; zero-token `outcome` diffs on mutations; optional `dirty_crops: true` on `cu_observe`.
-        - Menus: `include_menus: true` on cu_observe/cu_run (auto in cu_run for MenuBarItem/MenuItem).
-        - Watchdog: untagged CGEvent/AppleScript trips USER_TOOK_OVER. Use cu_* tools, `background: true` for coexistence, and re-call cu_scope after USER_TOOK_OVER.
-        - Prefer cu_script (JSC, all 16 tools) for multi-step flows; call cu_release() when done.
+        agy-cu v3.3 rules:
+        - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/click_index/type_index/eval/webmcp_list/webmcp_call/audit_layout/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope (accepts `chrome_tab_id`).
+        - Window IDs: cu_apps(list) -> CGWindowID (`window_id`). cu_chrome -> `chrome_window_id`/`tab_id` + `cg_window_id` on tabs/new_window/MODAL_SHEET_OPEN. Never pass `chrome_window_id` to cu_scope.
+        - Isolation: use new_window(background:true) or `tab_id` (don't hijack active tab).
+        - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` blocked.
+        - Controls: `expected_state_hash` / `expected_dom_hash`, retained AX reads (`snapshot_id`/`search`/`expand_ref`/`inspect_ref`/`read_text_ref`), `idempotency_key`+`dispatch_status`, `expect` receipts, `confirm_token` (`agy-cu --cli approve <id>`).
+        - v3.2/v3.3: `ax_reach`, `--grip-helper`, `outcome` diffs, `dirty_crops:true`, `dom_snapshot` occlusion/`compact`/`delta`/`click_index`/`type_index`, `webmcp_*`, `audit_layout`, hidden-text scrubbing + taint escalation, `som:true`, `zoom_ref`, `ax_sparse`, `--cli doctor|export-trajectory`.
+        - Menus: `include_menus:true`. Watchdog: untagged input trips USER_TOOK_OVER; use `background:true`. Prefer cu_script; call cu_release().
         """
 
     private let session: CUSession
@@ -138,6 +136,7 @@ public final class MCPServer: @unchecked Sendable {
                     "type": "object",
                     "properties": [
                         "window_id": ["type": "integer", "description": "Target macOS CGWindowID from cu_apps(action:'list') (or cg_window_id from cu_chrome new_window). Do NOT pass chrome_window_id."],
+                        "chrome_tab_id": ["type": "integer", "description": "Optional persistent Chrome tab_id to auto-resolve its owning macOS CGWindowID."],
                         "bundle_id": ["type": "string", "description": "Fallback bundle_id to pick the frontmost/first window."],
                         "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
                         "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."]
@@ -179,7 +178,10 @@ public final class MCPServer: @unchecked Sendable {
                         "offset": ["type": "integer", "description": "Offset for retained search/read_text_ref."],
                         "limit": ["type": "integer", "description": "Page size for retained search/expand_ref."],
                         "length": ["type": "integer", "description": "Max chars for read_text_ref (default 4096)."],
-                        "dirty_crops": ["type": "boolean", "description": "Crop warm capture to changed dirty rects (<50% area)."]
+                        "dirty_crops": ["type": "boolean", "description": "Crop warm capture to changed dirty rects (<50% area)."],
+                        "som": ["type": "boolean", "description": "Overlay zero-ML Set-of-Marks (e1..eN) ref badges on image captures (non-secret elements only, drawn before secret black-out)."],
+                        "zoom_ref": ["type": "string", "description": "Optional AX ref to crop the capture ROI around at native resolution."],
+                        "zoom_pad": ["type": "number", "description": "Padding points around zoom_ref ROI (default 24, range 0..200)."]
                     ]
                 ]
             ],
@@ -361,7 +363,7 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -379,6 +381,13 @@ public final class MCPServer: @unchecked Sendable {
                         "timeout_ms": ["type": "integer", "minimum": 500, "maximum": 30000, "description": "Wait timeout in ms for wait_ready (default 8000)."],
                         "js": ["type": "string", "description": "Single synchronous JS expression or invoked IIFE (() => { ... })() (required for eval; multi-statement blocks and cookie/storage/network/prototype tokens are blocked)."],
                         "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."],
+                        "compact": ["type": "boolean", "description": "For dom_snapshot: return compact one-line dom_lines instead of verbose element dicts."],
+                        "delta": ["type": "boolean", "description": "For dom_snapshot: return only newly surfaced elements (or unchanged:true) vs prior snapshot of this tab."],
+                        "index": ["type": "integer", "minimum": 0, "description": "Element index from the latest dom_snapshot for click_index/type_index."],
+                        "text": ["type": "string", "description": "Text to enter for type_index (secret fields blocked)."],
+                        "clear_first": ["type": "boolean", "description": "For type_index: replace existing value (default true)."],
+                        "tool_name": ["type": "string", "description": "WebMCP tool name for webmcp_call."],
+                        "tool_args": ["type": "object", "description": "JSON arguments object for webmcp_call."],
                         "path": ["type": "string", "description": "Local non-sensitive file path to populate into Chrome <input type=\"file\"> (required for upload_file)."],
                         "selector": ["type": "string", "description": "Optional CSS selector for target <input type=\"file\"> (searched across document and open Shadow DOM)."],
                         "trigger_selector": ["type": "string", "description": "Optional CSS selector for upload button/trigger to click while intercepting HTMLInputElement.prototype.click so Chrome never opens NSOpenPanel."],

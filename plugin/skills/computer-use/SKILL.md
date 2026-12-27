@@ -3,7 +3,7 @@ name: computer-use
 description: Native macOS computer use and Google Chrome browser control via agy-cu MCP (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel picker). Activate automatically whenever a task involves Google Chrome, open browser tabs, logged-in websites (X, LinkedIn, Gmail, Notion, Cal.com, GitHub web UI, dashboards), uploading or attaching files, posting, clicking/typing in web or macOS apps, or reading live UI on macOS — even when the user does not mention agy-cu.
 ---
 
-# Native macOS Computer Use (`agy-cu` v3.2.0)
+# Native macOS Computer Use (`agy-cu` v3.3.0)
 
 ## When to Use Automatically
 
@@ -53,3 +53,11 @@ Use `computer-use` (`cu_chrome` / `cu_scope` / `cu_file_pick`) automatically —
 - **Context-aware destructive gates, key aliases, vault precision & URL exfil guard:** Normalizes disguised key aliases (`fwd_del`, `bksp`, `command`), separates anywhere vs. first-word-only commit verbs, inspects dialog text around generic buttons (`OK`, `Yes`, `Continue`, `Next`), exempts public password-manager marketing URLs while catching real/self-hosted vaults, and blocks `cu_chrome` navigation URLs smuggling screen-visible secrets (plain, reversed, base64, hex).
 - **Zero-token post-click `outcome` diffs:** `cu_click` and mutations attach `outcome` (`changed` | `no_op` | `toggled` | `alert_or_error` | `redirected_sensitive`, plus `new_alerts`, `target_before`/`target_after`, `url_warning`) directly from local AX diffs.
 - **ScreenCaptureKit dirty-rect crop mode (`dirty_crops: true`):** Merges/pads `SCStreamFrameInfo.dirtyRects` (filtering noise `< 400 px^2`) and crops warm `SCStream` captures to changed regions when union area `< 50%` of the window, returning `dirty_regions` metadata.
+
+## v3.3.0 Ecosystem Controls
+
+- **Browser grounding (`dom_snapshot` + `click_index`/`type_index` + `audit_layout`):** Paint-order `elementsFromPoint` occlusion filtering, `pointer-events: none` / `[inert]` skipping, custom clickable detection, scroll-depth hints (`pixels_above`/`pixels_below`), token-lean `compact: true` / `delta: true` modes, DOM-hash-bound `click_index` / `type_index` actions, and read-only `audit_layout`.
+- **Native WebMCP bridge (`webmcp_list` / `webmcp_call`):** Discovers and invokes typed `navigator.modelContext` page tools (sync via Apple Events; destructive names gated via `CONFIRM_REQUIRED`).
+- **Input-side prompt-injection hygiene & taint escalation:** `extract_page` strips hidden-text traps (`opacity: 0`, `font-size < 2px`, `aria-hidden="true"`, off-screen, same-color text) and reports `hidden_nodes_stripped`; `OutputGuard` flags injection patterns and escalates subsequent `upload_file`, `cu_file_pick`, and cross-app `cu_scope` calls to `CONFIRM_REQUIRED` until `cu_release`.
+- **Zero-ML Set-of-Marks (`som: true`), `zoom_ref`, & `ax_sparse`:** Draws compact `e1..eN` overlays strictly before secret pixel redaction, supports native-resolution `zoom_ref` ROI crops, and flags sparse AX windows (`ax_sparse: true`).
+- **Unified seam, tab leases, CDP network-idle, & CLI:** `MODAL_SHEET_OPEN` returns `cg_window_id`, `cu_scope` accepts `chrome_tab_id`, `ResourceLeaseTable.acquireTab` prevents concurrent multi-agent tab edits, `CDPNetworkTracker` exposes network-idle waits, and `--cli doctor` / `--cli export-trajectory` streamline setup and eval export.

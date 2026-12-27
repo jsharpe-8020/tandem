@@ -1,5 +1,5 @@
 {
   "name": "computer-use",
-  "version": "3.2.0",
-  "description": "Native macOS Computer Use MCP server v3.2 (OnlyTerp-inspired resilience & verification controls: per-app Accessibility TCC reach detection, out-of-process Grip stuck-key crash reaper, context-aware generic buttons + key aliases + URL secret-exfiltration guard, zero-token post-click outcome diffs, ScreenCaptureKit dirty-rect crop mode; plus all v3.1 NOCA controls, OSAKit/CDP Chrome bridge, resident daemon, --profile minimal, StuckDetector, SessionJournal reaper, JavaScriptCore cu_script, and cu_run micro-VM)."
+  "version": "3.3.0",
+  "description": "Native macOS Computer Use MCP server v3.3 (ecosystem grounding, WebMCP, prompt-injection hygiene, taint escalation, zero-ML Set-of-Marks & zoom_ref, unified Chrome/desktop seam, tab leases, CDP network-idle tracker, --cli doctor & export-trajectory; plus all v3.2 OnlyTerp and v3.1 NOCA controls)."
 }

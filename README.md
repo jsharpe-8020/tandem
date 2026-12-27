@@ -104,6 +104,14 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
 - **Unit Test Suite (`agy-cu-tests`):** **579/579 native checks pass, 0 failed** (`make test`).
 
+### What's New in v3.3.0 (Ecosystem Grounding, WebMCP, Injection Hygiene & Taint Controls)
+
+- **Browser grounding (`dom_snapshot`, `click_index`, `type_index`, `audit_layout`):** Adds `document.elementsFromPoint` paint-order occlusion checks, `pointer-events: none`/`[inert]` filtering, custom clickable discovery, scroll-depth metadata (`pixels_above`/`pixels_below`), `compact: true` / `delta: true` token-lean modes, DOM-hash-bound indexed actions (`SECRET_FIELD_BLOCKED` + destructive confirmation), and live layout audits (`horizontal_overflow_px`, `broken_images`, `clipped_text_count`).
+- **Native WebMCP bridge (`webmcp_list` / `webmcp_call`):** Discovers and invokes `navigator.modelContext` page tools under existing `Policy` / `CONFIRM_REQUIRED` gates.
+- **Hidden-text prompt-injection scrubbing & cross-boundary taint escalation:** `extract_page` strips hidden-text traps (`opacity: 0`, `font-size < 2px`, `aria-hidden="true"`, off-screen, same-color text); `OutputGuard` detects indirect prompt-injection signals and escalates subsequent `upload_file`, `cu_file_pick`, and cross-app `cu_scope` transitions to `CONFIRM_REQUIRED` until `cu_release`.
+- **Zero-ML Set-of-Marks (`som: true`), `zoom_ref`, & `ax_sparse`:** Draws `e1..eN` ref badges strictly before secret pixel redaction, crops native-resolution ROIs around any AX `ref`, and flags sparse canvas/WebGL windows (`ax_sparse: true`).
+- **Unified Chrome ↔ desktop seam, tab leases, CDP network-idle, & CLI:** Returns `cg_window_id` inline on `MODAL_SHEET_OPEN`, accepts `chrome_tab_id` on `cu_scope`, wires `ResourceLeaseTable.acquireTab` into `cu_chrome`, tracks CDP in-flight requests for network-idle waits, and adds `--cli doctor` (TCC deep links) and `--cli export-trajectory`.
+
 ### What's New in v3.2.0 (OnlyTerp-Inspired Resilience & Verification Controls)
 
 - **macOS 27.3+ per-app Accessibility TCC detection (`ax_reach`):** Dynamically resolves `kAXTrustedCheckOptionTargetBundleIdentifier` / `kAXTrustedCheckTargetAllApplications` via `dlsym` to distinguish `none` / `some` / `all` in `cu_status` and fail closed with exact remediation when scoping an unpermitted app.

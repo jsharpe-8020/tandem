@@ -51,6 +51,52 @@ public final class CDPErrorRingBuffer: @unchecked Sendable {
     }
 }
 
+/// Thread-safe tracker for in-flight CDP network requests enabling deterministic network-idle waits.
+public final class CDPNetworkTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight: [String: CFAbsoluteTime] = [:]
+    private var lastActivityTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+    public init() {}
+
+    public func onRequestStarted(requestId: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        guard !requestId.isEmpty else { return }
+        lock.lock()
+        inFlight[requestId] = now
+        lastActivityTime = now
+        lock.unlock()
+    }
+
+    public func onRequestEnded(requestId: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        guard !requestId.isEmpty else { return }
+        lock.lock()
+        inFlight.removeValue(forKey: requestId)
+        lastActivityTime = now
+        lock.unlock()
+    }
+
+    private func pruneLocked(now: CFAbsoluteTime, staleThresholdSec: Double) {
+        if inFlight.isEmpty { return }
+        let cutoff = now - staleThresholdSec
+        inFlight = inFlight.filter { $0.value >= cutoff }
+    }
+
+    public func inFlightCount(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(), staleThresholdSec: Double = 30.0) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: now, staleThresholdSec: staleThresholdSec)
+        return inFlight.count
+    }
+
+    public func idleDurationMs(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(), staleThresholdSec: Double = 30.0) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: now, staleThresholdSec: staleThresholdSec)
+        if !inFlight.isEmpty { return 0 }
+        return max(0, (now - lastActivityTime) * 1000.0)
+    }
+}
+
 /// Zero-dependency persistent Chrome DevTools Protocol (CDP) WebSocket client.
 /// Strictly loopback-only (`isCDPLoopbackHost`) on BOTH HTTP discovery and WebSocket URLs.
 /// Pools one live WebSocket per targetId with passive console/network error ring buffers.
@@ -73,6 +119,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
         var domainsEnabled = false
         let consoleErrors = CDPErrorRingBuffer(capacity: 50, maxStringLength: 500)
         let networkErrors = CDPErrorRingBuffer(capacity: 50, maxStringLength: 500)
+        let networkTracker = CDPNetworkTracker()
 
         init(targetId: String, wsURL: URL, task: URLSessionWebSocketTask) {
             self.targetId = targetId
@@ -347,6 +394,25 @@ public final class ChromeCDPClient: @unchecked Sendable {
         return conn.networkErrors.snapshot()
     }
 
+    public func inFlightRequestCount(for target: TargetInfo) -> Int {
+        guard let conn = getOrCreateConnection(target: target) else { return 0 }
+        ensurePassiveDomains(conn)
+        return conn.networkTracker.inFlightCount()
+    }
+
+    public func waitForNetworkIdle(target: TargetInfo, idleMs: Double = 300.0, timeoutMs: Double = 5000.0) -> Bool {
+        guard let conn = getOrCreateConnection(target: target) else { return false }
+        ensurePassiveDomains(conn)
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0.05, timeoutMs / 1000.0)
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if conn.networkTracker.idleDurationMs() >= idleMs {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        return conn.networkTracker.idleDurationMs() >= idleMs
+    }
+
     public func disconnect(targetId: String) {
         poolLock.lock()
         let conn = connections.removeValue(forKey: targetId)
@@ -553,6 +619,14 @@ public final class ChromeCDPClient: @unchecked Sendable {
                 "line": details["lineNumber"] as? Int ?? 0,
                 "col": details["columnNumber"] as? Int ?? 0
             ])
+        case "Network.requestWillBeSent":
+            if let reqId = params["requestId"] as? String {
+                conn.networkTracker.onRequestStarted(requestId: reqId)
+            }
+        case "Network.loadingFinished":
+            if let reqId = params["requestId"] as? String {
+                conn.networkTracker.onRequestEnded(requestId: reqId)
+            }
         case "Network.responseReceived":
             let resp = params["response"] as? [String: Any] ?? [:]
             let status = resp["status"] as? Int ?? 0
@@ -565,6 +639,9 @@ public final class ChromeCDPClient: @unchecked Sendable {
                 "status_text": resp["statusText"] as? String ?? ""
             ])
         case "Network.loadingFailed":
+            if let reqId = params["requestId"] as? String {
+                conn.networkTracker.onRequestEnded(requestId: reqId)
+            }
             conn.networkErrors.append([
                 "kind": "load_failed",
                 "error_text": params["errorText"] as? String ?? "unknown",
