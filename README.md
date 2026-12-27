@@ -1,4 +1,6 @@
-# agy-cu — Native macOS Computer Use Engine
+# Tandem — Native macOS Computer Use Engine
+
+> **Renamed from `agy-cu` (`agy-computer-use`)** — `install.sh` keeps an `agy-cu -> tandem` compatibility symlink, `TANDEM_*` env vars fall back to `AGY_CU_*`, and `~/.config/tandem/policy.json` falls back to `~/.config/agy-cu/policy.json`.
 
 *"Another macOS screenshot wrapper? Legacy `NSButton` clicks still take 137.9 ms — no wrapper cheats macOS physics. Here is where the real 3.33x speedup, 46.7% token cut, and mouse/keyboard coexistence actually come from."*
 
@@ -6,39 +8,39 @@ Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringi
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-dark.svg">
-  <img alt="agy-cu verified macOS benchmark summary: 3.33x faster live UI runs, -46.7% output tokens, 8.7 ms AX tree read, 19.6 ms human HID abort, 13/13 faults" src="docs/assets/bench-light.svg" width="900">
+  <img alt="Tandem verified macOS benchmark summary: 3.33x faster live UI runs, -46.7% output tokens, 8.7 ms AX tree read, 19.6 ms human HID abort, 13/13 faults" src="docs/assets/bench-light.svg" width="900">
 </picture>
 
-![Player 3 Joins the Open Arcade — agy-cu](docs/assets/cu-gemini.gif)
+![Player 3 Joins the Open Arcade — Tandem](docs/assets/cu-gemini.gif)
 
 ## 60-Second Setup (Works With Every MCP Client)
 
 ```bash
-git clone https://github.com/jsharpe-8020/agy-computer-use && cd agy-computer-use && make install && make bench-quick
+git clone https://github.com/jsharpe-8020/tandem && cd tandem && make install && make bench-quick
 ```
 
 Run `make test` anytime to verify all unit tests before installing.
 
 For **Antigravity**, `make install` automatically installs the binary, plugin manifest (`plugin/plugin.json`), `mcp_config.json`, intent-driven auto-routing skill (`plugin/skills/computer-use/SKILL.md`), and removes duplicate entries in `~/.gemini/config/mcp_config.json` so all **16 MCP tools** load cleanly without spawning two server instances.
 
-For **Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), Codex, or Cline**, add `agy-cu` to your MCP config (or keep it only here if you don't install via Antigravity plugin):
+For **Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), Codex, or Cline**, add `tandem` to your MCP config (or keep it only here if you don't install via Antigravity plugin):
 
 ```json
 {
   "mcpServers": {
     "computer-use": {
-      "command": "~/.gemini/config/plugins/computer-use/bin/agy-cu",
+      "command": "~/.gemini/config/plugins/computer-use/bin/tandem",
       "args": []
     }
   }
 }
 ```
 
-> Replace `~` with `$HOME` if your MCP client does not expand `~`.
+> Replace `~` with `$HOME` if your MCP client does not expand `~`. Existing `.../bin/agy-cu` configs continue to work via the compatibility symlink.
 
-### Make Your Agent Use `agy-cu` Automatically (Zero Manual Prompts)
+### Make Your Agent Use Tandem Automatically (Zero Manual Prompts)
 
-So you never have to type *"use agy-cu"* before browser or Mac GUI tasks, combine the bundled intent-driven skill (`plugin/skills/computer-use/SKILL.md`) with the 5-line routing rule for Antigravity, Claude Code, Cursor, or Codex in **[`docs/AUTO_ROUTING.md`](docs/AUTO_ROUTING.md)**.
+So you never have to type *"use Tandem"* before browser or Mac GUI tasks, combine the bundled intent-driven skill (`plugin/skills/computer-use/SKILL.md`) with the 5-line routing rule for Antigravity, Claude Code, Cursor, or Codex in **[`docs/AUTO_ROUTING.md`](docs/AUTO_ROUTING.md)**.
 
 ## Public Arcade Challenge (Fault #14)
 
@@ -102,7 +104,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`agy-cu-tests`):** **625/625 native checks pass, 0 failed** (`make test`).
+- **Unit Test Suite (`tandem-tests`):** **627/627 native checks pass, 0 failed** (`make test`).
 
 ### What's New in v3.3.0 (Ecosystem Grounding, WebMCP, Injection Hygiene & Taint Controls)
 
@@ -123,7 +125,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ### What's New in v3.1.0 (5 NOCA-Inspired Out-of-Model Controls)
 
 - **Pre-click occlusion & state/DOM hash binding:** `CGEvent` clicks and drags call `topmostWindowAtPoint` before dispatch and fail closed with `WINDOW_OCCLUDED` when another window slides over the target. Native mutations accept `expected_state_hash`; Chrome `eval`/`upload_file` accept `expected_dom_hash` (computed in-page via FNV-1a 64-bit, excluding password values) and fail closed with `STATE_MISMATCH` on drift.
-- **Single-use exact-call approvals (`confirm_token`):** `CONFIRM_REQUIRED` emits a state-bound `approval_id` (`~/.cache/agy-cu/approvals.json`, `0600`, symlink-refused) and CLI command `agy-cu --cli approve <id>`. Passing `confirm_token` consumes the approval once only if `(tool, canonicalArgsHash, stateBinding)` match exactly; `DENIED_APP` rules always supersede approvals.
+- **Single-use exact-call approvals (`confirm_token`):** `CONFIRM_REQUIRED` emits a state-bound `approval_id` (`~/.cache/tandem/approvals.json`, `0600`, symlink-refused) and CLI command `tandem --cli approve <id>`. Passing `confirm_token` consumes the approval once only if `(tool, canonicalArgsHash, stateBinding)` match exactly; `DENIED_APP` rules always supersede approvals.
 - **Progressive retained AX reads (`cu_observe`) & 4-state availability:** Normal `cu_observe(mode: "ax")` retains up to 600 nodes in memory (30s TTL) and emits `snapshot_id`. Follow-up `search` (+ `role_filter`), `expand_ref` (+ `expand_depth`), `inspect_ref` (full node + `field_availability`), and `read_text_ref` (`offset`/`length`, secret-blocked) run with zero live OS IPC. `AXNodeInfo` now reports `value_status` (`present` | `redacted` | `not_collected` | `not_supported`).
 - **Idempotency keys & tri-state `dispatch_status`:** Mutating calls emit `dispatch_status` (`dispatched` | `not_dispatched` | `uncertain`). `uncertain` failures automatically advance the epoch and forbid blind replay; passing `idempotency_key` replays settled `dispatched` calls, blocks conflicting reuse (`IDEMPOTENCY_CONFLICT`), and allows clean retry after pre-dispatch refusals.
 - **Declarative `cu_chrome` `expect` receipts:** Attach `expect` (`url_contains`, `title_contains`, `selector_exists`, `selector_absent`, `selector_count {selector, exact?, min?, max?}`, `text_contains`, `text_absent`, `timeout_ms`) to `navigate`, `eval`, or `upload_file` for atomic postcondition evidence (`expect_verified`, `expect_evidence`).
@@ -142,7 +144,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ### Chrome Tier 1 (`web_only` AXWebArea) & Tier 2 (`cu_chrome` Bridge) & Native Uploads (`cu_file_pick`)
 
 - **Tier 1 (`AXEnhancedUserInterface` auto-hydration + `web_only: true`):** Automatically hydrates Chromium/Electron `AXWebArea` content on `cu_scope` (`web_area_hydrated: true`, `141` initial nodes, `679 ms`) and jumps directly into the live DOM sub-tree with `cu_observe(mode: "ax", web_only: true)` (`80` web nodes from `228` visited, `web_root_found: true`, **`43 ms`**) while preserving early URL-based sensitive-window checks (`AXURL` + address bar) and restoring enhanced-UI attributes on `cu_release`.
-- **Tier 2 (`cu_chrome` Bridge, v2.4):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation, single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** + iframe traversal, persistent `tab_id` + `expected_url_contains` auto-targeting across background tabs, strict session-owned cleanup (`new_tab` / `new_window` default `ephemeral: true`, swept on `cu_release` / clean EOF unless pinned by user interaction or handoff, plus `close_tab` / `close_window`), **zero-focus `upload_file`** (without `NSOpenPanel` or stealing window focus), full cross-process foreground locking across all HID paths (`~/.cache/agy-cu/foreground.lock` with `O_NOFOLLOW`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail.
+- **Tier 2 (`cu_chrome` Bridge, v2.4):** Direct Apple Events + CDP (`127.0.0.1:9222`) bridge with JavaScriptCore expression-syntax validation, single-Apple-Event atomic safety prechecks, post-redirect URL validation, open **Shadow DOM** + iframe traversal, persistent `tab_id` + `expected_url_contains` auto-targeting across background tabs, strict session-owned cleanup (`new_tab` / `new_window` default `ephemeral: true`, swept on `cu_release` / clean EOF unless pinned by user interaction or handoff, plus `close_tab` / `close_window`), **zero-focus `upload_file`** (without `NSOpenPanel` or stealing window focus), full cross-process foreground locking across all HID paths (`~/.cache/tandem/foreground.lock` with `O_NOFOLLOW`), and `<20 ms` **`MODAL_SHEET_OPEN`** fast-fail.
 - **Native File Picker Fallback (`cu_file_pick`):** For native macOS apps outside Chrome, focuses open `AXSheet` dialogs directly, drives Finder **Go to Folder (`cmd+shift+g`)** with sensitive-path blocking (`.ssh`, `.aws`, `.env`, keys), and confirms `Open` without fragile column scrolling.
 
 ---
@@ -173,7 +175,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 ## Requirements & Permissions
 
 - **macOS 14+** (Apple Silicon or Intel), **Swift 5.9+ / CommandLineTools** (no full Xcode IDE required).
-- **TCC Parent-Process Inheritance:** macOS grants permissions to the **host app that launches `agy-cu`** (Terminal, iTerm2, Ghostty, Rex, Cursor, VS Code, or Antigravity) — not sibling apps. Grant **Accessibility** (required), **Screen Recording** (needed only for `image`/`ocr` modes — `ax` mode works without it), and **Input Monitoring** (recommended for `EventTapWatchdog`) to your launching host app.
+- **TCC Parent-Process Inheritance:** macOS grants permissions to the **host app that launches `tandem`** (Terminal, iTerm2, Ghostty, Rex, Cursor, VS Code, or Antigravity) — not sibling apps. Grant **Accessibility** (required), **Screen Recording** (needed only for `image`/`ocr` modes — `ax` mode works without it), and **Input Monitoring** (recommended for `EventTapWatchdog`) to your launching host app.
 - **Google Chrome Bridge (`cu_chrome`):** Enable **View -> Developer -> Allow JavaScript from Apple Events** in Google Chrome, and allow Automation access to Google Chrome for your host app.
 
 ## Build, Test & Install
@@ -189,7 +191,7 @@ make install      # Atomic stage, ad-hoc sign, install binary + plugin + auto-ro
 - Immutable hard denylist covering terminals, password managers, credential stores, system security panes, Mail/Messages communication apps, and agent hosts (Rex, Antigravity, Claude Desktop).
 - Secret element blocking (`SECRET_FIELD_BLOCKED`) + pre-encode black-out (`0,0,0`) before PNG/JPEG encoding.
 - Destructive action confirmation (`CONFIRM_REQUIRED`), sensitive window pause (`NEEDS_HUMAN`), focus-escape abort (`FOCUS_ESCAPED_TO_DENIED_APP`), physical HID takeover abort (`USER_TOOK_OVER`), and double-Escape hard kill (`SESSION_RELEASED`).
-- Redacted JSONL audit log at `/tmp/agy-cu/audit.jsonl` with automatic 10-minute TTL capture pruning.
+- Redacted JSONL audit log at `/tmp/tandem/audit.jsonl` with automatic 10-minute TTL capture pruning.
 
 ## More From the Arcade
 

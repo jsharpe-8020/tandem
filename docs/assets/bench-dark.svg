@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" role="img" aria-label="agy-cu Benchmark Summary (Dark Theme)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" role="img" aria-label="Tandem Benchmark Summary (Dark Theme)">
   <rect width="920" height="380" rx="16" fill="#14110f" stroke="#3d3228" stroke-width="2"/>
-  <text x="36" y="46" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="800" fill="#f7f3eb">agy-cu — Verified macOS Speed &amp; Token Economics</text>
+  <text x="36" y="46" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="800" fill="#f7f3eb">Tandem — Verified macOS Speed &amp; Token Economics</text>
   <text x="36" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#b8ab99">Apple Silicon arm64 · Zero-dependency Swift · N=200 OS floor, N=30 arms, N=50 HID abort, N=6 live divergence</text>
 
   <rect x="36" y="96" width="848" height="74" rx="12" fill="#1e1915" stroke="#3d3228" stroke-width="1.5"/>

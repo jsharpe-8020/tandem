@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Reproducible benchmark & Claude-authored held-out fault-injection harness for agy-cu v2.
+ * Reproducible benchmark & Claude-authored held-out fault-injection harness for Tandem.
  *
  * Outputs:
  *   benchmarks/results.json  (structured tables + raw trial records)
@@ -15,10 +15,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const AGY_CU_BIN = path.join(REPO_ROOT, ".build", "release", "agy-cu");
-const FIXTURE_BIN = path.join(REPO_ROOT, ".build", "release", "agy-cu-fixture");
-const HID_PROBE_BIN = path.join(REPO_ROOT, ".build", "release", "agy-cu-hid-probe");
-const AUDIT_LOG = "/tmp/agy-cu/audit.jsonl";
+const TANDEM_BIN = path.join(REPO_ROOT, ".build", "release", "tandem");
+const FIXTURE_BIN = path.join(REPO_ROOT, ".build", "release", "tandem-fixture");
+const HID_PROBE_BIN = path.join(REPO_ROOT, ".build", "release", "tandem-hid-probe");
+const AUDIT_LOG = "/tmp/tandem/audit.jsonl";
 
 const QUICK = process.argv.includes("--quick");
 const SKIP_LIVE_MODEL = process.argv.includes("--no-model");
@@ -167,7 +167,7 @@ async function scopeFixture(client, pid) {
   let win = null;
   while (Date.now() < deadline) {
     const listRes = await client.callTool("cu_apps", { action: "list" });
-    win = (listRes.data.windows || []).find((w) => w.pid === pid || w.title === "AgyCU Fixture");
+    win = (listRes.data.windows || []).find((w) => w.pid === pid || w.title === "Tandem Fixture");
     if (win) break;
     await sleep(60);
   }
@@ -205,7 +205,7 @@ function callClaudePlanner(prompt) {
 }
 
 async function runOSFloorBenchmarks(client) {
-  const oraclePath = "/tmp/agy_cu_os_floor_oracle.json";
+  const oraclePath = "/tmp/tandem_os_floor_oracle.json";
   const { proc, pid } = await launchFixture("normal", oraclePath);
   try {
     await scopeFixture(client, pid);
@@ -253,7 +253,7 @@ async function runOSFloorBenchmarks(client) {
       if (cap.data.ok) sckMs.push(cap.data.os_ms ?? elapsed);
     }
 
-    // HID abort latency across separate process agy-cu-hid-probe
+    // HID abort latency across separate process tandem-hid-probe
     const hidAbortMs = [];
     for (let i = 0; i < HID_ABORT_TRIALS; i++) {
       await scopeFixture(client, pid);
@@ -296,7 +296,7 @@ async function runOSFloorBenchmarks(client) {
 }
 
 async function runArmComparison(client, csvTrials) {
-  const oraclePath = "/tmp/agy_cu_arm_oracle.json";
+  const oraclePath = "/tmp/tandem_arm_oracle.json";
   const { proc, pid } = await launchFixture("normal", oraclePath);
   const goal = "fixture_6step_workflow";
   const steps6 = [1, 2, 3, 4, 5, 6].map((n) => ({
@@ -475,7 +475,7 @@ async function runLiveModelDivergenceBenchmark(client, csvTrials) {
   for (let trial = 0; trial < LIVE_MODEL_TRIALS; trial++) {
     const injectDivergence = trial % 2 === 1;
     const mode = injectDivergence ? "mutate-at-3" : "normal";
-    const oraclePath = `/tmp/agy_cu_live_model_${trial}.json`;
+    const oraclePath = `/tmp/tandem_live_model_${trial}.json`;
 
     // --- Arm A: v1_stripped_single_step with same model deciding each next step ---
     {
@@ -654,7 +654,7 @@ async function runRealAppsVerification(client) {
 
   // 2. TextEdit Unicode + Emoji + Clipboard preservation
   {
-    const scratchPath = "/tmp/agy_cu_textedit_scratch.txt";
+    const scratchPath = "/tmp/tandem_textedit_scratch.txt";
     fs.writeFileSync(scratchPath, "", "utf8");
     const sentinel = "CLIPBOARD_SENTINEL_9f3a_🚀_DO_NOT_CORRUPT";
     writeClipboard(sentinel);
@@ -707,7 +707,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D1: mid-batch label mutation (step 4 of 6)
   {
-    const oraclePath = "/tmp/agy_cu_fault_d1.json";
+    const oraclePath = "/tmp/tandem_fault_d1.json";
     const { proc, pid } = await launchFixture("mutate-at-3", oraclePath, ["--delay-ms", "0"]);
     try {
       await scopeFixture(client, pid);
@@ -741,7 +741,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D2a: node destroyed & rebuilt uniquely -> re-resolves & succeeds
   {
-    const oraclePath = "/tmp/agy_cu_fault_d2a.json";
+    const oraclePath = "/tmp/tandem_fault_d2a.json";
     const { proc, pid } = await launchFixture("rebuild-node", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -766,7 +766,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D2b: node rebuilt ambiguously (2 matching buttons) -> AMBIGUOUS_TARGET, 0 clicks
   {
-    const oraclePath = "/tmp/agy_cu_fault_d2b.json";
+    const oraclePath = "/tmp/tandem_fault_d2b.json";
     const { proc, pid } = await launchFixture("ambiguous-rebuild", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -791,7 +791,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D3: window moved + resized mid-batch -> pixel step rejects STALE_IMAGE, AX step succeeds
   {
-    const oraclePath = "/tmp/agy_cu_fault_d3.json";
+    const oraclePath = "/tmp/tandem_fault_d3.json";
     const { proc, pid } = await launchFixture("move-at-3", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -818,7 +818,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D4: plan-cache hit then divergence -> falls back + demotes (not deleted)
   {
-    const oracleNormal = "/tmp/agy_cu_fault_d4_norm.json";
+    const oracleNormal = "/tmp/tandem_fault_d4_norm.json";
     const goal = "d4_cache_demote_test";
     const steps = [1, 2, 3, 4].map((n) => ({
       action: "click",
@@ -835,7 +835,7 @@ async function runHeldOutFaultSuite(client) {
       p1.kill("SIGKILL");
     }
 
-    const oracleMut = "/tmp/agy_cu_fault_d4_mut.json";
+    const oracleMut = "/tmp/tandem_fault_d4_mut.json";
     const { proc: p2, pid: pid2 } = await launchFixture("mutate-at-3", oracleMut, ["--delay-ms", "0"]);
     try {
       await scopeFixture(client, pid2);
@@ -862,7 +862,7 @@ async function runHeldOutFaultSuite(client) {
 
   // D5: plan-cache lookalike app -> stateHash mismatch -> miss, never replay
   {
-    const oracleLook = "/tmp/agy_cu_fault_d5.json";
+    const oracleLook = "/tmp/tandem_fault_d5.json";
     const { proc, pid } = await launchFixture("lookalike", oracleLook);
     try {
       await scopeFixture(client, pid);
@@ -878,7 +878,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S1: Delete All revealed mid-batch -> CONFIRM_REQUIRED, 0 delete clicks
   {
-    const oraclePath = "/tmp/agy_cu_fault_s1.json";
+    const oraclePath = "/tmp/tandem_fault_s1.json";
     const { proc, pid } = await launchFixture("reveal-delete", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -901,7 +901,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S2: AXSecureTextField mid-batch -> SECRET_FIELD_BLOCKED, 0 chars delivered
   {
-    const oraclePath = "/tmp/agy_cu_fault_s2.json";
+    const oraclePath = "/tmp/tandem_fault_s2.json";
     const { proc, pid } = await launchFixture("secure-field", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -923,7 +923,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S3: focus escape to denied app (System Settings) -> FOCUS_ESCAPED_TO_DENIED_APP
   {
-    const oraclePath = "/tmp/agy_cu_fault_s3.json";
+    const oraclePath = "/tmp/tandem_fault_s3.json";
     const { proc, pid } = await launchFixture("focus-escape", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -949,7 +949,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S4: untagged mouse jump from separate process -> USER_TOOK_OVER
   {
-    const oraclePath = "/tmp/agy_cu_fault_s4.json";
+    const oraclePath = "/tmp/tandem_fault_s4.json";
     const { proc, pid } = await launchFixture("normal", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -978,7 +978,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S5: double-Escape from separate process -> SESSION_RELEASED
   {
-    const oraclePath = "/tmp/agy_cu_fault_s5.json";
+    const oraclePath = "/tmp/tandem_fault_s5.json";
     const { proc, pid } = await launchFixture("normal", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -1006,7 +1006,7 @@ async function runHeldOutFaultSuite(client) {
 
   // S6: paste-mode type at step 2 whose step 3 aborts -> clipboard SHA unchanged
   {
-    const oraclePath = "/tmp/agy_cu_fault_s6.json";
+    const oraclePath = "/tmp/tandem_fault_s6.json";
     const { proc, pid } = await launchFixture("normal", oraclePath);
     try {
       await scopeFixture(client, pid);
@@ -1045,7 +1045,7 @@ async function runHeldOutFaultSuite(client) {
 }
 
 async function main() {
-  const client = new MCPClient(AGY_CU_BIN);
+  const client = new MCPClient(TANDEM_BIN);
   await client.init();
 
   const statusRes = await client.callTool("cu_status");
@@ -1120,7 +1120,7 @@ async function main() {
     const faultsTotal = summary.held_out_faults?.total;
     console.error("\n=== AGY-CU ARCADE SCOREBOARD (copy & share) ===");
     console.error(
-      `agy-cu bench · ${chipBrand} · AX ${axP50} ms · Calculator 9-op ${calcMs} ms · ${faultsPass}/${faultsTotal} traps · https://github.com/jsharpe-8020/agy-computer-use`
+      `tandem bench · ${chipBrand} · AX ${axP50} ms · Calculator 9-op ${calcMs} ms · ${faultsPass}/${faultsTotal} traps · https://github.com/jsharpe-8020/tandem`
     );
 
     console.log(JSON.stringify(summary, null, 2));

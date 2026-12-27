@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real measured head-to-head v3.0 microbenchmarks for agy-cu.
+// Real measured head-to-head v3.0 microbenchmarks for tandem.
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,11 +8,11 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, "..");
-const bin = join(repoRoot, ".build", "release", "agy-cu");
+const bin = join(repoRoot, ".build", "release", "tandem");
 
 function runMCPBatch(args, requests, env = {}) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(bin, args, { env: { ...process.env, AGY_CU_AUTO_REAP: "0", ...env } });
+    const proc = spawn(bin, args, { env: { ...process.env, TANDEM_AUTO_REAP: "0", ...env } });
     const pending = new Map();
     const responses = [];
     let buf = "";
@@ -83,9 +83,9 @@ async function benchConcurrentReads() {
 }
 
 async function benchDaemonIPC() {
-  const tmp = mkdtempSync(join(tmpdir(), "agy-cu-bench-"));
+  const tmp = mkdtempSync(join(tmpdir(), "tandem-bench-"));
   const sock = join(tmp, "d.sock");
-  const daemon = spawn(bin, ["--daemon", "--socket", sock], { env: { ...process.env, AGY_CU_AUTO_REAP: "0" } });
+  const daemon = spawn(bin, ["--daemon", "--socket", sock], { env: { ...process.env, TANDEM_AUTO_REAP: "0" } });
   await new Promise((r) => setTimeout(r, 250));
 
   try {
@@ -143,7 +143,7 @@ async function benchOSAModes() {
   }));
   // Run sequentially to get clean per-call timings
   const runSeq = async (mode) => {
-    const proc = spawn(bin, [], { env: { ...process.env, AGY_CU_OSA_MODE: mode, AGY_CU_AUTO_REAP: "0" } });
+    const proc = spawn(bin, [], { env: { ...process.env, TANDEM_OSA_MODE: mode, TANDEM_AUTO_REAP: "0" } });
     const latencies = [];
     let buf = "";
     let ok = true;
@@ -189,7 +189,7 @@ async function benchOSAModes() {
 }
 
 async function benchJournalFold() {
-  const tmp = mkdtempSync(join(tmpdir(), "agy-cu-jbench-"));
+  const tmp = mkdtempSync(join(tmpdir(), "tandem-jbench-"));
   const jp = join(tmp, "999999-bench.jsonl");
   const lines = [];
   for (let i = 1; i <= 200; i++) {

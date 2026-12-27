@@ -2,20 +2,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "agy-computer-use",
+    name: "tandem",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "AgyCUCore", targets: ["AgyCUCore"]),
-        .executable(name: "agy-cu", targets: ["agy-cu"]),
-        .executable(name: "agy-cu-tests", targets: ["agy-cu-tests"]),
-        .executable(name: "agy-cu-fixture", targets: ["agy-cu-fixture"]),
-        .executable(name: "agy-cu-hid-probe", targets: ["agy-cu-hid-probe"])
+        .library(name: "TandemCore", targets: ["TandemCore"]),
+        .executable(name: "tandem", targets: ["tandem"]),
+        .executable(name: "tandem-tests", targets: ["tandem-tests"]),
+        .executable(name: "tandem-fixture", targets: ["tandem-fixture"]),
+        .executable(name: "tandem-hid-probe", targets: ["tandem-hid-probe"])
     ],
     targets: [
         .target(
-            name: "AgyCUCore",
+            name: "TandemCore",
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -32,17 +32,17 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "agy-cu",
-            dependencies: ["AgyCUCore"],
+            name: "tandem",
+            dependencies: ["TandemCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
-            name: "agy-cu-tests",
-            dependencies: ["AgyCUCore"],
+            name: "tandem-tests",
+            dependencies: ["TandemCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(
-            name: "agy-cu-fixture",
+            name: "tandem-fixture",
             dependencies: [],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
@@ -51,7 +51,7 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "agy-cu-hid-probe",
+            name: "tandem-hid-probe",
             dependencies: [],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [

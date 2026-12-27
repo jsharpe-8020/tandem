@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "computer-use": {
-      "command": "__AGY_CU_BIN__",
+      "command": "__TANDEM_BIN__",
       "args": []
     }
   }

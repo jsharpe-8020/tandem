@@ -4,7 +4,7 @@ build:
 	swift build -c release
 
 test: build
-	swift run -c release agy-cu-tests
+	swift run -c release tandem-tests
 
 bench-quick: build
 	node benchmarks/run_benchmarks.mjs --quick --no-model

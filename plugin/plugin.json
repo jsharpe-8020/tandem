@@ -1,5 +1,5 @@
 {
   "name": "computer-use",
   "version": "3.3.0",
-  "description": "Native macOS Computer Use MCP server v3.3 (ecosystem grounding, WebMCP, prompt-injection hygiene, taint escalation, zero-ML Set-of-Marks & zoom_ref, unified Chrome/desktop seam, tab leases, CDP network-idle tracker, --cli doctor & export-trajectory; plus all v3.2 OnlyTerp and v3.1 NOCA controls)."
+  "description": "Tandem (formerly agy-cu) — Native macOS Computer Use MCP server v3.3 (ecosystem grounding, WebMCP, prompt-injection hygiene, taint escalation, zero-ML Set-of-Marks & zoom_ref, unified Chrome/desktop seam, tab leases, CDP network-idle tracker, --cli doctor & export-trajectory; plus all v3.2 OnlyTerp and v3.1 NOCA controls)."
 }
