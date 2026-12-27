@@ -43,7 +43,7 @@ Verification status (2026-12-26 PT, commit `333a043`):
   - `tandem bench · Apple M6 · AX 5.398 ms · Calculator 9-op 215.44 ms · 13/13 traps · https://github.com/jsharpe-8020/tandem`
   - Arms: all three `5/5`; Calculator 9-op `passed: true` (`215.44 ms`, `val="45"`); TextEdit `passed: true` (`clipboard_sha_intact: true`); held-out faults `13/13`.
 - `make install`: installed `tandem` v3.3.0 + `agy-cu -> tandem` symlink; `tandem --cli status`, `tandem --cli doctor` (`overall_ready: true`), and `agy-cu --cli status` all `ok: true, version: "3.3.0"`; `grip-helper: none`; `approvals.json: absent`.
-- Backup zip: pending step 5.
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261226-2004-8105770.zip` (`1824 KB`, `72 files`, `HEAD 8105770`, `--no-drive`).
 
 ## Known limits
 
