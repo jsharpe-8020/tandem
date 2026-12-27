@@ -626,6 +626,17 @@ async function runRealAppsVerification(client) {
     const calcWin = openCalc.data.windows?.[0];
     if (!calcWin) throw new Error("Failed to open macOS Calculator");
     await client.callTool("cu_scope", { window_id: calcWin.window_id });
+    for (let i = 0; i < 3; i++) {
+      const preObs = await client.callTool("cu_observe", { mode: "ax" });
+      const lines = preObs.data.ax_lines || [];
+      if (lines.some((l) => l.includes('Button "All Clear"'))) break;
+      const clearLine = lines.find((l) => l.includes('Button "Clear"'));
+      if (clearLine) {
+        await client.callTool("cu_click", { ref: clearLine.split(" ")[0] });
+      } else {
+        await client.callTool("cu_key", { key: "escape" });
+      }
+    }
     const t0 = process.hrtime.bigint();
     const ops = ["All Clear", "7", "Multiply", "6", "Add", "8", "Subtract", "5", "Equals"];
     const steps = ops.map((lbl) => ({ action: "click", target: { role: "AXButton", label: lbl } }));

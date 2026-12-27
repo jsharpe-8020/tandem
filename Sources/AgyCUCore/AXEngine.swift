@@ -390,6 +390,7 @@ public final class AXEngine {
         }
 
         var axMetaByWid: [CGWindowID: (title: String, frame: GlobalRect)] = [:]
+        var axResolvedPids = Set<pid_t>()
         if isTrusted() {
             let uniquePids = Set(cgByWid.values.map(\.ownerPid))
             for pid in uniquePids {
@@ -401,15 +402,25 @@ public final class AXEngine {
                             let t = (copyAttribute(w, kAXTitleAttribute) as? String) ?? ""
                             let f = copyFrame(w) ?? GlobalRect(x: 0, y: 0, width: 0, height: 0)
                             axMetaByWid[wid] = (t, f)
+                            axResolvedPids.insert(pid)
                         }
                     }
                 }
             }
         }
 
+        let axWindowIdSet = Set(axMetaByWid.keys)
         var descriptors: [WindowDescriptor] = []
         for wid in orderedWids {
             guard let cg = cgByWid[wid] else { continue }
+            if Self.shouldSkipAuxiliaryCGWindow(
+                wid: wid,
+                ownerPid: cg.ownerPid,
+                axResolvedPids: axResolvedPids,
+                axWindowIds: axWindowIdSet
+            ) {
+                continue
+            }
             let app = NSRunningApplication(processIdentifier: cg.ownerPid)
             let bundleId = app?.bundleIdentifier ?? ""
             let appName = app?.localizedName ?? cg.ownerName
@@ -447,6 +458,17 @@ public final class AXEngine {
         }
 
         return descriptors
+    }
+
+    /// Skip auxiliary WindowServer windows (e.g., macOS 27 ScreenCaptureKit's 66x20 "Window" indicator pill)
+    /// that share a process's PID but are absent from `kAXWindowsAttribute` once that PID has resolved AX windows.
+    public static func shouldSkipAuxiliaryCGWindow(
+        wid: CGWindowID,
+        ownerPid: pid_t,
+        axResolvedPids: Set<pid_t>,
+        axWindowIds: Set<CGWindowID>
+    ) -> Bool {
+        axResolvedPids.contains(ownerPid) && !axWindowIds.contains(wid)
     }
 
     /// Resolve a specific window by `windowId` or `bundleId` and enforce policy.
@@ -507,25 +529,38 @@ public final class AXEngine {
         }
 
         let appEl = AXUIElementCreateApplication(desc.pid)
-        guard let axWins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] else {
-            throw CUError(.actionFailed, "Failed to read AX windows for \(desc.appName) (pid \(desc.pid)).")
-        }
-
-        var hadAnyResolvedId = false
-        for w in axWins {
-            var wid: CGWindowID = 0
-            if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
-                hadAnyResolvedId = true
-                if wid == desc.windowId {
-                    return (desc, w)
+        var lastReadSucceeded = false
+        for attempt in 0..<5 {
+            guard let axWins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] else {
+                lastReadSucceeded = false
+                if attempt < 4 {
+                    usleep(40_000)
+                    continue
                 }
+                break
+            }
+            lastReadSucceeded = true
+            var hadAnyResolvedId = false
+            for w in axWins {
+                var wid: CGWindowID = 0
+                if agy_AXUIElementGetWindow(w, &wid) == .success, wid != 0 {
+                    hadAnyResolvedId = true
+                    if wid == desc.windowId {
+                        return (desc, w)
+                    }
+                }
+            }
+            if !hadAnyResolvedId, axWins.count == 1, let first = axWins.first {
+                return (desc, first)
+            }
+            if attempt < 4 {
+                usleep(40_000)
             }
         }
 
-        if !hadAnyResolvedId, axWins.count == 1, let first = axWins.first {
-            return (desc, first)
+        if !lastReadSucceeded {
+            throw CUError(.actionFailed, "Failed to read AX windows for \(desc.appName) (pid \(desc.pid)).")
         }
-
         throw CUError(.outOfScope, "Could not bind AXUIElement for window_id \(desc.windowId).")
     }
 

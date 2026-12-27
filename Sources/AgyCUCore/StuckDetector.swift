@@ -10,6 +10,7 @@ public final class StuckDetector: @unchecked Sendable {
         public let preStateHash: String
         public let postStateHash: String
         public let errorCode: String?
+        public let internalStateChanged: Bool
     }
 
     public enum Verdict: Sendable {
@@ -137,7 +138,8 @@ public final class StuckDetector: @unchecked Sendable {
         targetKey: String,
         preStateHash: String,
         postStateHash: String,
-        errorCode: String? = nil
+        errorCode: String? = nil,
+        internalStateChanged: Bool = false
     ) -> Verdict {
         guard blockThreshold != 0 else { return .ok }
         let ev = Event(
@@ -145,7 +147,8 @@ public final class StuckDetector: @unchecked Sendable {
             targetKey: targetKey,
             preStateHash: preStateHash,
             postStateHash: postStateHash,
-            errorCode: errorCode
+            errorCode: errorCode,
+            internalStateChanged: internalStateChanged
         )
 
         lock.lock()
@@ -189,11 +192,12 @@ public final class StuckDetector: @unchecked Sendable {
             return .ok
         }
 
-        // 2. Repeated no-op mutation (preStateHash == postStateHash, non-empty)
-        if !last.preStateHash.isEmpty && last.preStateHash == last.postStateHash {
+        // 2. Repeated no-op mutation (preStateHash == postStateHash, non-empty, no internal step transition)
+        if !last.internalStateChanged && !last.preStateHash.isEmpty && last.preStateHash == last.postStateHash {
             var streak = 0
             for ev in events.reversed() {
                 if ev.errorCode == nil &&
+                   !ev.internalStateChanged &&
                    ev.tool == last.tool &&
                    ev.targetKey == last.targetKey &&
                    !ev.preStateHash.isEmpty &&

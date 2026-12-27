@@ -3875,6 +3875,34 @@ private func runV33EcosystemControlsTests() async {
     check(roType.contains("ELEMENT_DISABLED") && disClick.contains("ELEMENT_DISABLED") && disCtx.evaluateScript("roEl.value")?.toString() == "orig",
           "v3.3 Regression F9: type_index/click_index fail closed on disabled/readOnly elements")
 
+    // Regression: macOS 27 ScreenCaptureKit attaches a 66x20 non-AX "Window" indicator pill to the captured PID
+    check(AXEngine.shouldSkipAuxiliaryCGWindow(wid: 444, ownerPid: 100, axResolvedPids: [100], axWindowIds: [432]),
+          "v3.3 Regression SCK-pill: skips unmapped non-AX CGWindow for PID with resolved AX windows")
+    check(!AXEngine.shouldSkipAuxiliaryCGWindow(wid: 432, ownerPid: 100, axResolvedPids: [100], axWindowIds: [432]) &&
+          !AXEngine.shouldSkipAuxiliaryCGWindow(wid: 999, ownerPid: 200, axResolvedPids: [100], axWindowIds: [432]),
+          "v3.3 Regression SCK-pill: keeps mapped AX window and PIDs with no resolved AX windows")
+
+    // Regression: StuckDetector avoids false repeat_noop on cyclic multi-step cu_run batches while catching true no-op batches
+    let cyclicSD = StuckDetector()
+    var cyclicAllOk = true
+    for _ in 0..<5 {
+        if case .ok = cyclicSD.record(tool: "cu_run", targetKey: "cu_run", preStateHash: "hB", postStateHash: "hB", errorCode: nil, internalStateChanged: true) {
+            continue
+        }
+        cyclicAllOk = false
+    }
+    check(cyclicAllOk, "v3.3 Regression StuckDetector: cyclic multi-step cu_run with internalStateChanged stays .ok across 5 runs")
+
+    let noopSD = StuckDetector()
+    var noopBlocked = false
+    for i in 1...4 {
+        let v = noopSD.record(tool: "cu_run", targetKey: "cu_run", preStateHash: "hB", postStateHash: "hB", errorCode: nil, internalStateChanged: false)
+        if i == 4, case .block(let reason, _, _) = v, reason == "repeat_noop" {
+            noopBlocked = true
+        }
+    }
+    check(noopBlocked, "v3.3 Regression StuckDetector: true no-op cu_run without internalStateChanged blocks on 4th run")
+
     let fullCount = allDefs.count
     let minCount = MCPServer.toolDefinitions(profile: .minimal).count
     check(fullCount == 16 && minCount == 4, "v3.3 MCP surface stays strictly 16 full / 4 minimal")

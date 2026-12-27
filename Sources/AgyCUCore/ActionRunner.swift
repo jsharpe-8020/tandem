@@ -35,6 +35,7 @@ public final class ActionRunner {
         public let finalEpoch: Int
         public let finalSnapshot: AXSnapshot
         public let hardKilled: Bool
+        public let intermediateStateChanged: Bool
     }
 
     public static func isMenuRoleOrPath(role: String?, pathHint: String?) -> Bool {
@@ -127,6 +128,7 @@ public final class ActionRunner {
         defer { input.watchdog.endExecutionWindow() }
 
         var currentSnap = initialSnapshot
+        var intermediateStateChanged = false
         var currentEpoch = initialEpoch
         var perStepMs: [Double] = []
         var observerWaitTotalMs: Double = 0
@@ -221,7 +223,8 @@ public final class ActionRunner {
                 isError: true,
                 finalEpoch: currentEpoch,
                 finalSnapshot: latestSnap,
-                hardKilled: error.code == .sessionReleased
+                hardKilled: error.code == .sessionReleased,
+                intermediateStateChanged: false
             )
         }
 
@@ -593,6 +596,9 @@ public final class ActionRunner {
                 let stepMs = elapsedMs(since: stepStart, clock: clock)
                 perStepMs.append(stepMs)
                 let stepDiff = AXEngine.diff(before: currentSnap, after: afterSnap, cap: 8)
+                if afterSnap.stateHash != initialStateHash || afterSnap.stateHash != currentSnap.stateHash || !stepDiff.isEmpty {
+                    intermediateStateChanged = true
+                }
                 currentSnap = afterSnap
 
                 audit.record(
@@ -667,7 +673,8 @@ public final class ActionRunner {
             isError: false,
             finalEpoch: currentEpoch,
             finalSnapshot: currentSnap,
-            hardKilled: false
+            hardKilled: false,
+            intermediateStateChanged: intermediateStateChanged
         )
     }
 

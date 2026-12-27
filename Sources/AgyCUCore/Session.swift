@@ -721,6 +721,7 @@ public final class CUSession {
 
         do {
             if isEffectiveMut { mutationStarted = true }
+            var internalStateChanged = false
             var resp: ToolResponse
             switch name {
             case "cu_status":
@@ -746,7 +747,7 @@ public final class CUSession {
                 clearCancel()
                 resp = try await handleWait(args)
             case "cu_run":
-                resp = try handleRun(args)
+                resp = try handleRun(args, intermediateStateChanged: &internalStateChanged)
             case "cu_chrome":
                 resp = try handleChrome(args)
             case "cu_file_pick":
@@ -768,7 +769,7 @@ public final class CUSession {
             if isMutating {
                 stateLock.withLock { lastMutationTime = CFAbsoluteTimeGetCurrent() }
                 let postStateHash = stateLock.withLock { lastSnapshot?.stateHash ?? "" }
-                if !resp.isError && !curBundleId.isEmpty && !preStateHash.isEmpty && postStateHash != preStateHash {
+                if !resp.isError && !curBundleId.isEmpty && !preStateHash.isEmpty && (postStateHash != preStateHash || internalStateChanged) {
                     stuckDetector.clearDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey)
                 }
                 if let iseq = intentSeq {
@@ -783,7 +784,8 @@ public final class CUSession {
                     targetKey: targetKey,
                     preStateHash: preStateHash,
                     postStateHash: postStateHash,
-                    errorCode: resp.isError ? (resp.payload["error_code"] as? String) : nil
+                    errorCode: resp.isError ? (resp.payload["error_code"] as? String) : nil,
+                    internalStateChanged: internalStateChanged
                 )
                 switch verdict {
                 case .ok:
@@ -1726,7 +1728,7 @@ public final class CUSession {
         return ToolResponse(payload: payload, imageBase64: imageBase64, imageMimeType: imageMime)
     }
 
-    private func handleRun(_ args: [String: Any]) throws -> ToolResponse {
+    private func handleRun(_ args: [String: Any], intermediateStateChanged: inout Bool) throws -> ToolResponse {
         let scope = try requireActiveScope()
         try input.watchdog.checkForUserTakeover()
 
@@ -1787,6 +1789,7 @@ public final class CUSession {
             ))
         }
         lastSnapshot = res.finalSnapshot
+        intermediateStateChanged = res.intermediateStateChanged
         if res.hardKilled || input.watchdog.isHardKilled {
             ownedResources.pinAll(reason: "SESSION_RELEASED")
             clearScope(markHardKilled: true)

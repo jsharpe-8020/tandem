@@ -473,6 +473,9 @@ public final class EventTapWatchdog: @unchecked Sendable {
                   let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
                 continue
             }
+            if rect.width <= 80 && rect.height <= 28 && (entry[kCGWindowName as String] as? String) == "Window" {
+                continue
+            }
             return CGWindowID(wid)
         }
         return nil
