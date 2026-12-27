@@ -1,24 +1,23 @@
-# Next steps: agy-computer-use
+# Next steps: Tandem
 
-Updated 2026-12-26. Ordered by value. Each item: why, first action, owner if known.
+Updated 2026-12-26 PT. Ordered by value. Each item: why, first action, owner if known.
 
 ## Do next
 
-1. **Review v3.2.0 OnlyTerp social drafts + pick rename direction — Owner: Founder.** Why: drafts, `1344×756` car hero PNG, and 16-name brainstorm remain staged without external posting. First action: review `/Users/johnsharpe/work/launch-agy-cu/drafts/linkedin_onlyterp_v32.txt`, `x_onlyterp_v32.txt`, `agy_cu_racecar_v32_onlyterp.png`, and `naming_brainstorm.md` (top 3: `Axle`, `Pitlane`, `Tandem`).
-2. **Live-verify CDP WebSocket mode (`--remote-debugging-port=9222`) & async WebMCP — Owner: Agent.** Why: `chrome_cdp_reachable` is currently `false`, so `CDPNetworkTracker` and async WebMCP promise support are unit-tested only. First action: launch an isolated Chrome profile on port `9222`, measure CDP `dom_snapshot`/`waitForNetworkIdle`, and compare latency vs `--osa-worker`.
-3. **Harden `eval` direct DOM-ref/WebMCP calls & `click_index` dialog context — Owner: Agent.** Why: minor review notes flagged that `ChromeBridge.validateJS` does not block `window.__agyDomRefs` or `navigator.modelContext.callTool` inside `eval`, `click_index` passes `dialogContext: nil` to `destructiveActionReason`, and `webmcp_call` checks only `toolName`. First action: add targeted deny tokens in `validateJS` and inspect nearest dialog/container text in `inspectDomIndexScript`.
-
-Completed 2026-12-26 PT: live `make bench-quick` (`5/5` all 3 arms, Calculator `217.92 ms` `val="45"`, TextEdit Unicode+clipboard, `13/13` traps), `625/625` unit tests, `bench_v3.mjs`, `make install`, and `git push origin main` (`55210ee` + debrief).
+1. **Restart open MCP host sessions — Owner: Founder.** Why: running Antigravity/Claude/Cursor sessions keep the pre-rename `agy-cu` binary in memory until restarted. First action: restart active agent sessions so `mcp_config.json` launches `~/.gemini/config/plugins/computer-use/bin/tandem`.
+2. **Review staged v3.2.0 Tandem social drafts before posting — Owner: Founder.** Why: drafts now name Tandem (`jsharpe-8020/tandem`) and pass `you_me_ratio.py` (`linkedin` `6.6`, `comment1` `6.6`, `x` `3.8`, `reply1` `1.1`), but cite `579/579` (accurate for v3.2.0 `b9e8e40`, stale vs HEAD v3.3.0 `628/628`) and `x_onlyterp_v32.txt` is 750 chars (requires X Premium). First action: decide whether to publish as v3.2.0 recap or update test count to `628/628` for v3.3.0, and confirm X Premium.
+3. **Live-verify CDP WebSocket mode (`--remote-debugging-port=9222`) & async WebMCP — Owner: Agent.** Why: `chrome_cdp_reachable` is currently `false`, so `CDPNetworkTracker` and async WebMCP promises are unit-tested only. First action: launch an isolated Chrome profile on port `9222` and compare CDP `dom_snapshot`/`waitForNetworkIdle` latency vs `--osa-worker`.
+4. **Harden `eval` direct DOM-ref/WebMCP calls & `click_index` dialog context — Owner: Agent.** Why: minor review notes flagged that `ChromeBridge.validateJS` does not block `window.__agyDomRefs` or `navigator.modelContext.callTool`, `click_index` passes `dialogContext: nil`, and `webmcp_call` checks only `toolName`. First action: add targeted deny tokens in `validateJS` and inspect nearest dialog/container text in `inspectDomIndexScript`.
 
 ## Open questions
 
 | question | who can answer | blocks |
 |---|---|---|
-| Keep `agy-cu` or rename to `Axle` / `Pitlane` / `Tandem` (keeping alias for one release)? | Founder | Repo rename / v3.x announcement |
+| Ship staged drafts as v3.2.0 (`579/579`) or update to v3.3.0 (`628/628`)? | Founder | External social posts |
 | Add verb-prefix phrases (`Click to Delete`, `Save & Post`, `Proceed to Buy`) to `Policy.firstWordActionRegex`? | Founder | Destructive-gate precision |
 
 ## Deferred findings from review
 
-- `ChromeBridge.validateJS` allowing direct `window.__agyDomRefs` / `navigator.modelContext.callTool` inside `cu_chrome(eval)` (low/hardening): requires careful token normalization to avoid blocking legitimate page JS; deferred out of v3.3.0 closeout.
-- `click_index` passing `dialogContext: nil` and `webmcp_call` checking only `toolName` (low): acceptable for v3.3.0; `click_index` and `webmcp_call` already enforce `CONFIRM_REQUIRED` on destructive labels/names and `DOM_HASH_MISMATCH`.
-- `repro_js_bypasses.sh` Python unescape quirk on `escId` (nit): Swift runtime emits valid `id.replace(/\\/g, "\\\\")`.
+- `ActionRunner.swift:599` checking `!stepDiff.isEmpty`: a ticking clock inside a dead app could theoretically suppress `repeat_noop` (low-probability, not reproduced).
+- Runtime cache dirs moved `~/.cache/agy-cu/*` -> `~/.cache/tandem/*` without auto-migration; `foreground.lock` splits only if an old un-replaced binary runs alongside `tandem`.
+- `ChromeBridge.validateJS` direct `window.__agyDomRefs`/`navigator.modelContext.callTool`, `click_index` `dialogContext: nil`, and `webmcp_call` checking only `toolName` (low/hardening).
