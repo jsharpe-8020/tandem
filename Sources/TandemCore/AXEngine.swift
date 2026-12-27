@@ -416,6 +416,8 @@ public final class AXEngine {
             if Self.shouldSkipAuxiliaryCGWindow(
                 wid: wid,
                 ownerPid: cg.ownerPid,
+                bounds: cg.bounds,
+                title: cg.title,
                 axResolvedPids: axResolvedPids,
                 axWindowIds: axWindowIdSet
             ) {
@@ -460,15 +462,25 @@ public final class AXEngine {
         return descriptors
     }
 
-    /// Skip auxiliary WindowServer windows (e.g., macOS 27 ScreenCaptureKit's 66x20 "Window" indicator pill)
+    /// Matches macOS 27 ScreenCaptureKit's auxiliary `66x20` `"Window"` indicator pill.
+    public static func isScreenCaptureIndicatorPill(width: Double, height: Double, title: String) -> Bool {
+        width <= 80 && height <= 28 && title == "Window"
+    }
+
+    /// Skip auxiliary WindowServer indicator pills (e.g., macOS 27 ScreenCaptureKit's 66x20 "Window" pill)
     /// that share a process's PID but are absent from `kAXWindowsAttribute` once that PID has resolved AX windows.
+    /// Constraining to the pill signature preserves normal secondary windows/panels for `resolveWindow` retries.
     public static func shouldSkipAuxiliaryCGWindow(
         wid: CGWindowID,
         ownerPid: pid_t,
+        bounds: GlobalRect,
+        title: String,
         axResolvedPids: Set<pid_t>,
         axWindowIds: Set<CGWindowID>
     ) -> Bool {
-        axResolvedPids.contains(ownerPid) && !axWindowIds.contains(wid)
+        axResolvedPids.contains(ownerPid) &&
+            !axWindowIds.contains(wid) &&
+            isScreenCaptureIndicatorPill(width: bounds.width, height: bounds.height, title: title)
     }
 
     /// Resolve a specific window by `windowId` or `bundleId` and enforce policy.

@@ -3876,11 +3876,14 @@ private func runV33EcosystemControlsTests() async {
           "v3.3 Regression F9: type_index/click_index fail closed on disabled/readOnly elements")
 
     // Regression: macOS 27 ScreenCaptureKit attaches a 66x20 non-AX "Window" indicator pill to the captured PID
-    check(AXEngine.shouldSkipAuxiliaryCGWindow(wid: 444, ownerPid: 100, axResolvedPids: [100], axWindowIds: [432]),
-          "v3.3 Regression SCK-pill: skips unmapped non-AX CGWindow for PID with resolved AX windows")
-    check(!AXEngine.shouldSkipAuxiliaryCGWindow(wid: 432, ownerPid: 100, axResolvedPids: [100], axWindowIds: [432]) &&
-          !AXEngine.shouldSkipAuxiliaryCGWindow(wid: 999, ownerPid: 200, axResolvedPids: [100], axWindowIds: [432]),
-          "v3.3 Regression SCK-pill: keeps mapped AX window and PIDs with no resolved AX windows")
+    let pillBounds = CoordinateSpace.globalRect(x: 152, y: 278, width: 66, height: 20)
+    let normalBounds = CoordinateSpace.globalRect(x: 100, y: 100, width: 400, height: 300)
+    check(AXEngine.shouldSkipAuxiliaryCGWindow(wid: 444, ownerPid: 100, bounds: pillBounds, title: "Window", axResolvedPids: [100], axWindowIds: [432]),
+          "v3.3 Regression SCK-pill: skips unmapped 66x20 'Window' pill for PID with resolved AX windows")
+    check(!AXEngine.shouldSkipAuxiliaryCGWindow(wid: 432, ownerPid: 100, bounds: pillBounds, title: "Window", axResolvedPids: [100], axWindowIds: [432]) &&
+          !AXEngine.shouldSkipAuxiliaryCGWindow(wid: 999, ownerPid: 200, bounds: pillBounds, title: "Window", axResolvedPids: [100], axWindowIds: [432]) &&
+          !AXEngine.shouldSkipAuxiliaryCGWindow(wid: 455, ownerPid: 100, bounds: normalBounds, title: "Settings", axResolvedPids: [100], axWindowIds: [432]),
+          "v3.3 Regression SCK-pill: keeps mapped AX windows, other PIDs, and normal-sized unmapped windows")
 
     // Regression: StuckDetector avoids false repeat_noop on cyclic multi-step cu_run batches while catching true no-op batches
     let cyclicSD = StuckDetector()
@@ -3920,6 +3923,13 @@ private func runV33EcosystemControlsTests() async {
     unsetenv(envNew); unsetenv(envOld)
     check(fallbackHit && primaryWins,
           "Tandem rename compat: TandemEnv prefers TANDEM_* and falls back to AGY_CU_*")
+
+    let danglingPolicyPath = NSTemporaryDirectory() + "tandem-dangling-policy-\(UUID().uuidString).json"
+    defer { try? FileManager.default.removeItem(atPath: danglingPolicyPath) }
+    try? FileManager.default.createSymbolicLink(atPath: danglingPolicyPath, withDestinationPath: "/tmp/nonexistent-tandem-policy-\(UUID().uuidString).json")
+    let danglingPolicy = SecurityPolicy(policyPath: danglingPolicyPath)
+    check(danglingPolicy.policyLoadError != nil,
+          "Tandem rename review F4: dangling policy.json symlink fails closed")
 
     let fullCount = allDefs.count
     let minCount = MCPServer.toolDefinitions(profile: .minimal).count

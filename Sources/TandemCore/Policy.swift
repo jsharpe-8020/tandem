@@ -248,22 +248,27 @@ public final class SecurityPolicy: @unchecked Sendable {
 
     public init(policyPath: String = SecurityPolicy.defaultPolicyPath) {
         let fm = FileManager.default
+        var st = stat()
+        let primaryEntryExists = (Darwin.lstat(policyPath, &st) == 0)
         let resolvedPath: String
         if policyPath == SecurityPolicy.defaultPolicyPath,
-           !fm.fileExists(atPath: policyPath),
+           !primaryEntryExists,
            fm.fileExists(atPath: SecurityPolicy.legacyPolicyPath) {
             resolvedPath = SecurityPolicy.legacyPolicyPath
         } else {
             resolvedPath = policyPath
         }
         self.policyPath = resolvedPath
-        if fm.fileExists(atPath: resolvedPath) {
-            if let data = fm.contents(atPath: resolvedPath),
+        var resolvedStat = stat()
+        let resolvedEntryExists = (Darwin.lstat(resolvedPath, &resolvedStat) == 0)
+        if resolvedEntryExists {
+            if fm.fileExists(atPath: resolvedPath),
+               let data = fm.contents(atPath: resolvedPath),
                let parsed = try? JSONDecoder().decode(UserPolicyConfig.self, from: data) {
                 self.userConfig = parsed
                 self.policyLoadError = nil
             } else {
-                // Fail-closed: malformed policy.json must never fall back to wide-open policy!
+                // Fail-closed: malformed policy.json or dangling symlink must never fall back to wide-open policy!
                 self.userConfig = UserPolicyConfig(allowedBundleIds: [])
                 self.policyLoadError = "Failed to parse policy file at '\(resolvedPath)'. Failing closed until repaired."
                 fputs("[tandem] SECURITY: \(self.policyLoadError ?? "")\n", stderr)

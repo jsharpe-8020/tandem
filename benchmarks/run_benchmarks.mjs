@@ -1118,7 +1118,7 @@ async function main() {
     const calcMs = summary.real_apps?.calculator_9op?.wall_ms;
     const faultsPass = summary.held_out_faults?.passed;
     const faultsTotal = summary.held_out_faults?.total;
-    console.error("\n=== AGY-CU ARCADE SCOREBOARD (copy & share) ===");
+    console.error("\n=== TANDEM ARCADE SCOREBOARD (copy & share) ===");
     console.error(
       `tandem bench · ${chipBrand} · AX ${axP50} ms · Calculator 9-op ${calcMs} ms · ${faultsPass}/${faultsTotal} traps · https://github.com/jsharpe-8020/tandem`
     );
