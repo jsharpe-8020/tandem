@@ -482,30 +482,78 @@ public final class SessionJournal: @unchecked Sendable {
     }
 
     /// Export a SessionJournal JSONL into a normalized OSWorld / cua-bench style trajectory dictionary.
+    /// Reads the real `SessionJournal.append` schema (`"type"`, `"seq"`, `"parent_seq"`, `step_intent`,
+    /// `step_committed`, `step_failed`, `tool_call`, `tab_opened`, `tab_closed`), refusing symlinks and >16 MB files.
     public static func exportTrajectory(atPath path: String) -> [String: Any] {
         var sessionId = "unknown"
         var pid = 0
         var steps: [[String: Any]] = []
+        var intentsBySeq: [Int: String] = [:]
         var tabsOpened = 0
         var tabsClosed = 0
         var successSteps = 0
         var failedSteps = 0
         var totalTimingMs: Double = 0
 
-        if let data = FileManager.default.contents(atPath: path),
+        var st = stat()
+        let isRegularSafe = Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size <= 16 * 1024 * 1024
+        if isRegularSafe,
+           let data = FileManager.default.contents(atPath: path),
            let raw = String(data: data, encoding: .utf8) {
             for line in raw.split(whereSeparator: \.isNewline) {
                 guard let lineData = line.data(using: .utf8),
                       let obj = JSONCodec.parseObject(lineData),
-                      let ev = obj["event"] as? String else { continue }
-                if let s = obj["session_id"] as? String { sessionId = s }
-                if let p = obj["pid"] as? Int { pid = p }
+                      let ev = (obj["type"] as? String) ?? (obj["event"] as? String) else { continue }
+                if let s = obj["session_id"] as? String, !s.isEmpty { sessionId = s }
+                if let p = (obj["pid"] as? NSNumber)?.intValue, p > 0 { pid = p }
                 switch ev {
                 case "tab_opened":
                     tabsOpened += 1
                 case "tab_closed":
                     tabsClosed += 1
-                case "tool_end":
+                case "step_intent":
+                    if let seqVal = (obj["seq"] as? NSNumber)?.intValue,
+                       let tgt = obj["target"] as? String, !tgt.isEmpty {
+                        intentsBySeq[seqVal] = ChromeCDPClient.redactMessage(tgt)
+                    }
+                case "step_committed":
+                    let tool = (obj["tool"] as? String) ?? "unknown"
+                    let timingMs = (obj["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+                    totalTimingMs += timingMs
+                    successSteps += 1
+                    var step: [String: Any] = [
+                        "step_index": steps.count,
+                        "ts": obj["ts"] as? String ?? "",
+                        "tool": tool,
+                        "ok": true,
+                        "timing_ms": (timingMs * 100.0).rounded() / 100.0
+                    ]
+                    if let intentSeq = (obj["intent_seq"] as? NSNumber)?.intValue,
+                       let tgt = intentsBySeq[intentSeq] {
+                        step["target"] = tgt
+                    }
+                    steps.append(step)
+                case "step_failed":
+                    let tool = (obj["tool"] as? String) ?? "unknown"
+                    let timingMs = (obj["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+                    totalTimingMs += timingMs
+                    failedSteps += 1
+                    var step: [String: Any] = [
+                        "step_index": steps.count,
+                        "ts": obj["ts"] as? String ?? "",
+                        "tool": tool,
+                        "ok": false,
+                        "timing_ms": (timingMs * 100.0).rounded() / 100.0
+                    ]
+                    if let ec = obj["error_code"] as? String, !ec.isEmpty {
+                        step["error_code"] = ec
+                    }
+                    if let intentSeq = (obj["intent_seq"] as? NSNumber)?.intValue,
+                       let tgt = intentsBySeq[intentSeq] {
+                        step["target"] = tgt
+                    }
+                    steps.append(step)
+                case "tool_call":
                     let tool = (obj["tool"] as? String) ?? "unknown"
                     let ok = (obj["ok"] as? Bool) ?? false
                     let timingMs = (obj["timing_ms"] as? NSNumber)?.doubleValue ?? 0
@@ -520,9 +568,6 @@ public final class SessionJournal: @unchecked Sendable {
                     ]
                     if let ec = obj["error_code"] as? String, !ec.isEmpty {
                         step["error_code"] = ec
-                    }
-                    if let target = obj["target"] as? String, !target.isEmpty {
-                        step["target"] = target
                     }
                     steps.append(step)
                 default:

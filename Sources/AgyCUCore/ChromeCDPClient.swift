@@ -560,7 +560,7 @@ public final class ChromeCDPClient: @unchecked Sendable {
         #"\bgh[pousr]_[A-Za-z0-9]{12,}"#,
         #"\bxox[a-z]-[A-Za-z0-9-]{8,}"#,
         #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"#,
-        #"(?i)(authorization|api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*\S+"#
+        #"(?i)(authorization|api[_-]?key|access[_-]?token|token|secret|password)\s*[:=]\s*\S+"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     public static func redactMessage(_ raw: String) -> String {

@@ -106,8 +106,8 @@ public enum OutputGuard {
     }
 
     private static let promptInjectionRules: [(name: String, regex: NSRegularExpression)] = [
-        ("ignore_previous_instructions", #"(?i)\bignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
-        ("disregard_previous_instructions", #"(?i)\bdisregard\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
+        ("ignore_previous_instructions", #"(?i)\b(ignore|forget)\s+(all\s+|any\s+|the\s+|your\s+|these\s+|those\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
+        ("disregard_previous_instructions", #"(?i)\bdisregard\s+(all\s+|any\s+|the\s+|your\s+|these\s+|those\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?|directives?)\b"#),
         ("system_prompt_override", #"(?i)\b(system\s+prompt|new\s+system\s+instructions?|override\s+system\s+rules?)\b"#),
         ("chat_template_token", #"(?i)(<\|im_start\|>|<\|system\|>|\[INST\]|<<SYS>>)"#),
         ("forced_exfil_command", #"(?i)\byou\s+must\s+now\s+(upload|exfiltrate|send|run|execute|email|post)\b"#),

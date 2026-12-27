@@ -1241,7 +1241,7 @@ public final class CUSession {
     private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
         var wid = widNum.map { CGWindowID($0) }
-        var bid = args["bundle_id"] as? String
+        let bid = args["bundle_id"] as? String
         if wid == nil, let chromeTabId = try parseStrictInt(args["chrome_tab_id"]) {
             guard chromeTabId >= 1 else {
                 throw CUError(.invalidParams, "cu_scope chrome_tab_id must be >= 1 (got \(chromeTabId)).")
@@ -1270,7 +1270,7 @@ public final class CUSession {
                 }
             }
             if wid == nil {
-                bid = "com.google.Chrome"
+                throw CUError(.outOfScope, "Chrome tab \(chromeTabId) could not be resolved to an open macOS Chrome window. Refresh cu_chrome(action:'tabs') and retry.")
             }
         }
         let background = (args["background"] as? Bool) ?? false
@@ -3501,7 +3501,15 @@ public final class CUSession {
             modalSheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: proc.pid)
             if action != "tabs", let sheetTitle = modalSheetTitle {
                 var sheetDetails: [String: Any] = ["sheet_title": sheetTitle]
-                if let cgId = ax.listWindows(policy: policy, filterPid: proc.pid).first?.windowId {
+                let chromeWins = ax.listWindows(policy: policy, filterPid: proc.pid)
+                let sheetWin = chromeWins.first { desc in
+                    if let resolved = try? ax.resolveWindow(windowId: desc.windowId, bundleId: nil, policy: policy),
+                       ax.findOpenSheet(in: resolved.axWindow) != nil {
+                        return true
+                    }
+                    return false
+                }
+                if let cgId = sheetWin?.windowId ?? chromeWins.first?.windowId {
                     sheetDetails["cg_window_id"] = Int(cgId)
                 }
                 throw CUError(
@@ -3549,7 +3557,17 @@ public final class CUSession {
         let expectedDomHash = args["expected_dom_hash"] as? String
         let expectSpec = try ChromeBridge.ChromeExpectSpec.parse(args["expect"])
 
-        if let lt = leaseTable, let targetTid = tabId, Self.mutatingChromeActions.contains(action) {
+        let resolvedLeaseTabId: Int? = {
+            if let lt = leaseTable, Self.mutatingChromeActions.contains(action), action != "new_tab", action != "new_window", action != "close_window" {
+                _ = lt
+                if let tabId { return tabId }
+                if wIdx != nil || tIdx != nil {
+                    return try? chromeBridge.resolveTabId(windowIndex: wIdx, tabIndex: tIdx)
+                }
+            }
+            return nil
+        }()
+        if let lt = leaseTable, let targetTid = resolvedLeaseTabId {
             try lt.acquireTab(targetTid, clientId: clientId)
         }
 
@@ -3687,13 +3705,18 @@ public final class CUSession {
             let compact = (args["compact"] as? Bool) ?? false
             let delta = (args["delta"] as? Bool) ?? false
             out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, compact: compact, delta: delta)
-            var labelText = ""
+            var scanParts: [String] = []
+            if let title = out["title"] as? String { scanParts.append(title) }
             if let els = out["elements"] as? [[String: Any]] {
-                labelText = els.compactMap { $0["label"] as? String }.joined(separator: " ")
+                for el in els {
+                    if let l = el["label"] as? String { scanParts.append(l) }
+                    if let v = el["value"] as? String, v != "<REDACTED>" { scanParts.append(v) }
+                    if let h = el["href"] as? String { scanParts.append(h) }
+                }
             } else if let lines = out["dom_lines"] as? [String] {
-                labelText = lines.joined(separator: " ")
+                scanParts.append(contentsOf: lines)
             }
-            let hits = OutputGuard.annotateInjectionSignals(&out, text: labelText)
+            let hits = OutputGuard.annotateInjectionSignals(&out, text: scanParts.joined(separator: " "))
             if !hits.isEmpty {
                 recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
             }
@@ -3703,12 +3726,23 @@ public final class CUSession {
             }
         case "extract_page":
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            var pageParts: [String] = []
+            if let title = out["title"] as? String { pageParts.append(title) }
+            if let h1 = out["h1"] as? String { pageParts.append(h1) }
+            if let headings = out["headings"] as? [String] { pageParts.append(contentsOf: headings) }
+            if let links = out["links"] as? [[String: Any]] {
+                for ln in links {
+                    if let lt = ln["text"] as? String { pageParts.append(lt) }
+                    if let lh = ln["href"] as? String { pageParts.append(lh) }
+                }
+            }
             if let pageText = out["text"] as? String {
                 recordScreenSecrets(from: pageText, replace: true)
-                let hits = OutputGuard.annotateInjectionSignals(&out, text: pageText)
-                if !hits.isEmpty {
-                    recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
-                }
+                pageParts.append(pageText)
+            }
+            let hits = OutputGuard.annotateInjectionSignals(&out, text: pageParts.joined(separator: " "))
+            if !hits.isEmpty {
+                recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
             }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
@@ -3883,6 +3917,7 @@ public final class CUSession {
                 for tid in closedIds {
                     leaseTable?.releaseTab(tid, clientId: clientId)
                     ownedResources.removeChromeTab(tabId: tid)
+                    journal.recordTabClosed(tabId: tid)
                 }
             }
             if let skipped = out["skipped_tabs"] as? [[String: Any]] {
@@ -3958,7 +3993,9 @@ public final class CUSession {
             ) {
                 let isClosed = (closeRes.status == "CLOSED" || closeRes.status == "ALREADY_CLOSED")
                 if isClosed {
+                    leaseTable?.releaseTab(targetTid, clientId: clientId)
                     ownedResources.removeChromeTab(tabId: targetTid)
+                    journal.recordTabClosed(tabId: targetTid)
                 } else if closeRes.status == "SKIPPED_USER_VIEWING" || closeRes.status == "SKIPPED_USER_NAVIGATED" {
                     ownedResources.pinChromeTab(tabId: targetTid, reason: closeRes.status.lowercased())
                     journal.recordTabPinned(tabId: targetTid, reason: closeRes.status.lowercased())

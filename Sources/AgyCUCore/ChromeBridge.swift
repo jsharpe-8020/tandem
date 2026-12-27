@@ -2034,13 +2034,25 @@ public final class ChromeBridge {
         h2 = Math.imul(h2 ^ 0x7c, 0x01000193) >>> 0;
       };
       const secretRe = /pass(word|code|phrase)?|secret|token|otp|2fa|mfa|cvv|cvc|ssn|pin|auth[-_]?code|cc[-_ ]?(number|csc|cvv|cvc|exp|name)|card[-_ ]?(number|num)|iban|routing|account[-_ ]?num|credit[-_ ]?card|security[-_ ]?code/i;
-      const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
+      const sel = 'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [onclick]';
       mix((typeof location !== 'undefined' && location.href) || '');
       mix((typeof document !== 'undefined' && document.title) || '');
       const nodes = [];
       const walk = (root) => {
         if (!root || nodes.length >= 300) return;
-        if (root.nodeType === 1 && root.matches && root.matches(sel)) nodes.push(root);
+        if (root.nodeType === 1) {
+          let match = !!(root.matches && root.matches(sel));
+          if (!match && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+            try {
+              const cs = window.getComputedStyle(root);
+              const tag = (root.tagName || '').toLowerCase();
+              if (cs && cs.cursor === 'pointer' && tag !== 'html' && tag !== 'body' && tag !== 'main' && tag !== 'section' && tag !== 'article' && tag !== 'svg' && tag !== 'path') {
+                match = true;
+              }
+            } catch (_) {}
+          }
+          if (match) nodes.push(root);
+        }
         if (root.shadowRoot) walk(root.shadowRoot);
         if (root.tagName === 'IFRAME') {
           try { if (root.contentDocument && root.contentDocument.body) walk(root.contentDocument.body); } catch (_) {}
@@ -2108,11 +2120,12 @@ public final class ChromeBridge {
             }
             return false;
           }
+          const nodes = [];
+          const nodeShadowHosts = [];
           function collectMatching(root, maxScan) {
-            const out = [];
             const seen = new Set();
-            const walk = (n, hasInteractiveAncestor) => {
-              if (!n || out.length >= maxScan) return;
+            const walk = (n, hasInteractiveAncestor, curShadowHost) => {
+              if (!n || nodes.length >= maxScan) return;
               let matchedSelf = false;
               if (n.nodeType === 1) {
                 const directMatch = !!(n.matches && n.matches(sel));
@@ -2129,42 +2142,49 @@ public final class ChromeBridge {
                 if (directMatch || cursorMatch) {
                   if (!seen.has(n)) {
                     seen.add(n);
-                    out.push(n);
+                    nodes.push(n);
+                    nodeShadowHosts.push(curShadowHost);
                   }
                   matchedSelf = true;
                 }
               }
-              if (n.shadowRoot) { shadowRootsVisited++; walk(n.shadowRoot, false); }
+              if (n.shadowRoot) { shadowRootsVisited++; walk(n.shadowRoot, false, n); }
               if (n.tagName === 'IFRAME') {
-                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body, false); } catch (_) {}
+                try { if (n.contentDocument && n.contentDocument.body) walk(n.contentDocument.body, false, null); } catch (_) {}
               }
               const kids = n.children || [];
               const nextAnc = hasInteractiveAncestor || matchedSelf;
-              for (let i = 0; i < kids.length && out.length < maxScan; i++) walk(kids[i], nextAnc);
+              for (let i = 0; i < kids.length && nodes.length < maxScan; i++) walk(kids[i], nextAnc, curShadowHost);
             };
-            walk(root, false);
-            return out;
+            walk(root, false, null);
           }
-          function isOccludedByPaintOrder(el, rect) {
-            if (typeof document.elementsFromPoint !== 'function') return false;
+          function isOccludedByPaintOrder(el, rect, shadowHost) {
+            if (el.ownerDocument && el.ownerDocument !== document) return false;
+            const rootNode = (typeof el.getRootNode === 'function') ? el.getRootNode() : (shadowHost && shadowHost.shadowRoot ? shadowHost.shadowRoot : document);
+            const queryRoot = (rootNode && typeof rootNode.elementsFromPoint === 'function')
+              ? rootNode
+              : ((shadowHost || (rootNode && rootNode.host)) ? null : document);
+            if (!queryRoot || typeof queryRoot.elementsFromPoint !== 'function') return false;
             const vw = window.innerWidth || 0;
             const vh = window.innerHeight || 0;
             if (vw <= 0 || vh <= 0) return false;
             if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) return false;
             const cx = Math.min(vw - 1, Math.max(0, Math.round(rect.left + rect.width / 2)));
             const cy = Math.min(vh - 1, Math.max(0, Math.round(rect.top + rect.height / 2)));
-            const hits = document.elementsFromPoint(cx, cy);
+            const hits = queryRoot.elementsFromPoint(cx, cy);
             if (!hits || !hits.length) return false;
             const top = hits[0];
             if (!top || top === el) return false;
             if (typeof el.contains === 'function' && el.contains(top)) return false;
+            if (shadowHost && top === shadowHost) return false;
+            if (rootNode && rootNode.host && top === rootNode.host) return false;
             if (top.tagName === 'LABEL') {
               if (typeof top.contains === 'function' && top.contains(el)) return false;
               if (el.id && top.htmlFor === el.id) return false;
             }
             return true;
           }
-          const nodes = collectMatching(document.body || document.documentElement, 2500);
+          collectMatching(document.body || document.documentElement, 2500);
           const items = [];
           const refNodes = [];
           let redactedCount = 0;
@@ -2180,7 +2200,7 @@ public final class ChromeBridge {
             if (!isHiddenFile && (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0')) continue;
             if (!isHiddenFile && style.pointerEvents === 'none') continue;
             if (!isHiddenFile && el.closest && el.closest('[inert]')) continue;
-            if (!isHiddenFile && isOccludedByPaintOrder(el, rect)) {
+            if (!isHiddenFile && isOccludedByPaintOrder(el, rect, nodeShadowHosts[i])) {
               occludedCount++;
               continue;
             }
@@ -2333,7 +2353,8 @@ public final class ChromeBridge {
         const placeholder = (el.getAttribute && el.getAttribute('placeholder')) || '';
         let assocLabel = '';
         if (id && document.querySelector) {
-          const lbl = document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+          const escId = id.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+          const lbl = document.querySelector('label[for="' + escId + '"]');
           if (lbl) assocLabel = (lbl.innerText || lbl.textContent || '').trim();
         }
         const meta = [type, name, id, aria, assocLabel, placeholder, autocomplete].join(' ');
@@ -2411,6 +2432,9 @@ public final class ChromeBridge {
             return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', index: idx, count: refs.items.length });
           }
           const info = __agyIsSecretEl(el);
+          if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+            return JSON.stringify({ ok: false, error: 'ELEMENT_DISABLED', index: idx, label: info.label });
+          }
           if (typeof el.scrollIntoView === 'function') {
             el.scrollIntoView({ block: 'center', inline: 'nearest' });
           }
@@ -2454,6 +2478,9 @@ public final class ChromeBridge {
           const info = __agyIsSecretEl(el);
           if (info.is_secret) {
             return JSON.stringify({ ok: false, error: 'SECRET_FIELD_BLOCKED', index: idx, label: info.label });
+          }
+          if (el.disabled || el.readOnly || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+            return JSON.stringify({ ok: false, error: 'ELEMENT_DISABLED', index: idx, label: info.label });
           }
           if (typeof el.scrollIntoView === 'function') {
             el.scrollIntoView({ block: 'center', inline: 'nearest' });
@@ -2816,8 +2843,30 @@ public final class ChromeBridge {
             return JSON.stringify({ error: 'BLOCKED_SCHEME' });
           }
           const root = document.querySelector('article') || document.querySelector('main') || document.body;
-          const h1 = (document.querySelector('h1')?.innerText || '').trim();
+          const h1El = document.querySelector('h1');
           let hiddenNodesStripped = 0;
+          function parseRGBA(raw) {
+            if (!raw) return null;
+            const s = String(raw).trim().toLowerCase();
+            if (s === 'transparent') return [0, 0, 0, 0];
+            const m = s.match(/rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/);
+            if (!m) return null;
+            return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] === undefined ? 1 : parseFloat(m[4])];
+          }
+          function effectiveBgColor(el) {
+            let cur = el;
+            let hops = 0;
+            while (cur && cur.nodeType === 1 && hops < 64) {
+              if (typeof window.getComputedStyle === 'function') {
+                const cs = window.getComputedStyle(cur);
+                const bg = cs ? parseRGBA(cs.backgroundColor) : null;
+                if (bg && bg[3] > 0.1) return bg;
+              }
+              cur = cur.parentElement;
+              hops++;
+            }
+            return [255, 255, 255, 1];
+          }
           function isHiddenElement(el) {
             if (!el || el.nodeType !== 1) return false;
             const tag = (el.tagName || '').toUpperCase();
@@ -2832,13 +2881,20 @@ public final class ChromeBridge {
                 if (!isNaN(op) && op < 0.05) return true;
                 const fs = parseFloat(s.fontSize);
                 if (!isNaN(fs) && fs < 2) return true;
-                const bg = (s.backgroundColor || '').trim().toLowerCase();
-                const fg = (s.color || '').trim().toLowerCase();
-                if (fg && bg && fg === bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return true;
+                const clip = (s.clip || '').replace(/\\s+/g, '').toLowerCase();
+                if (clip === 'rect(0px,0px,0px,0px)' || clip === 'rect(0,0,0,0)') return true;
+                const fg = parseRGBA(s.color);
+                if (fg) {
+                  if (fg[3] < 0.05) return true;
+                  const bg = effectiveBgColor(el);
+                  if (Math.abs(fg[0] - bg[0]) <= 18 && Math.abs(fg[1] - bg[1]) <= 18 && Math.abs(fg[2] - bg[2]) <= 18) return true;
+                }
                 if (typeof el.getBoundingClientRect === 'function') {
                   const r = el.getBoundingClientRect();
-                  if (s.overflow === 'hidden' && (r.width < 1 || r.height < 1)) return true;
-                  if (r.width > 0 && r.height > 0 && (r.right < -50 || r.left > (window.innerWidth || 1280) + 5000)) return true;
+                  if (s.overflow === 'hidden' && (r.width <= 1 || r.height <= 1)) return true;
+                  const vh = window.innerHeight || 900;
+                  const vw = window.innerWidth || 1280;
+                  if (r.width > 0 && r.height > 0 && (r.right < -50 || r.left > vw + 5000 || r.bottom < -50 || r.top > vh + 5000)) return true;
                 }
               }
             }
@@ -2847,13 +2903,14 @@ public final class ChromeBridge {
           function hasHiddenAncestor(el) {
             let cur = el;
             let depth = 0;
-            while (cur && cur.nodeType === 1 && depth < 16) {
+            while (cur && cur.nodeType === 1 && depth < 64) {
               if (isHiddenElement(cur)) return true;
               cur = cur.parentElement;
               depth++;
             }
             return false;
           }
+          const h1 = (h1El && !hasHiddenAncestor(h1El)) ? ((h1El.innerText || h1El.textContent || '').trim()) : '';
           function queryAllDeep(node, sel, limit) {
             const out = [];
             const walk = (n) => {

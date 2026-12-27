@@ -139,7 +139,8 @@ public final class MCPServer: @unchecked Sendable {
                         "chrome_tab_id": ["type": "integer", "description": "Optional persistent Chrome tab_id to auto-resolve its owning macOS CGWindowID."],
                         "bundle_id": ["type": "string", "description": "Fallback bundle_id to pick the frontmost/first window."],
                         "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
-                        "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."]
+                        "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."]
                     ]
                 ]
             ],
@@ -408,7 +409,8 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "path": ["type": "string", "description": "Absolute or ~-prefixed path to an existing non-sensitive local file."],
                         "confirm_open": ["type": "boolean", "description": "Press the Open/Choose/Upload button once selected (default true)."],
-                        "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 15000, "description": "Max milliseconds to wait for sheet confirmation (default 6000)."]
+                        "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 15000, "description": "Max milliseconds to wait for sheet confirmation (default 6000)."],
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."]
                     ],
                     "required": ["path"]
                 ]
