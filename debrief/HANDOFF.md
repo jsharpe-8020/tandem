@@ -50,7 +50,7 @@ Verification status (2026-12-26 PT, commit `28c9839`):
 - `make install`: installed v3.3.0 to `~/.gemini/config/plugins/computer-use/bin/agy-cu`; `--cli status` reports `ok: true, version: "3.3.0", ax: true, ax_reach: "all", screen_recording: true, tier: "ax+vision+capture"`.
 - `--cli doctor`: exit `0`; `overall_ready: true, ax: true, ax_reach: "all", screen_recording: true, input_monitoring: true, chrome_running: true, chrome_cdp_reachable: false`.
 - Hygiene: `pgrep -fl "grip-helper"` = `none`; `~/.cache/agy-cu/approvals.json` = `absent`.
-- Backup zip: PENDING_STEP_5
+- Backup zip: `/Users/johnsharpe/Backups/agy-computer-use/agy-computer-use-20261226-1743-08b3784.zip` (`1800 KB`, `71 files`, `HEAD 08b3784`, `--no-drive`).
 
 ## Known limits
 
