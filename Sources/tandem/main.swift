@@ -246,6 +246,54 @@ struct TandemEntrypoint {
                 let traj = SessionJournal.exportTrajectory(atPath: args[3])
                 stdoutWriter.writeLine(JSONCodec.stringify(traj, pretty: true))
                 exit(0)
+            case "insights":
+                var sinceSec: TimeInterval?
+                var asJSON = false
+                var eventsPath = TelemetryStore.defaultEventsPath
+                var idx = 3
+                while idx < args.count {
+                    let tok = args[idx]
+                    if tok == "--json" {
+                        asJSON = true
+                    } else if tok == "--since", idx + 1 < args.count {
+                        sinceSec = TelemetryStore.parseSinceSeconds(args[idx + 1])
+                        idx += 1
+                    } else if tok == "--events", idx + 1 < args.count {
+                        eventsPath = (args[idx + 1] as NSString).expandingTildeInPath
+                        idx += 1
+                    }
+                    idx += 1
+                }
+                let insights = TelemetryStore.computeInsights(fromPath: eventsPath, sinceSeconds: sinceSec)
+                if asJSON {
+                    stdoutWriter.writeLine(JSONCodec.stringify(insights, pretty: true))
+                } else {
+                    stdoutWriter.writeLine(TelemetryStore.formatInsightsReport(insights))
+                }
+                exit(0)
+            case "dashboard":
+                let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().path
+                let candidates = [
+                    (exeDir as NSString).appendingPathComponent("tandem_hog.py"),
+                    (TelemetryStore.defaultRootDir as NSString).appendingPathComponent("tandem_hog.py"),
+                    "/Users/johnsharpe/Work/tandem/scripts/tandem_hog.py"
+                ]
+                guard let scriptPath = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0) }) else {
+                    writeStderr("tandem_hog.py not found. Run `make install` in ~/Work/tandem.")
+                    exit(1)
+                }
+                let fwdArgs = Array(args.dropFirst(3))
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.arguments = [scriptPath] + fwdArgs
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    exit(proc.terminationStatus)
+                } catch {
+                    writeStderr("Failed to launch tandem_hog.py: \(error.localizedDescription)")
+                    exit(1)
+                }
             case "recipes":
                 let list = RecipeStore().list().map { $0.toSummaryDict() }
                 stdoutWriter.writeLine(JSONCodec.stringify(["ok": true, "count": list.count, "recipes": list], pretty: true))
@@ -271,7 +319,7 @@ struct TandemEntrypoint {
                     exit(1)
                 }
             default:
-                writeStderr("Usage: tandem [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|recipes|approvals|approve <id>]")
+                writeStderr("Usage: tandem [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>]")
                 exit(2)
             }
         }

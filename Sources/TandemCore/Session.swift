@@ -138,6 +138,7 @@ public final class CUSession {
     public let planCache: PlanCache
     public let stuckDetector: StuckDetector
     public let journal: SessionJournal
+    public let telemetry: TelemetryStore
     public let recipeStore: RecipeStore
     public let drivers: DriverRegistry
     public let leaseTable: ResourceLeaseTable?
@@ -217,6 +218,7 @@ public final class CUSession {
         recipeStore: RecipeStore = RecipeStore(),
         chromeBridge: ChromeBridge = ChromeBridge(),
         journal: SessionJournal? = nil,
+        telemetry: TelemetryStore? = nil,
         stuckDetector: StuckDetector? = nil,
         leaseTable: ResourceLeaseTable? = nil,
         approvalStore: ExactApprovalStore? = nil,
@@ -240,8 +242,14 @@ public final class CUSession {
         self.approvalStore = approvalStore ?? ExactApprovalStore(storePath: startEventTap ? ExactApprovalStore.defaultStorePath : nil)
         self.idempotencyLedger = idempotencyLedger
         self.clientId = clientId
+        let resolvedJournal = journal ?? SessionJournal(writeStartEvent: startEventTap)
         self.stuckDetector = stuckDetector ?? StuckDetector(deadEndStorePath: startEventTap ? StuckDetector.defaultDeadEndPath : nil)
-        self.journal = journal ?? SessionJournal(writeStartEvent: startEventTap)
+        self.journal = resolvedJournal
+        self.telemetry = telemetry ?? TelemetryStore(
+            storePath: startEventTap ? TelemetryStore.defaultEventsPath : nil,
+            sessionId: resolvedJournal.sessionId,
+            distinctId: clientId
+        )
         self.foregroundLock = ForegroundLock(path: foregroundLockPath)
         if let rawTTL = TandemEnv.get("TANDEM_TAB_IDLE_TTL_SEC", legacy: "AGY_CU_TAB_IDLE_TTL_SEC"),
            let parsedTTL = Double(rawTTL.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -323,7 +331,7 @@ public final class CUSession {
     ]
 
     private static let mutatingChromeActions: Set<String> = [
-        "navigate", "eval", "upload_file", "new_tab", "new_window", "close_tab", "close_window", "click_index", "type_index", "webmcp_call"
+        "navigate", "eval", "upload_file", "new_tab", "new_window", "close_tab", "close_window", "click_index", "type_index", "fill_fields", "webmcp_call"
     ]
 
     private static func isEffectiveMutation(name: String, args: [String: Any]) -> Bool {
@@ -571,6 +579,8 @@ public final class CUSession {
             }
         }
         journal.recordSessionEnd(reason: hardKilled ? "hard_kill" : "clean")
+        telemetry.recordSessionSummary(reason: hardKilled ? "hard_kill" : "clean")
+        telemetry.flush()
     }
 
     // MARK: - Tool Dispatch
@@ -596,8 +606,14 @@ public final class CUSession {
     private func callToolInternal(name: String, args: [String: Any], bypassGate: Bool) async -> ToolResponse {
         let timer = PhaseTimer()
         let needsGate = !bypassGate && !isConcurrentEligible(name: name, args: args)
+        var queueWaitMs: Double = 0
         if needsGate {
+            let q0 = CFAbsoluteTimeGetCurrent()
             await mutationGate.acquire()
+            queueWaitMs = ((CFAbsoluteTimeGetCurrent() - q0) * 1000.0 * 100.0).rounded() / 100.0
+            timer.record("queue_wait", durationMs: queueWaitMs)
+        } else {
+            timer.record("queue_wait", durationMs: 0)
         }
         defer {
             if needsGate {
@@ -609,6 +625,49 @@ public final class CUSession {
         let targetKey = Self.stuckTargetKey(name: name, args: args)
         let isMutating = Self.mutatingTools.contains(name)
         let isEffectiveMut = Self.isEffectiveMutation(name: name, args: args)
+
+        func emitTelemetry(
+            ok: Bool,
+            errorCode: String?,
+            phases: [String: Double],
+            payload: [String: Any],
+            hasImage: Bool = false
+        ) {
+            let actionStr: String? = (args["action"] as? String)
+                ?? (name == "cu_observe" ? (args["mode"] as? String) : nil)
+            let backend: String? = {
+                if let b = payload["backend"] as? String, !b.isEmpty { return b }
+                if name == "cu_chrome" { return chromeBridge.lastAppleScriptBackend }
+                if name == "cu_observe" { return (args["mode"] as? String)?.lowercased() ?? "ax" }
+                if name == "cu_script" { return "jsc" }
+                return nil
+            }()
+            let bundleOut = (name == "cu_chrome") ? "com.google.Chrome" : (curBundleId.isEmpty ? nil : curBundleId)
+            let rawURL = (payload["url"] as? String) ?? (args["url"] as? String)
+            let respBytes = JSONCodec.stringify(payload).utf8.count
+            let bg = args["background"] as? Bool
+            let eph = (args["ephemeral"] as? Bool) ?? (args["keep_open"] as? Bool).map { !$0 }
+            let ds = payload["dispatch_status"] as? String
+            let stuckWarn = payload["stuck_warning"] != nil
+            telemetry.recordToolCall(
+                tool: name,
+                action: actionStr,
+                ok: ok,
+                errorCode: errorCode,
+                timingMs: phases["total"] ?? 0,
+                queueWaitMs: queueWaitMs,
+                phasesMs: phases,
+                backend: backend,
+                bundleId: bundleOut,
+                rawURL: rawURL,
+                responseBytes: respBytes,
+                hasImage: hasImage,
+                background: bg,
+                ephemeral: eph,
+                dispatchStatus: ds,
+                stuckWarning: stuckWarn
+            )
+        }
         let idemKey: String? = {
             guard isEffectiveMut, let raw = args["idempotency_key"] as? String else { return nil }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -651,13 +710,15 @@ public final class CUSession {
             )
             if ruleRes.decision == .deny {
                 let err = CUError(.deniedApp, ruleRes.reason ?? "Blocked by policy rule.")
-                if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: 0) }
+                let denyPhases = timer.snapshot()
+                if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: err.code.rawValue, timingMs: denyPhases["total"] ?? 0) }
                 var errDict = err.toDictionary()
                 if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
                 if let idemKey {
                     idempotencyLedger.settle(key: idemKey, payload: errDict, isError: true, dispatchStatus: .notDispatched)
                     idemSettled = true
                 }
+                emitTelemetry(ok: false, errorCode: err.code.rawValue, phases: denyPhases, payload: errDict)
                 return ToolResponse(payload: errDict, isError: true)
             }
             if ruleRes.decision == .ask {
@@ -672,23 +733,27 @@ public final class CUSession {
                         preview: "\(name)(\(targetKey))"
                     )
                 } catch let gateErr as CUError {
-                    if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: gateErr.code.rawValue, timingMs: 0) }
+                    let gatePhases = timer.snapshot()
+                    if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: gateErr.code.rawValue, timingMs: gatePhases["total"] ?? 0) }
                     var errDict = gateErr.toDictionary()
                     if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
                     if let idemKey {
                         idempotencyLedger.settle(key: idemKey, payload: errDict, isError: true, dispatchStatus: .notDispatched)
                         idemSettled = true
                     }
+                    emitTelemetry(ok: false, errorCode: gateErr.code.rawValue, phases: gatePhases, payload: errDict)
                     return ToolResponse(payload: errDict, isError: true)
                 } catch {
                     let fallbackErr = CUError(.approvalInvalid, error.localizedDescription)
-                    if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: fallbackErr.code.rawValue, timingMs: 0) }
+                    let gatePhases = timer.snapshot()
+                    if let iseq = intentSeq { journal.recordStepFailed(intentSeq: iseq, tool: name, errorCode: fallbackErr.code.rawValue, timingMs: gatePhases["total"] ?? 0) }
                     var errDict = fallbackErr.toDictionary()
                     if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
                     if let idemKey {
                         idempotencyLedger.settle(key: idemKey, payload: errDict, isError: true, dispatchStatus: .notDispatched)
                         idemSettled = true
                     }
+                    emitTelemetry(ok: false, errorCode: fallbackErr.code.rawValue, phases: gatePhases, payload: errDict)
                     return ToolResponse(payload: errDict, isError: true)
                 }
             }
@@ -725,12 +790,12 @@ public final class CUSession {
             var resp: ToolResponse
             switch name {
             case "cu_status":
-                resp = try handleStatus()
+                resp = try handleStatus(timer: timer)
             case "cu_apps":
-                resp = try await handleApps(args)
+                resp = try await handleApps(args, timer: timer)
             case "cu_scope":
                 stuckDetector.reset()
-                resp = try handleScope(args)
+                resp = try handleScope(args, timer: timer)
             case "cu_observe":
                 resp = try await handleObserve(args)
             case "cu_click":
@@ -749,17 +814,17 @@ public final class CUSession {
             case "cu_run":
                 resp = try handleRun(args, intermediateStateChanged: &internalStateChanged)
             case "cu_chrome":
-                resp = try handleChrome(args)
+                resp = try handleChrome(args, timer: timer)
             case "cu_file_pick":
                 resp = try handleFilePick(args)
             case "cu_script":
                 clearCancel()
-                resp = try handleScript(args)
+                resp = try handleScript(args, timer: timer)
             case "cu_system":
-                resp = try handleSystem(args)
+                resp = try handleSystem(args, timer: timer)
             case "cu_release":
                 stuckDetector.reset()
-                resp = try await handleRelease(args)
+                resp = try await handleRelease(args, timer: timer)
             default:
                 throw CUError(.invalidParams, "Unknown tool '\(name)'.")
             }
@@ -824,6 +889,13 @@ public final class CUSession {
                     idemSettled = true
                 }
             }
+            emitTelemetry(
+                ok: !resp.isError,
+                errorCode: resp.isError ? (finalPayload["error_code"] as? String) : nil,
+                phases: phases,
+                payload: finalPayload,
+                hasImage: resp.imageBase64 != nil
+            )
             return ToolResponse(payload: finalPayload, imageBase64: resp.imageBase64, imageMimeType: resp.imageMimeType, isError: resp.isError)
         } catch let err as CUError {
             let phases = timer.snapshot()
@@ -921,7 +993,9 @@ public final class CUSession {
                     idemSettled = true
                 }
             }
-            return ToolResponse(payload: attachTiming(outDict, phases: phases), isError: true)
+            let wrappedErr = attachTiming(outDict, phases: phases)
+            emitTelemetry(ok: false, errorCode: effectiveErr.code.rawValue, phases: phases, payload: wrappedErr)
+            return ToolResponse(payload: wrappedErr, isError: true)
         } catch {
             let phases = timer.snapshot()
             let elapsedMs = phases["total"] ?? 0
@@ -952,7 +1026,9 @@ public final class CUSession {
                     idemSettled = true
                 }
             }
-            return ToolResponse(payload: attachTiming(outDict, phases: phases), isError: true)
+            let wrappedErr = attachTiming(outDict, phases: phases)
+            emitTelemetry(ok: false, errorCode: err.code.rawValue, phases: phases, payload: wrappedErr)
+            return ToolResponse(payload: wrappedErr, isError: true)
         }
     }
 
@@ -968,7 +1044,7 @@ public final class CUSession {
 
     // MARK: - Tool Implementations
 
-    private func handleStatus() throws -> ToolResponse {
+    private func handleStatus(timer: PhaseTimer? = nil) throws -> ToolResponse {
         let axTrusted = ax.isTrusted()
         let axReach = AXEngine.trustReach()
         let srGranted = capture.hasScreenRecordingPermission()
@@ -1032,16 +1108,16 @@ public final class CUSession {
             payload["remediation"] = remediation
         }
 
-        audit.record(tool: "cu_status", windowId: scopedWindowId, bundleId: scopedBundleId, ok: true)
+        audit.record(tool: "cu_status", windowId: scopedWindowId, bundleId: scopedBundleId, ok: true, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
         return ToolResponse(payload: payload)
     }
 
-    private func handleApps(_ args: [String: Any]) async throws -> ToolResponse {
+    private func handleApps(_ args: [String: Any], timer: PhaseTimer? = nil) async throws -> ToolResponse {
         let action = (args["action"] as? String)?.lowercased() ?? "list"
         if action == "list" {
             let windows = ax.listWindows(policy: policy)
             let list = windows.map { $0.toDict() }
-            audit.record(tool: "cu_apps", windowId: nil, bundleId: nil, ok: true, method: "list", targetSummary: "count=\(list.count)")
+            audit.record(tool: "cu_apps", windowId: nil, bundleId: nil, ok: true, method: "list", targetSummary: "count=\(list.count)", extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
             return ToolResponse(payload: [
                 "ok": true,
                 "action": "list",
@@ -1151,7 +1227,7 @@ public final class CUSession {
                 ephemeral: ephemeral
             )
 
-            audit.record(tool: "cu_apps", windowId: matchedWindows.first?.windowId, bundleId: resolvedBundleId, ok: true, method: "open", targetSummary: resolvedName)
+            audit.record(tool: "cu_apps", windowId: matchedWindows.first?.windowId, bundleId: resolvedBundleId, ok: true, method: "open", targetSummary: resolvedName, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
             return ToolResponse(payload: [
                 "ok": true,
                 "action": "open",
@@ -1184,7 +1260,7 @@ public final class CUSession {
                 scopeMode: scopeMode,
                 allowUnowned: allowUnowned
             )
-            audit.record(tool: "cu_apps", windowId: winParam, bundleId: bundleId, ok: true, method: "close", targetSummary: scopeMode)
+            audit.record(tool: "cu_apps", windowId: winParam, bundleId: bundleId, ok: true, method: "close", targetSummary: scopeMode, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
             return ToolResponse(payload: res)
         }
 
@@ -1240,7 +1316,7 @@ public final class CUSession {
         return (bundleId, domain, name, riskTier)
     }
 
-    private func handleScope(_ args: [String: Any]) throws -> ToolResponse {
+    private func handleScope(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
         var wid = widNum.map { CGWindowID($0) }
         let bid = args["bundle_id"] as? String
@@ -1370,7 +1446,7 @@ public final class CUSession {
         recordScreenSecrets(from: snap)
         lastSnapshot = snap
         lastSnapshotId = retainedSnapshots.store(snap)
-        audit.record(tool: "cu_scope", windowId: refreshed.windowId, bundleId: refreshed.bundleId, ok: true, method: focus ? "scope+focus" : "scope", targetSummary: refreshed.title)
+        audit.record(tool: "cu_scope", windowId: refreshed.windowId, bundleId: refreshed.bundleId, ok: true, method: focus ? "scope+focus" : "scope", targetSummary: refreshed.title, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
 
         var scopePayload: [String: Any] = [
             "ok": true,
@@ -1724,7 +1800,7 @@ public final class CUSession {
         let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
         payload["os_ms"] = (ms * 1000.0).rounded() / 1000.0
 
-        audit.record(tool: "cu_observe", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: mode, targetSummary: "epoch=\(newEpoch)")
+        audit.record(tool: "cu_observe", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: mode, targetSummary: "epoch=\(newEpoch)", extra: ["timing_ms": (ms * 100.0).rounded() / 100.0])
         return ToolResponse(payload: payload, imageBase64: imageBase64, imageMimeType: imageMime)
     }
 
@@ -2262,7 +2338,18 @@ public final class CUSession {
     }
 
     private func handleWait(_ args: [String: Any]) async throws -> ToolResponse {
-        let scope = try requireActiveScope()
+        let scope: (descriptor: WindowDescriptor, axWindow: AXUIElement)
+        do {
+            scope = try requireActiveScope()
+        } catch let err as CUError where err.code == .outOfScope {
+            if ownedResources.ephemeralUnpinnedChromeTabCount() > 0 {
+                throw CUError(
+                    .outOfScope,
+                    "\(err.message) For Chrome tabs without a native window scope, use cu_chrome(expect: {selector_exists|text_contains|url_contains, timeout_ms}) or cu_script(sleep) instead."
+                )
+            }
+            throw err
+        }
         let textMatch = (args["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let refExists = args["ref_exists"] as? String
         let refGone = args["ref_gone"] as? String
@@ -2361,7 +2448,7 @@ public final class CUSession {
 
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000.0)
             if satisfied {
-                audit.record(tool: "cu_wait", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: "wait", targetSummary: "elapsed=\(elapsedMs)ms")
+                audit.record(tool: "cu_wait", windowId: scope.descriptor.windowId, bundleId: scope.descriptor.bundleId, ok: true, method: "wait", targetSummary: "elapsed=\(elapsedMs)ms", extra: ["timing_ms": Double(elapsedMs)])
                 return ToolResponse(payload: [
                     "ok": true,
                     "satisfied": true,
@@ -2498,7 +2585,7 @@ public final class CUSession {
         throw CUError(.invalidParams, "dark_mode_set requires value 'on' or 'off'.")
     }
 
-    private func handleSystem(_ args: [String: Any]) throws -> ToolResponse {
+    private func handleSystem(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
         try checkKillLatch(for: "cu_system")
         guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !action.isEmpty else {
@@ -2608,7 +2695,7 @@ public final class CUSession {
             throw CUError(.invalidParams, "Unsupported cu_system action '\(action)'.")
         }
 
-        audit.record(tool: "cu_system", windowId: nil, bundleId: "com.apple.system", ok: true, method: action, targetSummary: tier.rawValue)
+        audit.record(tool: "cu_system", windowId: nil, bundleId: "com.apple.system", ok: true, method: action, targetSummary: tier.rawValue, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
         return ToolResponse(payload: [
             "ok": true,
             "action": action,
@@ -2617,7 +2704,7 @@ public final class CUSession {
         ])
     }
 
-    private func handleScript(_ args: [String: Any]) throws -> ToolResponse {
+    private func handleScript(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
         guard let code = args["code"] as? String else {
             throw CUError(.invalidParams, "cu_script requires 'code' string.")
         }
@@ -2640,18 +2727,21 @@ public final class CUSession {
                 if let fp = tr.fullPath { result["full_output_path"] = fp }
             }
         }
+        var scriptAuditExtra: [String: Any] = [:]
+        if let ms = timer?.snapshot()["total"] { scriptAuditExtra["timing_ms"] = ms }
         audit.record(
             tool: "cu_script",
             windowId: scopedWindowId,
             bundleId: scopedBundleId,
             ok: true,
             method: "jsc",
-            targetSummary: "calls=\(result["calls_executed"] ?? 0)"
+            targetSummary: "calls=\(result["calls_executed"] ?? 0)",
+            extra: scriptAuditExtra
         )
         return ToolResponse(payload: result)
     }
 
-    private func handleRelease(_ args: [String: Any]) async throws -> ToolResponse {
+    private func handleRelease(_ args: [String: Any], timer: PhaseTimer? = nil) async throws -> ToolResponse {
         input.releaseAllHeldInputs()
         scriptEngine.reset()
         let reason = (args["reason"] as? String) ?? "session_complete"
@@ -2770,7 +2860,9 @@ public final class CUSession {
         }
 
         clearScope(markHardKilled: false)
-        audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason)
+        audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
+        telemetry.recordSessionSummary(reason: reason)
+        telemetry.flush()
         return ToolResponse(payload: [
             "ok": true,
             "released": true,
@@ -3432,7 +3524,7 @@ public final class CUSession {
         return nil
     }
 
-    private func handleChrome(_ args: [String: Any]) throws -> ToolResponse {
+    private func handleChrome(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
         try checkKillLatch(for: "cu_chrome")
         input.watchdog.armKillOnly()
 
@@ -3462,7 +3554,7 @@ public final class CUSession {
         }
 
         // Default to most recent owned tab for mutating/inspecting actions if no tab_id/window_index/tab_index was passed, avoiding user active-tab hijacks.
-        let tabTargetedActions: Set<String> = ["navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "click_index", "type_index", "webmcp_list", "webmcp_call", "audit_layout"]
+        let tabTargetedActions: Set<String> = ["navigate", "dom_snapshot", "extract_page", "eval", "upload_file", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout"]
         let tabId: Int? = {
             if let explicitTabId { return explicitTabId }
             if wIdx == nil && tIdx == nil && tabTargetedActions.contains(action) {
@@ -3501,7 +3593,9 @@ public final class CUSession {
             ) {
                 throw err
             }
+            let modalT0 = CFAbsoluteTimeGetCurrent()
             modalSheetTitle = ChromeBridge.detectOpenModalSheet(chromePid: proc.pid)
+            timer?.record("modal_check", durationMs: (CFAbsoluteTimeGetCurrent() - modalT0) * 1000.0)
             if action != "tabs", let sheetTitle = modalSheetTitle {
                 var sheetDetails: [String: Any] = ["sheet_title": sheetTitle]
                 let chromeWins = ax.listWindows(policy: policy, filterPid: proc.pid)
@@ -3764,17 +3858,24 @@ public final class CUSession {
             guard let idx = try parseStrictInt(args["index"]) else {
                 throw CUError(.invalidParams, "cu_chrome(action:'click_index') requires integer index.")
             }
-            let info = try chromeBridge.inspectDomIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
-            if let destructive = SecurityPolicy.destructiveActionReason(label: info.label, keyCombo: nil) {
-                try enforceConfirmGate(
-                    tool: "cu_chrome",
-                    args: args,
-                    stateBinding: "chrome:click_index:\(tabId ?? 0):\(info.domHash):\(idx)",
-                    reason: destructive,
-                    preview: "click_index [\(idx)] \(info.tag) '\(info.label)'"
-                )
+            let osaT0 = CFAbsoluteTimeGetCurrent()
+            switch try chromeBridge.clickIndexSinglePass(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash, allowDestructive: false) {
+            case .clicked(let clickedOut):
+                timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
+                out = clickedOut
+            case .needsConfirmCheck(let ch):
+                if let destructive = SecurityPolicy.destructiveActionReason(label: ch.label, keyCombo: nil, dialogContext: ch.dialogContext) {
+                    try enforceConfirmGate(
+                        tool: "cu_chrome",
+                        args: args,
+                        stateBinding: "chrome:click_index:\(tabId ?? 0):\(ch.domHash):\(idx)",
+                        reason: destructive,
+                        preview: "click_index [\(idx)] \(ch.tag) '\(ch.label)'"
+                    )
+                }
+                out = try chromeBridge.clickIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? ch.domHash, allowDestructive: true)
+                timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
             }
-            out = try chromeBridge.clickIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? info.domHash)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -3787,11 +3888,35 @@ public final class CUSession {
                 throw CUError(.invalidParams, "cu_chrome(action:'type_index') requires text.")
             }
             let clearFirst = (args["clear_first"] as? Bool) ?? true
-            let info = try chromeBridge.inspectDomIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
-            if info.isSecret {
-                throw CUError(.secretFieldBlocked, "Blocked type_index into secret/credential field at index \(idx).")
+            let osaT0 = CFAbsoluteTimeGetCurrent()
+            out = try chromeBridge.typeIndex(index: idx, text: text, clearFirst: clearFirst, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+            timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
+            if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
+                ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
+                journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
-            out = try chromeBridge.typeIndex(index: idx, text: text, clearFirst: clearFirst, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? info.domHash)
+        case "fill_fields":
+            guard let rawFields = args["fields"] as? [[String: Any]], !rawFields.isEmpty else {
+                throw CUError(.invalidParams, "cu_chrome(action:'fill_fields') requires non-empty 'fields' array of {index, text, clear_first?}.")
+            }
+            guard rawFields.count <= 50 else {
+                throw CUError(.invalidParams, "cu_chrome(action:'fill_fields') allows at most 50 fields per batch.")
+            }
+            var parsedFields: [(index: Int, text: String, clearFirst: Bool)] = []
+            parsedFields.reserveCapacity(rawFields.count)
+            for item in rawFields {
+                guard let idx = try parseStrictInt(item["index"]), idx >= 0 else {
+                    throw CUError(.invalidParams, "Each field in fill_fields requires integer index >= 0.")
+                }
+                guard let text = item["text"] as? String else {
+                    throw CUError(.invalidParams, "Each field in fill_fields requires string text.")
+                }
+                let clearFirst = (item["clear_first"] as? Bool) ?? true
+                parsedFields.append((index: idx, text: text, clearFirst: clearFirst))
+            }
+            let osaT0 = CFAbsoluteTimeGetCurrent()
+            out = try chromeBridge.fillFields(fields: parsedFields, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+            timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -4022,13 +4147,18 @@ public final class CUSession {
             try input.watchdog.checkForUserTakeover()
         }
 
+        var chromeAuditExtra: [String: Any] = ["backend": chromeBridge.lastAppleScriptBackend]
+        if let ms = timer?.snapshot()["total"] {
+            chromeAuditExtra["timing_ms"] = (ms * 100.0).rounded() / 100.0
+        }
         audit.record(
             tool: "cu_chrome",
             windowId: scopedWindowId,
             bundleId: "com.google.Chrome",
             ok: true,
             method: action,
-            targetSummary: action
+            targetSummary: action,
+            extra: chromeAuditExtra
         )
         return ToolResponse(payload: out)
     }

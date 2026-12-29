@@ -70,7 +70,22 @@ public final class ChromeBridge {
     public let osaWorker: PersistentOSAWorker
     public let cdpClient: ChromeCDPClient
     private let domSnapshotLock = NSLock()
+    private let backendLock = NSLock()
+    private var _lastAppleScriptBackend: String = "osa_worker"
     private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
+
+    /// Thread-safe backend used by the most recent AppleScript execution (`"osa_worker"` or `"osascript"`).
+    public var lastAppleScriptBackend: String {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        return _lastAppleScriptBackend
+    }
+
+    private func setLastAppleScriptBackend(_ backend: String) {
+        backendLock.lock()
+        _lastAppleScriptBackend = backend
+        backendLock.unlock()
+    }
 
     public init(
         osaCache: OSAScriptCache = OSAScriptCache(),
@@ -1375,16 +1390,26 @@ public final class ChromeBridge {
                 if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
-                        repeat with tItem in tabs of w
-                            if ((id of tItem) as text) = tIdStr then
-                                set targetWin to w
-                                set targetTab to tItem
-                                set foundTab to true
-                                exit repeat
-                            end if
-                        end repeat
-                        if foundTab then exit repeat
+                        try
+                            set targetTab to tab id tIdStr of w
+                            set targetWin to w
+                            set foundTab to true
+                            exit repeat
+                        end try
                     end repeat
+                    if not foundTab then
+                        repeat with w in windows
+                            repeat with tItem in tabs of w
+                                if ((id of tItem) as text) = tIdStr then
+                                    set targetWin to w
+                                    set targetTab to tItem
+                                    set foundTab to true
+                                    exit repeat
+                                end if
+                            end repeat
+                            if foundTab then exit repeat
+                        end repeat
+                    end if
                     if not foundTab then error "NO_CHROME_TAB"
                 else
                     if wIdx > 0 then
@@ -1411,18 +1436,39 @@ public final class ChromeBridge {
                 set outTitle to ""
                 set outUrl to targetUrl
                 set foundAfter to false
-                repeat with w in windows
-                    repeat with tItem in tabs of w
-                        if ((id of tItem) as text) = matchedTabId then
-                            set outTitle to title of tItem
-                            set outUrl to URL of tItem
+                try
+                    set tAfter to tab id matchedTabId of targetWin
+                    set outTitle to title of tAfter
+                    set outUrl to URL of tAfter
+                    set matchedWinId to (id of targetWin) as text
+                    set foundAfter to true
+                end try
+                if not foundAfter then
+                    repeat with w in windows
+                        try
+                            set tAfter to tab id matchedTabId of w
+                            set outTitle to title of tAfter
+                            set outUrl to URL of tAfter
                             set matchedWinId to (id of w) as text
                             set foundAfter to true
                             exit repeat
-                        end if
+                        end try
                     end repeat
-                    if foundAfter then exit repeat
-                end repeat
+                end if
+                if not foundAfter then
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if ((id of tItem) as text) = matchedTabId then
+                                set outTitle to title of tItem
+                                set outUrl to URL of tItem
+                                set matchedWinId to (id of w) as text
+                                set foundAfter to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if foundAfter then exit repeat
+                    end repeat
+                end if
                 return outTitle & us & outUrl & us & matchedTabId & us & matchedWinId & us & preUrl
             end tell
         end run
@@ -2411,7 +2457,7 @@ public final class ChromeBridge {
         """
     }
 
-    public static func clickIndexScript(index: Int, expectedDomHash: String? = nil) -> String {
+    public static func clickIndexScript(index: Int, expectedDomHash: String? = nil, allowDestructive: Bool = false) -> String {
         let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         return """
         (() => {
@@ -2435,6 +2481,30 @@ public final class ChromeBridge {
           if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
             return JSON.stringify({ ok: false, error: 'ELEMENT_DISABLED', index: idx, label: info.label });
           }
+          const allowDestructive = \(allowDestructive ? "true" : "false");
+          if (!allowDestructive) {
+            const destructiveSuperset = /\\b(?:delete|remove|destroy|erase|wipe|drop|purge|reset|revoke|terminate|cancel|close\\s+account|uninstall|format|shutdown|shut\\s+down|restart|reboot|log\\s*out|sign\\s*out|submit|send|post|publish|reply|comment|confirm|approve|pay|purchase|buy|order|checkout|transfer|withdraw|wire|book|apply|deploy|merge|push|force|overwrite|replace|discard|ok|yes|continue|next|done|accept|agree)\\b/i;
+            if (destructiveSuperset.test(info.label || '')) {
+              let dialogCtx = '';
+              try {
+                const dlg = (typeof el.closest === 'function')
+                  ? el.closest('[role="dialog"],[role="alertdialog"],dialog,.modal,[aria-modal="true"]')
+                  : null;
+                if (dlg && dlg.innerText) {
+                  dialogCtx = String(dlg.innerText).replace(/\\s+/g, ' ').trim().slice(0, 400);
+                }
+              } catch (_) {}
+              return JSON.stringify({
+                ok: false,
+                error: 'DESTRUCTIVE_CONFIRM_CHECK',
+                index: idx,
+                tag: info.tag,
+                label: info.label,
+                dialog_context: dialogCtx,
+                dom_hash: beforeHash
+              });
+            }
+          }
           if (typeof el.scrollIntoView === 'function') {
             el.scrollIntoView({ block: 'center', inline: 'nearest' });
           }
@@ -2447,6 +2517,89 @@ public final class ChromeBridge {
             index: idx,
             tag: info.tag,
             label: info.label,
+            dom_hash_before: beforeHash,
+            dom_hash_after: afterHash,
+            changed: afterHash !== beforeHash
+          });
+        })()
+        """
+    }
+
+    public static func fillFieldsScript(
+        fields: [(index: Int, text: String, clearFirst: Bool)],
+        expectedDomHash: String? = nil
+    ) -> String {
+        let exp = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let specJSON = fields.map { f in
+            "{\"index\":\(f.index),\"text\":\(ChromeBridge.jsStringLiteral(f.text)),\"clear_first\":\(f.clearFirst ? "true" : "false")}"
+        }.joined(separator: ",")
+        return """
+        (() => {
+          \(ChromeBridge.domHashHelperJS)
+          \(ChromeBridge.domIndexSecretCheckJS)
+          const refs = (typeof window !== 'undefined') ? window.__agyDomRefs : null;
+          if (!refs || !Array.isArray(refs.items)) {
+            return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', message: 'No dom_snapshot refs cached on this page; run dom_snapshot first.' });
+          }
+          const beforeHash = __agyDomHash();
+          const expectedHash = \(ChromeBridge.jsStringLiteral(exp)) || refs.dom_hash || '';
+          if (expectedHash && beforeHash !== expectedHash) {
+            return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: expectedHash, actual_dom_hash: beforeHash });
+          }
+          const specs = [\(specJSON)];
+          // Phase 1: Validate every field before mutating any element (atomic batch).
+          const resolved = [];
+          for (const spec of specs) {
+            const idx = spec.index;
+            const el = refs.items[idx];
+            if (!el || el.isConnected === false) {
+              return JSON.stringify({ ok: false, error: 'INDEX_OUT_OF_RANGE', index: idx, count: refs.items.length });
+            }
+            const info = __agyIsSecretEl(el);
+            if (info.is_secret) {
+              return JSON.stringify({ ok: false, error: 'SECRET_FIELD_BLOCKED', index: idx, label: info.label });
+            }
+            if (el.disabled || el.readOnly || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) {
+              return JSON.stringify({ ok: false, error: 'ELEMENT_DISABLED', index: idx, label: info.label });
+            }
+            resolved.push({ spec, el, info });
+          }
+          // Phase 2: Apply all mutations using native value setters for React/SPA compatibility.
+          const results = [];
+          for (const item of resolved) {
+            const { spec, el, info } = item;
+            if (typeof el.scrollIntoView === 'function') {
+              el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            }
+            if (typeof el.focus === 'function') el.focus();
+            const incoming = spec.text;
+            const clearFirst = spec.clear_first !== false;
+            if (info.tag === 'input' || info.tag === 'textarea') {
+              const nextVal = clearFirst ? incoming : String(el.value || '') + incoming;
+              const proto = (info.tag === 'textarea' && typeof HTMLTextAreaElement !== 'undefined')
+                ? HTMLTextAreaElement.prototype
+                : (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null);
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+              if (desc && typeof desc.set === 'function') {
+                desc.set.call(el, nextVal);
+              } else {
+                el.value = nextVal;
+              }
+            } else {
+              el.textContent = clearFirst ? incoming : String(el.textContent || '') + incoming;
+            }
+            if (typeof el.dispatchEvent === 'function' && typeof Event === 'function') {
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            results.push({ index: spec.index, tag: info.tag, label: info.label, length: incoming.length });
+          }
+          const afterHash = __agyDomHash();
+          return JSON.stringify({
+            ok: true,
+            action: 'fill_fields',
+            filled_count: results.length,
+            results,
             dom_hash_before: beforeHash,
             dom_hash_after: afterHash,
             changed: afterHash !== beforeHash
@@ -2568,19 +2721,33 @@ public final class ChromeBridge {
         )
     }
 
-    public func clickIndex(
+    public struct ClickConfirmChallenge: Sendable {
+        public let index: Int
+        public let tag: String
+        public let label: String
+        public let dialogContext: String?
+        public let domHash: String
+    }
+
+    public enum ClickIndexOutcome {
+        case clicked([String: Any])
+        case needsConfirmCheck(ClickConfirmChallenge)
+    }
+
+    public func clickIndexSinglePass(
         index: Int,
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
-        expectedDomHash: String? = nil
-    ) throws -> [String: Any] {
+        expectedDomHash: String? = nil,
+        allowDestructive: Bool = false
+    ) throws -> ClickIndexOutcome {
         guard index >= 0 else {
             throw CUError(.invalidParams, "DOM element index must be >= 0 (got \(index)).")
         }
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
-        let js = ChromeBridge.clickIndexScript(index: index, expectedDomHash: expectedDomHash)
+        let js = ChromeBridge.clickIndexScript(index: index, expectedDomHash: expectedDomHash, allowDestructive: allowDestructive)
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
@@ -2588,10 +2755,93 @@ public final class ChromeBridge {
         }
         if (parsed["ok"] as? Bool) != true {
             let err = (parsed["error"] as? String) ?? ""
+            if err == "DESTRUCTIVE_CONFIRM_CHECK" {
+                let rawCtx = (parsed["dialog_context"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return .needsConfirmCheck(ClickConfirmChallenge(
+                    index: (parsed["index"] as? NSNumber)?.intValue ?? index,
+                    tag: (parsed["tag"] as? String) ?? "",
+                    label: (parsed["label"] as? String) ?? "",
+                    dialogContext: rawCtx.isEmpty ? nil : rawCtx,
+                    domHash: (parsed["dom_hash"] as? String) ?? ""
+                ))
+            }
             if err == "DOM_HASH_MISMATCH" {
                 throw CUError(.stateMismatch, "Chrome DOM changed before click_index (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
             }
             throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
+        }
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return .clicked(parsed)
+    }
+
+    public func clickIndex(
+        index: Int,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil,
+        allowDestructive: Bool = false
+    ) throws -> [String: Any] {
+        switch try clickIndexSinglePass(
+            index: index,
+            windowIndex: windowIndex,
+            tabIndex: tabIndex,
+            tabId: tabId,
+            expectedUrlContains: expectedUrlContains,
+            expectedDomHash: expectedDomHash,
+            allowDestructive: allowDestructive
+        ) {
+        case .clicked(let out):
+            return out
+        case .needsConfirmCheck(let ch):
+            throw CUError(.confirmRequired, "Target '\(ch.label)' requires destructive-action confirmation.", details: [
+                "index": ch.index,
+                "label": ch.label,
+                "dom_hash": ch.domHash
+            ])
+        }
+    }
+
+    public func fillFields(
+        fields: [(index: Int, text: String, clearFirst: Bool)],
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        tabId: Int? = nil,
+        expectedUrlContains: String? = nil,
+        expectedDomHash: String? = nil
+    ) throws -> [String: Any] {
+        guard !fields.isEmpty else {
+            throw CUError(.invalidParams, "cu_chrome(action:'fill_fields') requires non-empty fields array.")
+        }
+        guard fields.count <= 50 else {
+            throw CUError(.invalidParams, "cu_chrome(action:'fill_fields') allows at most 50 fields per batch (got \(fields.count)).")
+        }
+        for f in fields where f.index < 0 {
+            throw CUError(.invalidParams, "DOM element index must be >= 0 (got \(f.index)).")
+        }
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
+        let js = ChromeBridge.fillFieldsScript(fields: fields, expectedDomHash: expectedDomHash)
+        let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        guard let data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Failed to parse fill_fields result.")
+        }
+        if (parsed["ok"] as? Bool) != true {
+            let err = (parsed["error"] as? String) ?? ""
+            if err == "SECRET_FIELD_BLOCKED" {
+                throw CUError(.secretFieldBlocked, "Blocked fill_fields into secret/credential field at index \(parsed["index"] ?? -1).")
+            }
+            if err == "DOM_HASH_MISMATCH" {
+                throw CUError(.stateMismatch, "Chrome DOM changed before fill_fields (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
+            }
+            if err == "ELEMENT_DISABLED" {
+                throw CUError(.actionFailed, "Element at index \(parsed["index"] ?? -1) is disabled or read-only.")
+            }
+            throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index in fill_fields is out of range or stale; run dom_snapshot first.")
         }
         parsed["url"] = execResult.url
         parsed["title"] = execResult.title
@@ -3359,16 +3609,26 @@ public final class ChromeBridge {
                 if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
-                        repeat with tItem in tabs of w
-                            if ((id of tItem) as text) = tIdStr then
-                                set targetWin to w
-                                set t to tItem
-                                set foundTab to true
-                                exit repeat
-                            end if
-                        end repeat
-                        if foundTab then exit repeat
+                        try
+                            set t to tab id tIdStr of w
+                            set targetWin to w
+                            set foundTab to true
+                            exit repeat
+                        end try
                     end repeat
+                    if not foundTab then
+                        repeat with w in windows
+                            repeat with tItem in tabs of w
+                                if ((id of tItem) as text) = tIdStr then
+                                    set targetWin to w
+                                    set t to tItem
+                                    set foundTab to true
+                                    exit repeat
+                                end if
+                            end repeat
+                            if foundTab then exit repeat
+                        end repeat
+                    end if
                     if not foundTab then error "NO_CHROME_TAB"
                 else
                     if wIdx > 0 then
@@ -3422,16 +3682,31 @@ public final class ChromeBridge {
                     end repeat
                 end ignoring
                 set reFound to false
-                repeat with w in windows
-                    repeat with tItem in tabs of w
-                        if ((id of tItem) as text) = matchedTabId then
-                            set t to tItem
+                try
+                    set t to tab id matchedTabId of targetWin
+                    set reFound to true
+                end try
+                if not reFound then
+                    repeat with w in windows
+                        try
+                            set t to tab id matchedTabId of w
                             set reFound to true
                             exit repeat
-                        end if
+                        end try
                     end repeat
-                    if reFound then exit repeat
-                end repeat
+                end if
+                if not reFound then
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if ((id of tItem) as text) = matchedTabId then
+                                set t to tItem
+                                set reFound to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if reFound then exit repeat
+                    end repeat
+                end if
                 if not reFound then error "Chrome tab vanished before JS execution."
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
@@ -3703,7 +3978,36 @@ public final class ChromeBridge {
             }
 
             if (!target) {
-              return JSON.stringify({ ok: false, error: 'NO_FILE_INPUT', count: 0, used_trigger: usedTrigger });
+              const candidates = [];
+              const matchRe = /upload|attach|choose file|browse|resume|cv|drop|drag/i;
+              const seen = new Set();
+              const addCand = (el) => {
+                if (!el || seen.has(el) || candidates.length >= 6) return;
+                const tag = (el.tagName || '').toLowerCase();
+                const txt = String(el.getAttribute('aria-label') || el.innerText || el.textContent || el.title || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+                if (tag === 'iframe' || matchRe.test(txt)) {
+                  let hint = tag;
+                  if (el.id) hint = '#' + el.id;
+                  else if (el.getAttribute('data-testid')) hint = '[data-testid="' + el.getAttribute('data-testid') + '"]';
+                  else if (el.getAttribute('aria-label')) hint = tag + '[aria-label="' + el.getAttribute('aria-label').slice(0, 40) + '"]';
+                  else if (el.name) hint = tag + '[name="' + el.name + '"]';
+                  candidates.push({ tag, text: txt, selector_hint: hint });
+                  seen.add(el);
+                }
+              };
+              const cands = queryAllDeep('button, label, [role="button"], a, iframe, [data-testid*="upload" i], [data-testid*="drop" i]');
+              for (const el of cands) {
+                addCand(el);
+                if (candidates.length >= 6) break;
+              }
+              return JSON.stringify({
+                ok: false,
+                error: 'NO_FILE_INPUT',
+                count: 0,
+                used_trigger: usedTrigger,
+                candidates,
+                hint: "Pass trigger_selector for an upload button, drop_selector for a dropzone, or cu_file_pick if an NSOpenPanel opened."
+              });
             }
 
             let tempParent = null;
@@ -3774,7 +4078,18 @@ public final class ChromeBridge {
                 )
             }
             if errTag == "NO_FILE_INPUT" {
-                throw CUError(.actionFailed, "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Open the upload UI first or pass trigger_selector.")
+                var details: [String: Any] = [:]
+                if let cands = parsed["candidates"] as? [[String: Any]], !cands.isEmpty {
+                    details["candidates"] = cands
+                }
+                if let hint = parsed["hint"] as? String, !hint.isEmpty {
+                    details["hint"] = hint
+                }
+                throw CUError(
+                    .actionFailed,
+                    "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Pass trigger_selector for an upload button, drop_selector for a dropzone, or cu_file_pick if an NSOpenPanel opened.",
+                    details: details
+                )
             }
             if errTag == "NO_DROP_TARGET" {
                 throw CUError(.actionFailed, "No element matched drop_selector '\(trimmedDrop)' in target Chrome tab.")
@@ -3888,16 +4203,26 @@ public final class ChromeBridge {
                 if tIdStr is not "" and tIdStr is not "0" then
                     set foundTab to false
                     repeat with w in windows
-                        repeat with tItem in tabs of w
-                            if ((id of tItem) as text) = tIdStr then
-                                set targetWin to w
-                                set t to tItem
-                                set foundTab to true
-                                exit repeat
-                            end if
-                        end repeat
-                        if foundTab then exit repeat
+                        try
+                            set t to tab id tIdStr of w
+                            set targetWin to w
+                            set foundTab to true
+                            exit repeat
+                        end try
                     end repeat
+                    if not foundTab then
+                        repeat with w in windows
+                            repeat with tItem in tabs of w
+                                if ((id of tItem) as text) = tIdStr then
+                                    set targetWin to w
+                                    set t to tItem
+                                    set foundTab to true
+                                    exit repeat
+                                end if
+                            end repeat
+                            if foundTab then exit repeat
+                        end repeat
+                    end if
                     if not foundTab then error "NO_CHROME_TAB"
                 else
                     if wIdx > 0 then
@@ -3951,16 +4276,31 @@ public final class ChromeBridge {
                     end repeat
                 end ignoring
                 set reFound to false
-                repeat with w in windows
-                    repeat with tItem in tabs of w
-                        if ((id of tItem) as text) = matchedTabId then
-                            set t to tItem
+                try
+                    set t to tab id matchedTabId of targetWin
+                    set reFound to true
+                end try
+                if not reFound then
+                    repeat with w in windows
+                        try
+                            set t to tab id matchedTabId of w
                             set reFound to true
                             exit repeat
-                        end if
+                        end try
                     end repeat
-                    if reFound then exit repeat
-                end repeat
+                end if
+                if not reFound then
+                    repeat with w in windows
+                        repeat with tItem in tabs of w
+                            if ((id of tItem) as text) = matchedTabId then
+                                set t to tItem
+                                set reFound to true
+                                exit repeat
+                            end if
+                        end repeat
+                        if reFound then exit repeat
+                    end repeat
+                end if
                 if not reFound then error "Chrome tab vanished before JS execution."
                 set jsOut to execute t javascript jsCode
                 if jsOut is missing value then set jsOut to ""
@@ -4201,8 +4541,10 @@ public final class ChromeBridge {
         let mode = (TandemEnv.get("TANDEM_OSA_MODE", legacy: "AGY_CU_OSA_MODE") ?? "inproc").lowercased()
         if mode != "subprocess",
            let workerResult = osaWorker.execute(script, args: args, timeoutSec: timeoutSec) {
+            setLastAppleScriptBackend("osa_worker")
             return (workerResult.stdout, workerResult.stderr, workerResult.exitCode)
         }
+        setLastAppleScriptBackend("osascript")
         return try runOsascriptSubprocess(script, args: args, timeoutSec: timeoutSec)
     }
 

@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "tandem"
-    public static let serverVersion = "3.3.0"
+    public static let serverVersion = "3.4.0"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",
@@ -25,14 +25,15 @@ public final class MCPServer: @unchecked Sendable {
     ]
 
     public static let serverInstructions = """
-        Tandem v3.3 rules:
-        - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/click_index/type_index/eval/webmcp_list/webmcp_call/audit_layout/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope (accepts `chrome_tab_id`).
+        Tandem v3.4 rules:
+        - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/click_index/type_index/fill_fields/eval/webmcp_list/webmcp_call/audit_layout/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope (accepts `chrome_tab_id`).
         - Window IDs: cu_apps(list) -> CGWindowID (`window_id`). cu_chrome -> `chrome_window_id`/`tab_id` + `cg_window_id` on tabs/new_window/MODAL_SHEET_OPEN. Never pass `chrome_window_id` to cu_scope.
         - Isolation: use new_window(background:true) or `tab_id` (don't hijack active tab).
         - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` blocked.
-        - Controls: `expected_state_hash` / `expected_dom_hash`, retained AX reads (`snapshot_id`/`search`/`expand_ref`/`inspect_ref`/`read_text_ref`), `idempotency_key`+`dispatch_status`, `expect` receipts, `confirm_token` (`tandem --cli approve <id>`).
-        - v3.2/v3.3: `ax_reach`, `--grip-helper`, `outcome` diffs, `dirty_crops:true`, `dom_snapshot` occlusion/`compact`/`delta`/`click_index`/`type_index`, `webmcp_*`, `audit_layout`, hidden-text scrubbing + taint escalation, `som:true`, `zoom_ref`, `ax_sparse`, `--cli doctor|export-trajectory`.
-        - Menus: `include_menus:true`. Watchdog: untagged input trips USER_TOOK_OVER; use `background:true`. Prefer cu_script; call cu_release().
+        - Fast paths: batch >=3 sequential Chrome reads/checks in one cu_script or IIFE; use `fill_fields` for multi-field forms; use `cu_chrome(expect:...)` instead of `cu_wait` on Chrome tabs.
+        - Controls: `expected_state_hash`/`expected_dom_hash`, retained AX reads, `idempotency_key`+`dispatch_status`, `expect` receipts, `confirm_token` (`tandem --cli approve <id>`).
+        - v3.2–3.4: `ax_reach`, `--grip-helper`, `outcome` diffs, `dirty_crops:true`, `dom_snapshot` `compact`/`delta`, `webmcp_*`, `audit_layout`, hidden-text scrubbing+taint, `som:true`, `zoom_ref`, `--cli doctor|insights|dashboard|export-trajectory`.
+        - Menus: `include_menus:true`. Watchdog: untagged input trips USER_TOOK_OVER; use `background:true`. Call cu_release().
         """
 
     private let session: CUSession
@@ -364,7 +365,7 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -387,6 +388,19 @@ public final class MCPServer: @unchecked Sendable {
                         "index": ["type": "integer", "minimum": 0, "description": "Element index from the latest dom_snapshot for click_index/type_index."],
                         "text": ["type": "string", "description": "Text to enter for type_index (secret fields blocked)."],
                         "clear_first": ["type": "boolean", "description": "For type_index: replace existing value (default true)."],
+                        "fields": [
+                            "type": "array",
+                            "description": "Batch form fields for fill_fields (max 50): [{index, text, clear_first?}].",
+                            "items": [
+                                "type": "object",
+                                "properties": [
+                                    "index": ["type": "integer", "minimum": 0],
+                                    "text": ["type": "string"],
+                                    "clear_first": ["type": "boolean"]
+                                ],
+                                "required": ["index", "text"]
+                            ]
+                        ],
                         "tool_name": ["type": "string", "description": "WebMCP tool name for webmcp_call."],
                         "tool_args": ["type": "object", "description": "JSON arguments object for webmcp_call."],
                         "path": ["type": "string", "description": "Local non-sensitive file path to populate into Chrome <input type=\"file\"> (required for upload_file)."],

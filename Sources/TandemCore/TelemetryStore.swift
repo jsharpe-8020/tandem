@@ -1,0 +1,714 @@
+import Darwin
+import Foundation
+
+/// Local-first, PostHog-style product analytics & RL feedback store for Tandem.
+/// Records sanitized `tandem-event-v1` JSONL events off the hot path (never storing
+/// raw URLs, query strings, typed text, JS snippets, selectors, or page contents),
+/// aggregates latency/reliability insights, and emits deterministic RL hints.
+public final class TelemetryStore: @unchecked Sendable {
+    public static let schemaVersion = "tandem-event-v1"
+
+    public static var defaultRootDir: String {
+        (NSHomeDirectory() as NSString).appendingPathComponent(".local/share/tandem")
+    }
+
+    public static var defaultEventsPath: String {
+        if let override = TandemEnv.get("TANDEM_TELEMETRY_PATH", legacy: "AGY_CU_TELEMETRY_PATH")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return (override as NSString).expandingTildeInPath
+        }
+        return (defaultRootDir as NSString).appendingPathComponent("telemetry/events.jsonl")
+    }
+
+    public static var defaultHintsPath: String {
+        (defaultRootDir as NSString).appendingPathComponent("latest_rl_hints.json")
+    }
+
+    public static var isEnabledByEnv: Bool {
+        guard let raw = TandemEnv.get("TANDEM_TELEMETRY", legacy: "AGY_CU_TELEMETRY")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return true
+        }
+        return !(raw == "0" || raw == "false" || raw == "off" || raw == "no")
+    }
+
+    public let storePath: String?
+    public let hintsPath: String?
+    public let sessionId: String
+    public let distinctId: String
+    public let pid: pid_t
+
+    private let stateLock = NSLock()
+    private let writeQueue = DispatchQueue(label: "tandem.telemetry", qos: .utility)
+    private let isoFormatter: ISO8601DateFormatter
+
+    // Per-session in-memory rollup state for O(1) session_summary emission.
+    private var seq: Int = 0
+    private var prevToolAction: String?
+    private var prevFailedToolAction: String?
+    private var lastCallEndTime: CFAbsoluteTime?
+    private var consecSameAction: Int = 0
+    private var consecEval: Int = 0
+    private var maxConsecEval: Int = 0
+    private var evalStreakCalls: Int = 0
+    private var totalCalls: Int = 0
+    private var errorCalls: Int = 0
+    private var totalTimingMs: Double = 0
+    private var totalQueueWaitMs: Double = 0
+    private var summaryEmitted: Bool = false
+    private var latenciesByToolAction: [String: [Double]] = [:]
+    private var errorsByToolAction: [String: Int] = [:]
+    private var errorCodes: [String: Int] = [:]
+    private var domains: [String: Int] = [:]
+
+    public init(
+        storePath: String? = nil,
+        hintsPath: String? = nil,
+        sessionId: String = String(UUID().uuidString.prefix(8)).lowercased(),
+        distinctId: String = "local",
+        pid: pid_t = getpid()
+    ) {
+        if let explicit = storePath, !explicit.isEmpty, TelemetryStore.isEnabledByEnv {
+            self.storePath = explicit
+        } else {
+            self.storePath = nil
+        }
+        if let explicitHints = hintsPath, !explicitHints.isEmpty {
+            self.hintsPath = explicitHints
+        } else if self.storePath == TelemetryStore.defaultEventsPath {
+            self.hintsPath = TelemetryStore.defaultHintsPath
+        } else {
+            self.hintsPath = nil
+        }
+        self.sessionId = sessionId
+        self.distinctId = distinctId
+        self.pid = pid
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.isoFormatter = fmt
+    }
+
+    /// Extract only the normalized hostname from a URL string (never path, query, fragment, or userinfo).
+    public static func sanitizeDomain(from rawURL: String?) -> String? {
+        guard let rawURL, !rawURL.isEmpty else { return nil }
+        let host = ChromeBridge.normalizedHost(for: rawURL)
+        return host.isEmpty ? nil : host
+    }
+
+    /// Record a single tool invocation into the session rollup and asynchronously persist to JSONL.
+    public func recordToolCall(
+        tool: String,
+        action: String? = nil,
+        ok: Bool,
+        errorCode: String? = nil,
+        timingMs: Double,
+        queueWaitMs: Double = 0,
+        phasesMs: [String: Double] = [:],
+        backend: String? = nil,
+        bundleId: String? = nil,
+        rawURL: String? = nil,
+        responseBytes: Int = 0,
+        hasImage: Bool = false,
+        background: Bool? = nil,
+        ephemeral: Bool? = nil,
+        dispatchStatus: String? = nil,
+        stuckWarning: Bool = false,
+        version: String = MCPServer.serverVersion
+    ) {
+        let nowAbs = CFAbsoluteTimeGetCurrent()
+        let cleanAction = (action ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let toolAction = cleanAction.isEmpty ? tool : "\(tool).\(cleanAction)"
+        let safeTiming = timingMs.isFinite ? max(0, (timingMs * 100.0).rounded() / 100.0) : 0
+        let safeQueue = queueWaitMs.isFinite ? max(0, (queueWaitMs * 100.0).rounded() / 100.0) : 0
+        let domain = Self.sanitizeDomain(from: rawURL)
+        let redactedCode = errorCode.map { ChromeCDPClient.redactMessage($0) }
+
+        let ts: String
+        let eventSeq: Int
+        let prevTA: String?
+        let msSincePrev: Double?
+        let curConsec: Int
+        let retryOfError: Bool
+
+        stateLock.lock()
+        seq += 1
+        eventSeq = seq
+        prevTA = prevToolAction
+        if let lastEnd = lastCallEndTime {
+            let deltaMs = (nowAbs - lastEnd) * 1000.0
+            msSincePrev = deltaMs >= 0 ? (deltaMs * 10.0).rounded() / 10.0 : nil
+        } else {
+            msSincePrev = nil
+        }
+        if prevToolAction == toolAction {
+            consecSameAction += 1
+        } else {
+            consecSameAction = 1
+        }
+        curConsec = consecSameAction
+        if toolAction == "cu_chrome.eval" {
+            consecEval += 1
+            if consecEval > maxConsecEval { maxConsecEval = consecEval }
+        } else {
+            if consecEval >= 3 {
+                evalStreakCalls += consecEval
+            }
+            consecEval = 0
+        }
+        retryOfError = (prevFailedToolAction != nil && prevFailedToolAction == toolAction)
+        prevToolAction = toolAction
+        prevFailedToolAction = ok ? nil : toolAction
+        lastCallEndTime = nowAbs
+
+        totalCalls += 1
+        if !ok {
+            errorCalls += 1
+            errorsByToolAction[toolAction, default: 0] += 1
+            if let ec = redactedCode, !ec.isEmpty {
+                errorCodes[ec, default: 0] += 1
+            }
+        }
+        totalTimingMs += safeTiming
+        totalQueueWaitMs += safeQueue
+        latenciesByToolAction[toolAction, default: []].append(safeTiming)
+        if let d = domain {
+            domains[d, default: 0] += 1
+        }
+        ts = isoFormatter.string(from: Date())
+        stateLock.unlock()
+
+        guard let path = storePath else { return }
+
+        var sanitizedPhases: [String: Double] = [:]
+        for (k, v) in phasesMs where v.isFinite && v >= 0 {
+            sanitizedPhases[k] = (v * 100.0).rounded() / 100.0
+        }
+
+        var props: [String: Any] = [
+            "tool": tool,
+            "tool_action": toolAction,
+            "ok": ok,
+            "timing_ms": safeTiming,
+            "queue_wait_ms": safeQueue,
+            "response_bytes": max(0, responseBytes),
+            "has_image": hasImage,
+            "seq": eventSeq,
+            "consec_same_action": curConsec,
+            "retry_of_error": retryOfError,
+            "stuck_warning": stuckWarning
+        ]
+        if !cleanAction.isEmpty { props["action"] = cleanAction }
+        if let ec = redactedCode, !ec.isEmpty { props["error_code"] = ec }
+        if !sanitizedPhases.isEmpty { props["phases_ms"] = sanitizedPhases }
+        if let backend, !backend.isEmpty { props["backend"] = backend }
+        if let bundleId, !bundleId.isEmpty { props["bundle_id"] = bundleId }
+        if let domain { props["domain"] = domain }
+        if let background { props["background"] = background }
+        if let ephemeral { props["ephemeral"] = ephemeral }
+        if let prevTA { props["prev_tool_action"] = prevTA }
+        if let msSincePrev { props["ms_since_prev"] = msSincePrev }
+        if let dispatchStatus, !dispatchStatus.isEmpty { props["dispatch_status"] = dispatchStatus }
+
+        let event: [String: Any] = [
+            "schema": Self.schemaVersion,
+            "event": "tool_call",
+            "ts": ts,
+            "version": version,
+            "session_id": sessionId,
+            "distinct_id": distinctId,
+            "pid": Int(pid),
+            "properties": props
+        ]
+        enqueueAppend(event, to: path)
+    }
+
+    /// Emit a rolled-up `session_summary` event (at most once per session) and update
+    /// `latest_rl_hints.json` when the session recorded >= 3 calls.
+    public func recordSessionSummary(reason: String = "clean", version: String = MCPServer.serverVersion) {
+        let snapshot: (
+            calls: Int, errs: Int, totalMs: Double, queueMs: Double,
+            maxEval: Int, streakCalls: Int,
+            topSlow: [[String: Any]], topErr: [[String: Any]],
+            topDomains: [String], ts: String, shouldWriteHints: Bool
+        )? = stateLock.withLock {
+            if summaryEmitted || totalCalls == 0 { return nil }
+            summaryEmitted = true
+            let finalStreakCalls = evalStreakCalls + (consecEval >= 3 ? consecEval : 0)
+            let topSlow = latenciesByToolAction
+                .map { (k, vals) -> (String, Double, Int) in (k, Self.percentile(vals, 50), vals.count) }
+                .sorted { $0.1 > $1.1 }
+                .prefix(5)
+                .map { ["tool_action": $0.0, "p50_ms": Self.round2($0.1), "count": $0.2] as [String: Any] }
+            let topErr = errorsByToolAction
+                .sorted { $0.value > $1.value }
+                .prefix(5)
+                .map { ["tool_action": $0.key, "errors": $0.value] as [String: Any] }
+            let topDomains = domains.sorted { $0.value > $1.value }.prefix(5).map { $0.key }
+            return (
+                totalCalls, errorCalls, totalTimingMs, totalQueueWaitMs,
+                maxConsecEval, finalStreakCalls, topSlow, topErr, topDomains,
+                isoFormatter.string(from: Date()), totalCalls >= 3
+            )
+        }
+
+        guard let s = snapshot, let path = storePath else { return }
+
+        let okRate = s.calls > 0 ? Self.round2(100.0 * Double(s.calls - s.errs) / Double(s.calls)) : 100.0
+        let props: [String: Any] = [
+            "reason": reason,
+            "total_calls": s.calls,
+            "error_calls": s.errs,
+            "ok_rate_pct": okRate,
+            "total_timing_ms": Self.round2(s.totalMs),
+            "total_queue_wait_ms": Self.round2(s.queueMs),
+            "max_consec_eval": s.maxEval,
+            "eval_streak_calls": s.streakCalls,
+            "top_slow": s.topSlow,
+            "top_errors": s.topErr,
+            "domains": s.topDomains
+        ]
+        let event: [String: Any] = [
+            "schema": Self.schemaVersion,
+            "event": "session_summary",
+            "ts": s.ts,
+            "version": version,
+            "session_id": sessionId,
+            "distinct_id": distinctId,
+            "pid": Int(pid),
+            "properties": props
+        ]
+        enqueueAppend(event, to: path)
+
+        if s.shouldWriteHints, let hPath = hintsPath {
+            let sourcePath = path
+            writeQueue.async {
+                let insights = Self.computeInsights(fromPath: sourcePath)
+                let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
+                let hintsObj: [String: Any] = [
+                    "schema": "tandem-rl-hints-v1",
+                    "updated_at": s.ts,
+                    "version": version,
+                    "last_session_id": self.sessionId,
+                    "last_session_calls": s.calls,
+                    "kpis": (insights["kpis"] as? [String: Any]) ?? [:],
+                    "recommendations": Array(recs.prefix(8))
+                ]
+                Self.writeFileAtomic(JSONCodec.stringify(hintsObj, pretty: true) + "\n", to: hPath)
+            }
+        }
+    }
+
+    /// Block briefly until queued telemetry writes hit disk (called during `cu_release`/shutdown).
+    public func flush(timeoutSec: Double = 1.5) {
+        let sem = DispatchSemaphore(value: 0)
+        writeQueue.async {
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + max(0.1, min(5.0, timeoutSec)))
+    }
+
+    private func enqueueAppend(_ event: [String: Any], to path: String) {
+        let line = JSONCodec.stringify(event) + "\n"
+        guard let data = line.data(using: .utf8) else { return }
+        writeQueue.async {
+            Self.appendSafe(data: data, to: path)
+        }
+    }
+
+    private static func isSymlink(_ path: String) -> Bool {
+        var st = stat()
+        return Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func ensureSafeParentDir(for path: String) -> Bool {
+        let parent = (path as NSString).deletingLastPathComponent
+        guard !parent.isEmpty else { return false }
+        if isSymlink(parent) { return false }
+        try? FileManager.default.createDirectory(
+            atPath: parent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        if isSymlink(parent) { return false }
+        _ = Darwin.chmod(parent, 0o700)
+        return true
+    }
+
+    private static func appendSafe(data: Data, to path: String) {
+        if isSymlink(path) { return }
+        guard ensureSafeParentDir(for: path) else { return }
+        let fd = Darwin.open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n <= 0 { break }
+                written += n
+            }
+        }
+    }
+
+    private static func writeFileAtomic(_ content: String, to path: String) {
+        guard !isSymlink(path), ensureSafeParentDir(for: path),
+              let data = content.data(using: .utf8) else { return }
+        let tmp = "\(path).tmp.\(getpid()).\(UUID().uuidString.prefix(6))"
+        let fd = Darwin.open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n <= 0 { break }
+                written += n
+            }
+        }
+        _ = Darwin.close(fd)
+        _ = Darwin.rename(tmp, path)
+    }
+
+    // MARK: - Native Insights & RL Recommendation Engine
+
+    private static func round2(_ v: Double) -> Double {
+        (v * 100.0).rounded() / 100.0
+    }
+
+    public static func percentile(_ values: [Double], _ p: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let clamped = max(0.0, min(100.0, p))
+        let idx = min(sorted.count - 1, max(0, Int(((clamped / 100.0) * Double(sorted.count - 1)).rounded())))
+        return sorted[idx]
+    }
+
+    /// Parse a compact duration string like `"24h"`, `"7d"`, `"30d"`, `"90m"`.
+    public static func parseSinceSeconds(_ spec: String) -> TimeInterval? {
+        let s = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard s.count >= 2 else { return nil }
+        let unit = s.last!
+        guard let val = Double(s.dropLast()), val > 0, val.isFinite else { return nil }
+        switch unit {
+        case "s": return val
+        case "m": return val * 60
+        case "h": return val * 3600
+        case "d": return val * 86400
+        default: return nil
+        }
+    }
+
+    private struct ActionAgg {
+        var count = 0
+        var errCount = 0
+        var timings: [Double] = []
+        var queueWaits: [Double] = []
+        var totalBytes = 0
+        var backends: [String: Int] = [:]
+        var errorCodes: [String: Int] = [:]
+    }
+
+    /// Aggregate `events.jsonl` into PostHog-style KPIs, per-action percentiles, N-grams,
+    /// error retry recovery, and ranked deterministic RL recommendations.
+    public static func computeInsights(
+        fromPath path: String = TelemetryStore.defaultEventsPath,
+        sinceSeconds: TimeInterval? = nil
+    ) -> [String: Any] {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size <= 128 * 1024 * 1024,
+              let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return [
+                "ok": true,
+                "source_path": path,
+                "events_found": false,
+                "kpis": [
+                    "total_calls": 0,
+                    "sessions": 0,
+                    "ok_rate_pct": 0.0,
+                    "p50_ms": 0.0,
+                    "p90_ms": 0.0,
+                    "total_exec_s": 0.0,
+                    "total_queue_wait_s": 0.0,
+                    "max_consec_eval": 0,
+                    "eval_streak_calls": 0,
+                    "retry_attempts": 0,
+                    "retry_recovery_pct": 0.0
+                ],
+                "actions": [] as [[String: Any]],
+                "ngrams": [] as [[String: Any]],
+                "error_codes": [] as [[String: Any]],
+                "recommendations": [] as [[String: Any]]
+            ]
+        }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        let cutoff = sinceSeconds.map { Date().addingTimeInterval(-$0) }
+
+        var sessions = Set<String>()
+        var allTimings: [Double] = []
+        var totalExecMs = 0.0
+        var totalQueueMs = 0.0
+        var totalCalls = 0
+        var errCalls = 0
+        var byAction: [String: ActionAgg] = [:]
+        var ngrams: [String: Int] = [:]
+        var errCodes: [String: Int] = [:]
+        var retryAttempts = 0
+        var retrySuccesses = 0
+        var osaSubprocessCalls = 0
+        var evalRunBySession: [String: Int] = [:]
+        var maxConsecEval = 0
+        var evalStreakCalls = 0
+
+        for line in raw.split(whereSeparator: \.isNewline) {
+            guard let data = line.data(using: .utf8),
+                  let obj = JSONCodec.parseObject(data),
+                  (obj["event"] as? String) == "tool_call",
+                  let props = obj["properties"] as? [String: Any] else { continue }
+            if let cutoff, let tsStr = obj["ts"] as? String {
+                let dt = isoFrac.date(from: tsStr) ?? isoPlain.date(from: tsStr)
+                if let dt, dt < cutoff { continue }
+            }
+            let sid = (obj["session_id"] as? String) ?? "unknown"
+            sessions.insert(sid)
+
+            let tool = (props["tool"] as? String) ?? "unknown"
+            let ta = (props["tool_action"] as? String) ?? tool
+            let ok = (props["ok"] as? Bool) ?? true
+            let timingMs = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+            let queueMs = (props["queue_wait_ms"] as? NSNumber)?.doubleValue ?? 0
+            let respBytes = (props["response_bytes"] as? NSNumber)?.intValue ?? 0
+            let backend = props["backend"] as? String
+            let ec = props["error_code"] as? String
+
+            totalCalls += 1
+            if !ok { errCalls += 1 }
+            totalExecMs += timingMs
+            totalQueueMs += queueMs
+            allTimings.append(timingMs)
+
+            var agg = byAction[ta] ?? ActionAgg()
+            agg.count += 1
+            if !ok { agg.errCount += 1 }
+            agg.timings.append(timingMs)
+            agg.queueWaits.append(queueMs)
+            agg.totalBytes += respBytes
+            if let b = backend, !b.isEmpty {
+                agg.backends[b, default: 0] += 1
+                if b == "osascript" { osaSubprocessCalls += 1 }
+            }
+            if let ec, !ec.isEmpty {
+                agg.errorCodes[ec, default: 0] += 1
+                errCodes[ec, default: 0] += 1
+            }
+            byAction[ta] = agg
+
+            if let prev = props["prev_tool_action"] as? String, !prev.isEmpty {
+                ngrams["\(prev) -> \(ta)", default: 0] += 1
+            }
+            if (props["retry_of_error"] as? Bool) == true {
+                retryAttempts += 1
+                if ok { retrySuccesses += 1 }
+            }
+
+            if ta == "cu_chrome.eval" {
+                let run = (evalRunBySession[sid] ?? 0) + 1
+                evalRunBySession[sid] = run
+                if run > maxConsecEval { maxConsecEval = run }
+            } else {
+                let run = evalRunBySession[sid] ?? 0
+                if run >= 3 { evalStreakCalls += run }
+                evalRunBySession[sid] = 0
+            }
+        }
+        for (_, run) in evalRunBySession where run >= 3 {
+            evalStreakCalls += run
+        }
+
+        let actionsList: [[String: Any]] = byAction
+            .sorted { $0.value.count > $1.value.count }
+            .map { (ta, a) in
+                let errRate = a.count > 0 ? round2(100.0 * Double(a.errCount) / Double(a.count)) : 0
+                let avgBytes = a.count > 0 ? a.totalBytes / a.count : 0
+                return [
+                    "tool_action": ta,
+                    "count": a.count,
+                    "err_count": a.errCount,
+                    "err_rate_pct": errRate,
+                    "p50_ms": round2(percentile(a.timings, 50)),
+                    "p90_ms": round2(percentile(a.timings, 90)),
+                    "max_ms": round2(a.timings.max() ?? 0),
+                    "queue_wait_p50_ms": round2(percentile(a.queueWaits, 50)),
+                    "avg_bytes": avgBytes,
+                    "backends": a.backends,
+                    "error_codes": a.errorCodes
+                ]
+            }
+
+        let ngramList: [[String: Any]] = ngrams
+            .sorted { $0.value > $1.value }
+            .prefix(15)
+            .map { ["transition": $0.key, "count": $0.value] }
+
+        let errCodeList: [[String: Any]] = errCodes
+            .sorted { $0.value > $1.value }
+            .prefix(15)
+            .map { ["error_code": $0.key, "count": $0.value] }
+
+        var recs: [[String: Any]] = []
+        for row in actionsList {
+            let ta = (row["tool_action"] as? String) ?? ""
+            let n = (row["count"] as? Int) ?? 0
+            let p50 = (row["p50_ms"] as? Double) ?? 0
+            let errRate = (row["err_rate_pct"] as? Double) ?? 0
+            let errCnt = (row["err_count"] as? Int) ?? 0
+            let qP50 = (row["queue_wait_p50_ms"] as? Double) ?? 0
+            let avgBytes = (row["avg_bytes"] as? Int) ?? 0
+
+            if p50 > 300 && n >= 3 {
+                recs.append([
+                    "id": "slow_\(ta.replacingOccurrences(of: ".", with: "_"))",
+                    "severity": p50 >= 800 ? "high" : "medium",
+                    "category": "latency",
+                    "impact_score": Int((p50 * Double(n) / 1000.0).rounded()),
+                    "title": "Speed up \(ta) (p50 \(Int(p50.rounded())) ms)",
+                    "evidence": "\(n) calls, p50=\(p50) ms, p90=\(row["p90_ms"] ?? 0) ms",
+                    "suggested_fix": "Inspect phases_ms breakdown (queue_wait / modal_check / osa_exec) or batch sequential calls in cu_script."
+                ])
+            }
+            if errRate >= 5.0 && n >= 5 {
+                recs.append([
+                    "id": "flaky_\(ta.replacingOccurrences(of: ".", with: "_"))",
+                    "severity": errRate >= 15.0 ? "high" : "medium",
+                    "category": "reliability",
+                    "impact_score": errCnt * 10,
+                    "title": "Fix reliability of \(ta) (\(errRate)% error rate)",
+                    "evidence": "\(errCnt)/\(n) calls failed; codes=\(row["error_codes"] ?? [:])",
+                    "suggested_fix": "Add targeted pre-flight validation or actionable candidate hints for the top error code."
+                ])
+            }
+            if qP50 > 150 && n >= 3 {
+                recs.append([
+                    "id": "queue_\(ta.replacingOccurrences(of: ".", with: "_"))",
+                    "severity": "medium",
+                    "category": "contention",
+                    "impact_score": Int((qP50 * Double(n) / 1000.0).rounded()),
+                    "title": "Reduce mutationGate contention on \(ta) (queue p50 \(Int(qP50.rounded())) ms)",
+                    "evidence": "\(n) calls waited p50=\(qP50) ms behind mutationGate",
+                    "suggested_fix": "Batch parallel Chrome form writes via cu_chrome(action:'fill_fields') or group steps inside cu_script."
+                ])
+            }
+            if avgBytes > 4096 && n >= 5 {
+                recs.append([
+                    "id": "bloat_\(ta.replacingOccurrences(of: ".", with: "_"))",
+                    "severity": "low",
+                    "category": "tokens",
+                    "impact_score": (avgBytes * n) / 1024,
+                    "title": "Trim payload size on \(ta) (avg \(avgBytes) B)",
+                    "evidence": "\(n) calls returned avg \(avgBytes) bytes",
+                    "suggested_fix": "Use compact:true / delta:true on dom_snapshot or retained AX reads (search/expand_ref)."
+                ])
+            }
+        }
+        if maxConsecEval >= 4 {
+            recs.append([
+                "id": "eval_streaks",
+                "severity": "high",
+                "category": "agent_batching",
+                "impact_score": evalStreakCalls * 5,
+                "title": "Collapse cu_chrome.eval streaks into cu_script (max streak \(maxConsecEval))",
+                "evidence": "\(evalStreakCalls) calls occurred inside consecutive eval streaks (>=3)",
+                "suggested_fix": "Combine >=3 sequential DOM reads/checks into one invoked IIFE or cu_script to eliminate ~5s/turn LLM overhead."
+            ])
+        }
+        if osaSubprocessCalls > 0 {
+            recs.append([
+                "id": "osa_fallback",
+                "severity": "high",
+                "category": "backend",
+                "impact_score": osaSubprocessCalls * 8,
+                "title": "Eliminate /usr/bin/osascript subprocess fallbacks (\(osaSubprocessCalls) calls)",
+                "evidence": "\(osaSubprocessCalls) Chrome calls fell back from warm --osa-worker to subprocess osascript",
+                "suggested_fix": "Inspect worker stderr / compilation failures and keep TANDEM_OSA_MODE=inproc."
+            ])
+        }
+
+        recs.sort { (($0["impact_score"] as? Int) ?? 0) > (($1["impact_score"] as? Int) ?? 0) }
+
+        let okRate = totalCalls > 0 ? round2(100.0 * Double(totalCalls - errCalls) / Double(totalCalls)) : 0.0
+        let retryPct = retryAttempts > 0 ? round2(100.0 * Double(retrySuccesses) / Double(retryAttempts)) : 0.0
+
+        return [
+            "ok": true,
+            "source_path": path,
+            "events_found": true,
+            "kpis": [
+                "total_calls": totalCalls,
+                "sessions": sessions.count,
+                "ok_rate_pct": okRate,
+                "p50_ms": round2(percentile(allTimings, 50)),
+                "p90_ms": round2(percentile(allTimings, 90)),
+                "total_exec_s": round2(totalExecMs / 1000.0),
+                "total_queue_wait_s": round2(totalQueueMs / 1000.0),
+                "max_consec_eval": maxConsecEval,
+                "eval_streak_calls": evalStreakCalls,
+                "retry_attempts": retryAttempts,
+                "retry_recovery_pct": retryPct,
+                "osa_subprocess_calls": osaSubprocessCalls
+            ],
+            "actions": actionsList,
+            "ngrams": ngramList,
+            "error_codes": errCodeList,
+            "recommendations": recs
+        ]
+    }
+
+    /// Format `computeInsights` output as a concise terminal PostHog report.
+    public static func formatInsightsReport(_ insights: [String: Any]) -> String {
+        let kpis = (insights["kpis"] as? [String: Any]) ?? [:]
+        let total = (kpis["total_calls"] as? Int) ?? 0
+        if total == 0 {
+            return "Tandem PostHog Insights\nNo telemetry events recorded yet at \(insights["source_path"] ?? defaultEventsPath).\nUse Tandem tools or run `tandem --cli dashboard --sync` to backfill transcript history."
+        }
+        var lines: [String] = []
+        lines.append("Tandem PostHog Insights (\(insights["source_path"] ?? ""))")
+        lines.append("  calls=\(total) sessions=\(kpis["sessions"] ?? 0) ok=\(kpis["ok_rate_pct"] ?? 0)% p50=\(kpis["p50_ms"] ?? 0)ms p90=\(kpis["p90_ms"] ?? 0)ms exec=\(kpis["total_exec_s"] ?? 0)s queue=\(kpis["total_queue_wait_s"] ?? 0)s")
+        lines.append("  max_eval_streak=\(kpis["max_consec_eval"] ?? 0) streak_calls=\(kpis["eval_streak_calls"] ?? 0) retry_recovery=\(kpis["retry_recovery_pct"] ?? 0)% (\(kpis["retry_attempts"] ?? 0) attempts) osa_fallbacks=\(kpis["osa_subprocess_calls"] ?? 0)")
+
+        if let actions = insights["actions"] as? [[String: Any]], !actions.isEmpty {
+            lines.append("\nTop tool.actions:")
+            for row in actions.prefix(15) {
+                let ta = String(describing: row["tool_action"] ?? "").padding(toLength: 26, withPad: " ", startingAt: 0)
+                let cnt = row["count"] ?? 0
+                let err = row["err_rate_pct"] ?? 0
+                let p50 = row["p50_ms"] ?? 0
+                let p90 = row["p90_ms"] ?? 0
+                let qp50 = row["queue_wait_p50_ms"] ?? 0
+                let ab = row["avg_bytes"] ?? 0
+                lines.append("  \(ta) n=\(cnt) err=\(err)% p50=\(p50)ms p90=\(p90)ms q=\(qp50)ms avg=\(ab)B")
+            }
+        }
+        if let ngrams = insights["ngrams"] as? [[String: Any]], !ngrams.isEmpty {
+            lines.append("\nTop transitions:")
+            for g in ngrams.prefix(6) {
+                lines.append("  [\(g["count"] ?? 0)x] \(g["transition"] ?? "")")
+            }
+        }
+        if let recs = insights["recommendations"] as? [[String: Any]], !recs.isEmpty {
+            lines.append("\nRL recommendations (ranked):")
+            for r in recs.prefix(8) {
+                let sev = String(describing: r["severity"] ?? "").uppercased()
+                lines.append("  [\(sev) score=\(r["impact_score"] ?? 0)] \(r["title"] ?? "") — \(r["suggested_fix"] ?? "")")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}

@@ -408,7 +408,7 @@ private func runMCPProtocolTest() async {
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("tandem") && initResp.contains("3.3.0"), "MCP initialize responds cleanly with v3.3.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("tandem") && initResp.contains("3.4.0"), "MCP initialize responds cleanly with v3.4.0")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1112,7 +1112,7 @@ private func runV23AuditFixTests() async {
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
     }()
-    check(pluginVer == "3.3.0", "plugin/plugin.json declares version 3.3.0")
+    check(pluginVer == "3.4.0", "plugin/plugin.json declares version 3.4.0")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1250,7 +1250,7 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(
-        MCPServer.serverVersion == "3.3.0" &&
+        MCPServer.serverVersion == "3.4.0" &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
@@ -1377,7 +1377,7 @@ func runV25ScriptAndCarmackTests() async {
     // 1. Tool schema surface (15 tools)
     let defs = MCPServer.toolDefinitions
     let names = Set(defs.compactMap { $0["name"] as? String })
-    check(MCPServer.serverVersion == "3.3.0", "MCPServer.serverVersion bumped to 3.3.0")
+    check(MCPServer.serverVersion == "3.4.0", "MCPServer.serverVersion bumped to 3.4.0")
     check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
@@ -1406,7 +1406,7 @@ func runV25ScriptAndCarmackTests() async {
     let rStatus = await session.callTool(name: "cu_script", args: [
         "code": "const s = cu.status(); return s.version;"
     ])
-    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.3.0", "cu_script cu.status() bridge returns v3.3.0")
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.4.0", "cu_script cu.status() bridge returns v3.4.0")
 
     let rRecurse = await session.callTool(name: "cu_script", args: [
         "code": "return cu.call('cu_script', { code: 'return 1;' });"
@@ -2361,7 +2361,7 @@ func runV30Tests() async throws {
     // 7. MCPServer v3.0 version, --profile minimal (>70% schema cut), console/network schema, notifications/cancelled
     let fullTools = MCPServer.toolDefinitions(profile: .full)
     let minTools = MCPServer.toolDefinitions(profile: .minimal)
-    check(MCPServer.serverVersion == "3.3.0", "MCPServer version bumped to 3.3.0")
+    check(MCPServer.serverVersion == "3.4.0", "MCPServer version bumped to 3.4.0")
     check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
     let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
     let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
@@ -2453,7 +2453,7 @@ func runV30FullSweepTests() async throws {
     ])
     check(!scriptResp.isError, "cu_script with nested cu.status + cu.system completes without mutationGate deadlock")
     if let resDict = scriptResp.payload["result"] as? [String: Any] {
-        check((resDict["version"] as? String) == "3.3.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.3.0 status and dry_run system result")
+        check((resDict["version"] as? String) == "3.4.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.4.0 status and dry_run system result")
     } else {
         check(false, "cu_script nested result missing")
     }
@@ -3936,6 +3936,251 @@ private func runV33EcosystemControlsTests() async {
     check(fullCount == 16 && minCount == 4, "v3.3 MCP surface stays strictly 16 full / 4 minimal")
 }
 
+private func runV34TelemetryAndRLTests() async {
+    let fm = FileManager.default
+    let tmpDir = "/private/tmp/tandem-v34-tests-\(getpid())"
+    try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpDir) }
+
+    // 1. TelemetryStore privacy, symlink refusal, 0o600 permissions, rollup & insights
+    let eventsPath = (tmpDir as NSString).appendingPathComponent("events.jsonl")
+    let hintsPath = (tmpDir as NSString).appendingPathComponent("hints.json")
+    let store = TelemetryStore(storePath: eventsPath, hintsPath: hintsPath, sessionId: "sess-v34", distinctId: "unit-test")
+
+    store.recordToolCall(
+        tool: "cu_chrome", action: "eval", ok: true, timingMs: 120, queueWaitMs: 5,
+        phasesMs: ["queue_wait": 5, "osa_exec": 110, "total": 120],
+        backend: "osa_worker", bundleId: "com.google.Chrome",
+        rawURL: "https://www.example.com/private/path?token=secret123#frag",
+        responseBytes: 512, version: "3.4.0"
+    )
+    store.recordToolCall(
+        tool: "cu_chrome", action: "eval", ok: true, timingMs: 140, queueWaitMs: 10,
+        backend: "osa_worker", rawURL: "https://example.com/other?api_key=xyz",
+        responseBytes: 600, version: "3.4.0"
+    )
+    store.recordToolCall(
+        tool: "cu_chrome", action: "eval", ok: true, timingMs: 420, queueWaitMs: 200,
+        backend: "osascript", rawURL: "https://example.com/third",
+        responseBytes: 5000, version: "3.4.0"
+    )
+    store.recordToolCall(
+        tool: "cu_chrome", action: "eval", ok: false, errorCode: "ACTION_FAILED",
+        timingMs: 450, queueWaitMs: 220, backend: "osa_worker",
+        rawURL: "https://example.com/fourth", responseBytes: 200, version: "3.4.0"
+    )
+    store.recordToolCall(
+        tool: "cu_chrome", action: "eval", ok: true, timingMs: 130, queueWaitMs: 180,
+        backend: "osa_worker", rawURL: "https://example.com/fifth",
+        responseBytes: 300, version: "3.4.0"
+    )
+    store.recordSessionSummary(reason: "clean", version: "3.4.0")
+    store.flush(timeoutSec: 2.0)
+
+    let rawEvents = (try? String(contentsOfFile: eventsPath, encoding: .utf8)) ?? ""
+    let eventLines = rawEvents.split(whereSeparator: \.isNewline)
+    let perms = ((try? fm.attributesOfItem(atPath: eventsPath)[.posixPermissions]) as? Int) ?? 0
+    check(eventLines.count == 6 && (perms & 0o777) == 0o600,
+          "v3.4 TelemetryStore writes 5 tool_call + 1 session_summary JSONL lines with 0o600 mode")
+    check(!rawEvents.contains("secret123") && !rawEvents.contains("api_key=xyz") && !rawEvents.contains("/private/path") && rawEvents.contains("\"domain\":\"example.com\""),
+          "v3.4 TelemetryStore sanitizes URLs strictly to hostname-only domain")
+    check(fm.fileExists(atPath: hintsPath),
+          "v3.4 TelemetryStore atomically writes latest_rl_hints.json after >=3 calls")
+
+    let insights = TelemetryStore.computeInsights(fromPath: eventsPath)
+    let kpis = (insights["kpis"] as? [String: Any]) ?? [:]
+    let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
+    let recIds = Set(recs.compactMap { $0["id"] as? String })
+    check((kpis["total_calls"] as? Int) == 5 &&
+          (kpis["max_consec_eval"] as? Int) == 5 &&
+          (kpis["retry_attempts"] as? Int) == 1 &&
+          (kpis["retry_recovery_pct"] as? Double) == 100.0 &&
+          (kpis["osa_subprocess_calls"] as? Int) == 1,
+          "v3.4 computeInsights computes exact KPIs, eval streaks, retry recovery, and osa fallbacks")
+    check(recIds.contains("eval_streaks") && recIds.contains("osa_fallback") && recIds.contains("flaky_cu_chrome_eval") && recIds.contains("queue_cu_chrome_eval"),
+          "v3.4 computeInsights emits deterministic RL recommendations (got \(recIds.sorted()))")
+
+    // Symlink refusal
+    let symPath = (tmpDir as NSString).appendingPathComponent("sym.jsonl")
+    try? fm.createSymbolicLink(atPath: symPath, withDestinationPath: eventsPath)
+    let symStore = TelemetryStore(storePath: symPath, sessionId: "sym")
+    let beforeSymSize = ((try? fm.attributesOfItem(atPath: eventsPath)[.size]) as? Int) ?? 0
+    symStore.recordToolCall(tool: "cu_status", ok: true, timingMs: 1)
+    symStore.flush(timeoutSec: 1.0)
+    let afterSymSize = ((try? fm.attributesOfItem(atPath: eventsPath)[.size]) as? Int) ?? 0
+    check(beforeSymSize == afterSymSize, "v3.4 TelemetryStore refuses symlinked events path")
+
+    // Default test isolation
+    let isolatedSession = CUSession(startEventTap: false)
+    check(isolatedSession.telemetry.storePath == nil,
+          "v3.4 CUSession(startEventTap: false) disables telemetry disk writes by default")
+
+    // 2. RL-1: Direct tab id fast path + osacompile syntax verification
+    let scriptsToCompile: [(String, String)] = [
+        ("atomicJSScript", ChromeBridge.atomicJSScript()),
+        ("atomicJSFileScript", ChromeBridge.atomicJSFileScript()),
+        ("navigateScript", ChromeBridge.navigateScript())
+    ]
+    for (name, src) in scriptsToCompile {
+        check(src.contains("tab id tIdStr of w") && src.contains("tab id matchedTabId of"),
+              "v3.4 RL-1 \(name) includes O(windows) direct tab id fast path")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+        p.arguments = ["-o", (tmpDir as NSString).appendingPathComponent("\(name).scpt"), "-"]
+        let inPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        try? p.run()
+        if let d = src.data(using: .utf8) { try? inPipe.fileHandleForWriting.write(contentsOf: d) }
+        try? inPipe.fileHandleForWriting.close()
+        p.waitUntilExit()
+        check(p.terminationStatus == 0, "v3.4 RL-1 \(name) compiles cleanly with osacompile")
+    }
+
+    // 3. RL-3 & RL-4: JSC behavioral tests for clickIndexScript (single-pass destructive gate + dialog_context) and fillFieldsScript (atomic batch)
+    if let ctx = JSContext() {
+        let setup = """
+        function makeEl(tag, label, opts) {
+          opts = opts || {};
+          return {
+            tagName: tag.toUpperCase(),
+            type: opts.type || '',
+            value: opts.value || '',
+            textContent: opts.text || '',
+            innerText: label,
+            isConnected: true,
+            disabled: !!opts.disabled,
+            readOnly: !!opts.readOnly,
+            clicked: 0,
+            events: [],
+            getAttribute: function(k) {
+              if (k === 'aria-label') return opts.ariaLabel || '';
+              if (k === 'aria-disabled') return opts.disabled ? 'true' : null;
+              if (k === 'type') return opts.type || '';
+              if (k === 'autocomplete') return opts.autocomplete || '';
+              return null;
+            },
+            closest: function(sel) {
+              return opts.dialogText ? { innerText: opts.dialogText } : null;
+            },
+            scrollIntoView: function() {},
+            focus: function() {},
+            click: function() { this.clicked += 1; },
+            dispatchEvent: function(ev) { this.events.push(ev && ev.type ? ev.type : 'ev'); }
+          };
+        }
+        var Event = function(t) { this.type = t; };
+        var document = {
+          querySelectorAll: function() { return []; },
+          title: 'Test Form',
+          URL: 'https://example.com/form'
+        };
+        var location = { href: 'https://example.com/form' };
+        var window = {};
+        var benignBtn = makeEl('button', 'Show Details', {});
+        var delBtn = makeEl('button', 'OK', { dialogText: 'Permanently delete this project?' });
+        var f1 = makeEl('input', 'First Name', { type: 'text', value: 'old1' });
+        var f2 = makeEl('input', 'Email', { type: 'email', value: 'old2' });
+        var secret = makeEl('input', 'Password', { type: 'password', value: '' });
+        var disabledField = makeEl('input', 'Locked', { type: 'text', value: 'stay', disabled: true });
+        window.__agyDomRefs = { items: [benignBtn, delBtn, f1, f2, secret, disabledField], dom_hash: '' };
+        """
+        ctx.evaluateScript(setup)
+
+        // Benign click fires in single pass
+        let benignOut = ctx.evaluateScript(ChromeBridge.clickIndexScript(index: 0, allowDestructive: false))?.toString() ?? "{}"
+        let benignObj = JSONCodec.parseObject(Data(benignOut.utf8)) ?? [:]
+        let benignClicks = ctx.evaluateScript("benignBtn.clicked")?.toInt32() ?? 0
+        check((benignObj["ok"] as? Bool) == true && benignClicks == 1,
+              "v3.4 RL-3 clickIndexScript clicks benign button in a single pass")
+
+        // Destructive/generic dialog button pauses with DESTRUCTIVE_CONFIRM_CHECK + dialog_context
+        let dlgOut = ctx.evaluateScript(ChromeBridge.clickIndexScript(index: 1, allowDestructive: false))?.toString() ?? "{}"
+        let dlgObj = JSONCodec.parseObject(Data(dlgOut.utf8)) ?? [:]
+        let delClicksBefore = ctx.evaluateScript("delBtn.clicked")?.toInt32() ?? 0
+        check((dlgObj["ok"] as? Bool) == false &&
+              (dlgObj["error"] as? String) == "DESTRUCTIVE_CONFIRM_CHECK" &&
+              ((dlgObj["dialog_context"] as? String) ?? "").contains("Permanently delete") &&
+              delClicksBefore == 0,
+              "v3.4 RL-3 clickIndexScript intercepts dialog button with dialog_context without clicking")
+
+        // After approval allowDestructive:true clicks
+        let dlgApprovedOut = ctx.evaluateScript(ChromeBridge.clickIndexScript(index: 1, allowDestructive: true))?.toString() ?? "{}"
+        let dlgApprovedObj = JSONCodec.parseObject(Data(dlgApprovedOut.utf8)) ?? [:]
+        let delClicksAfter = ctx.evaluateScript("delBtn.clicked")?.toInt32() ?? 0
+        check((dlgApprovedObj["ok"] as? Bool) == true && delClicksAfter == 1,
+              "v3.4 RL-3 clickIndexScript executes click when allowDestructive:true")
+
+        // RL-4 atomic abort when batch contains a secret field (f1 must stay unchanged!)
+        let secretBatchJS = ChromeBridge.fillFieldsScript(fields: [
+            (index: 2, text: "Alice", clearFirst: true),
+            (index: 4, text: "hunter2", clearFirst: true)
+        ])
+        let secretBatchOut = ctx.evaluateScript(secretBatchJS)?.toString() ?? "{}"
+        let secretBatchObj = JSONCodec.parseObject(Data(secretBatchOut.utf8)) ?? [:]
+        let f1AfterAbort = ctx.evaluateScript("f1.value")?.toString() ?? ""
+        check((secretBatchObj["ok"] as? Bool) == false &&
+              (secretBatchObj["error"] as? String) == "SECRET_FIELD_BLOCKED" &&
+              f1AfterAbort == "old1",
+              "v3.4 RL-4 fillFieldsScript aborts atomically on SECRET_FIELD_BLOCKED without mutating earlier fields")
+
+        // RL-4 atomic abort on disabled field
+        let disBatchJS = ChromeBridge.fillFieldsScript(fields: [
+            (index: 2, text: "Bob", clearFirst: true),
+            (index: 5, text: "nope", clearFirst: true)
+        ])
+        let disBatchOut = ctx.evaluateScript(disBatchJS)?.toString() ?? "{}"
+        let disBatchObj = JSONCodec.parseObject(Data(disBatchOut.utf8)) ?? [:]
+        let f1AfterDis = ctx.evaluateScript("f1.value")?.toString() ?? ""
+        check((disBatchObj["ok"] as? Bool) == false &&
+              (disBatchObj["error"] as? String) == "ELEMENT_DISABLED" &&
+              f1AfterDis == "old1",
+              "v3.4 RL-4 fillFieldsScript aborts atomically on ELEMENT_DISABLED without mutating earlier fields")
+
+        // RL-4 happy-path multi-field fill
+        let okBatchJS = ChromeBridge.fillFieldsScript(fields: [
+            (index: 2, text: "Jane", clearFirst: true),
+            (index: 3, text: "jane@example.com", clearFirst: true)
+        ])
+        let okBatchOut = ctx.evaluateScript(okBatchJS)?.toString() ?? "{}"
+        let okBatchObj = JSONCodec.parseObject(Data(okBatchOut.utf8)) ?? [:]
+        let f1Val = ctx.evaluateScript("f1.value")?.toString() ?? ""
+        let f2Val = ctx.evaluateScript("f2.value")?.toString() ?? ""
+        check((okBatchObj["ok"] as? Bool) == true &&
+              (okBatchObj["filled_count"] as? Int) == 2 &&
+              f1Val == "Jane" && f2Val == "jane@example.com",
+              "v3.4 RL-4 fillFieldsScript fills multiple fields atomically in one round trip")
+    }
+
+    // 4. RL-5: cu_wait hint when owned Chrome tabs exist
+    let waitSession = CUSession(startEventTap: false)
+    waitSession.ownedResources.recordChromeTab(tabId: 12345, chromeWindowId: 99, createdWindow: false, initialURL: "https://example.com", ephemeral: true, openedInForeground: false)
+    let waitResp = await waitSession.callTool(name: "cu_wait", args: ["text": "Ready"])
+    let waitMsg = (waitResp.payload["message"] as? String) ?? ""
+    check(waitResp.isError && waitMsg.contains("cu_chrome(expect:"),
+          "v3.4 RL-5 cu_wait suggests cu_chrome(expect:...) when owned Chrome tabs exist")
+
+    // 5. MCP schema & version invariants
+    let allDefs = MCPServer.toolDefinitions(profile: .full)
+    let minDefs = MCPServer.toolDefinitions(profile: .minimal)
+    let fullBytes = JSONCodec.stringify(allDefs).utf8.count
+    let minBytes = JSONCodec.stringify(minDefs).utf8.count
+    let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
+    let chromeDef = allDefs.first { ($0["name"] as? String) == "cu_chrome" }
+    let chromeProps = ((chromeDef?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let actionEnum = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    let instr = MCPServer.serverInstructions
+    check(MCPServer.serverVersion == "3.4.0" &&
+          allDefs.count == 16 && minDefs.count == 4 &&
+          actionEnum.contains("fill_fields") && chromeProps["fields"] != nil &&
+          reduction >= 0.70 &&
+          instr.utf8.count < 2048 &&
+          instr.contains("Browser vs native routing") &&
+          instr.contains("JSON.stringify"),
+          "v3.4 MCP invariants: v3.4.0, 16/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -3966,6 +4211,7 @@ struct TandemTestsRunner {
             try await runV31NOCAControlsTests()
             runV32OnlyTerpControlsTests()
             await runV33EcosystemControlsTests()
+            await runV34TelemetryAndRLTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

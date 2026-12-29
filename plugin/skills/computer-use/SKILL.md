@@ -3,7 +3,7 @@ name: computer-use
 description: Native macOS computer use and Google Chrome browser control via Tandem (formerly agy-cu) MCP (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel picker). Activate automatically whenever a task involves Google Chrome, open browser tabs, logged-in websites (X, LinkedIn, Gmail, Notion, Cal.com, GitHub web UI, dashboards), uploading or attaching files, posting, clicking/typing in web or macOS apps, or reading live UI on macOS — even when the user does not mention Tandem or agy-cu.
 ---
 
-# Native macOS Computer Use (`Tandem` v3.3.0, formerly `agy-cu`)
+# Native macOS Computer Use (`Tandem` v3.4.0, formerly `agy-cu`)
 
 ## When to Use Automatically
 
@@ -61,3 +61,12 @@ Use `computer-use` (`cu_chrome` / `cu_scope` / `cu_file_pick`) automatically —
 - **Input-side prompt-injection hygiene & taint escalation:** `extract_page` strips hidden-text traps (`opacity: 0`, `font-size < 2px`, `aria-hidden="true"`, off-screen, same-color text) and reports `hidden_nodes_stripped`; `OutputGuard` flags injection patterns and escalates subsequent `upload_file`, `cu_file_pick`, and cross-app `cu_scope` calls to `CONFIRM_REQUIRED` until `cu_release`.
 - **Zero-ML Set-of-Marks (`som: true`), `zoom_ref`, & `ax_sparse`:** Draws compact `e1..eN` overlays strictly before secret pixel redaction, supports native-resolution `zoom_ref` ROI crops, and flags sparse AX windows (`ax_sparse: true`).
 - **Unified seam, tab leases, CDP network-idle, & CLI:** `MODAL_SHEET_OPEN` returns `cg_window_id`, `cu_scope` accepts `chrome_tab_id`, `ResourceLeaseTable.acquireTab` prevents concurrent multi-agent tab edits, `CDPNetworkTracker` exposes network-idle waits, and `--cli doctor` / `--cli export-trajectory` streamline setup and eval export.
+
+## v3.4.0 Tandem PostHog Telemetry & Empirical Fast-Path Rules (RL from 2,763-Call History)
+
+- **Batch >=3 sequential Chrome reads/mutations into ONE `cu_script` call (or invoked IIFE):** Inter-call LLM turn gaps (`5.0 s` p50 / `13.0 s` p90, `282.1 min` total) dwarfed Tandem execution (`14.6 min`).
+- **Use `cu_chrome(action: "fill_fields", fields: [{index, text, clear_first?}])` instead of multiple `type_index` calls:** Validates every field atomically before mutating any element (fail-closed on `SECRET_FIELD_BLOCKED` / `ELEMENT_DISABLED` / `DOM_HASH_MISMATCH`) and avoids serial `mutationGate` waits.
+- **Single-pass `type_index` & `click_index` + direct `tab id` fast path:** `atomicJSScript`/`atomicJSFileScript`/`navigateScript` resolve tabs directly by `tab id` first (`O(windows)` with legacy loop fallback); `type_index` drops its redundant pre-inspect; `click_index` runs single-pass with a destructive superset check + real `dialog_context`.
+- **Use `cu_chrome(expect: ...)` instead of `cu_wait` on Chrome tabs:** `cu_wait` requires a scoped native window and accounted for `17.1%` errors in Chrome flows.
+- **On `upload_file` `NO_FILE_INPUT`, inspect returned `candidates`:** Pass `trigger_selector` for upload buttons, `drop_selector` for dropzones, or `cu_file_pick` if an `NSOpenPanel` opened.
+- **Close the RL loop after heavy sessions:** Every live call writes sanitized `tandem-event-v1` telemetry (hostname-only `domain`, `queue_wait_ms`, `phases_ms`, `backend`, `error_code`, `retry_of_error`) to `~/.local/share/tandem/telemetry/events.jsonl` and refreshes `~/.local/share/tandem/latest_rl_hints.json`. Run `tandem --cli insights` or `tandem --cli dashboard --open` to inspect `~/.local/share/tandem/rl_playbook.md` and `~/.local/share/tandem/dashboard.html`.

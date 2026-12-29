@@ -22,6 +22,16 @@ mv -f "$TMP_BIN" "$BIN_DIR/tandem"
 rm -f "$BIN_DIR/agy-cu"
 ln -s "tandem" "$BIN_DIR/agy-cu"
 
+# Install Tandem PostHog analytics & dashboard script.
+DATA_DIR="$HOME/.local/share/tandem"
+mkdir -p "$DATA_DIR" "$DATA_DIR/telemetry"
+chmod 700 "$DATA_DIR" "$DATA_DIR/telemetry"
+if [[ -f "$REPO_DIR/scripts/tandem_hog.py" ]]; then
+    cp "$REPO_DIR/scripts/tandem_hog.py" "$BIN_DIR/tandem_hog.py"
+    cp "$REPO_DIR/scripts/tandem_hog.py" "$DATA_DIR/tandem_hog.py"
+    chmod +x "$BIN_DIR/tandem_hog.py" "$DATA_DIR/tandem_hog.py"
+fi
+
 if [[ -f "$REPO_DIR/plugin/plugin.json" ]]; then
     cp "$REPO_DIR/plugin/plugin.json" "$PLUGIN_DIR/plugin.json"
 fi
