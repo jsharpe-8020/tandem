@@ -4210,6 +4210,77 @@ private func runV34TelemetryAndRLTests() async {
     check(waitResp.isError && waitMsg.contains("cu_chrome(expect:"),
           "v3.4 RL-5 cu_wait suggests cu_chrome(expect:...) when owned Chrome tabs exist")
 
+    // 4b. Telemetry v3.4.1 fixes: in_script dedup, legacy overlap dedup, finish-to-start gap_is_idle, multi-release summary, respectEnv, JS guard, ScriptEngine helpers
+    let nestPath = (tmpDir as NSString).appendingPathComponent("nested.jsonl")
+    let nestStore = TelemetryStore(storePath: nestPath, sessionId: "nest-1", distinctId: "unit-test")
+    nestStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: 100, inScript: true)
+    nestStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: 100, inScript: true)
+    nestStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: 100, inScript: true)
+    nestStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: 100, inScript: true)
+    nestStore.recordToolCall(tool: "cu_script", ok: true, timingMs: 420)
+    nestStore.recordSessionSummary(reason: "first_release")
+    nestStore.recordSessionSummary(reason: "dup_release_should_skip")
+    Thread.sleep(forTimeInterval: 0.06)
+    nestStore.recordToolCall(tool: "cu_status", ok: true, timingMs: 500)
+    nestStore.recordSessionSummary(reason: "second_release")
+    nestStore.flush(timeoutSec: 2.0)
+
+    let nestRaw = (try? String(contentsOfFile: nestPath, encoding: .utf8)) ?? ""
+    let nestObjs = nestRaw.split(whereSeparator: \.isNewline).compactMap { JSONCodec.parseObject(Data($0.utf8)) }
+    let summaryCount = nestObjs.filter { ($0["event"] as? String) == "session_summary" }.count
+    let statusEv = nestObjs.first { ($0["properties"] as? [String: Any])?["tool_action"] as? String == "cu_status" }
+    let statusProps = (statusEv?["properties"] as? [String: Any]) ?? [:]
+    let gapIdle = (statusProps["gap_is_idle"] as? Bool) == true
+    let msSincePrev = (statusProps["ms_since_prev"] as? NSNumber)?.doubleValue ?? -1
+    let nestInsights = TelemetryStore.computeInsights(fromPath: nestPath)
+    let nestKpis = (nestInsights["kpis"] as? [String: Any]) ?? [:]
+    let nestRecs = ((nestInsights["recommendations"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+    check((nestKpis["total_calls"] as? Int) == 2 &&
+          (nestKpis["nested_script_calls"] as? Int) == 4 &&
+          (nestKpis["max_consec_eval"] as? Int) == 0 &&
+          (nestKpis["eval_streak_calls"] as? Int) == 0 &&
+          !nestRecs.contains("slow_cu_script"),
+          "v3.4.1 TelemetryStore excludes in_script calls from top-level totals/eval streaks and skips slow_cu_script")
+    check(gapIdle && msSincePrev >= 0 && msSincePrev < 400,
+          "v3.4.1 TelemetryStore emits gap_is_idle:true and finish-to-start ms_since_prev (got \(msSincePrev)ms)")
+    check(summaryCount == 2,
+          "v3.4.1 TelemetryStore emits session_summary per release with new work and skips duplicates (got \(summaryCount))")
+
+    let legPath = (tmpDir as NSString).appendingPathComponent("legacy_overlap.jsonl")
+    let legLines = [
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"2026-12-29T20:00:01.000Z\",\"session_id\":\"l1\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":200}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"2026-12-29T20:00:01.300Z\",\"session_id\":\"l1\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":200}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"2026-12-29T20:00:01.600Z\",\"session_id\":\"l1\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":200}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"2026-12-29T20:00:01.900Z\",\"session_id\":\"l1\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":200}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"2026-12-29T20:00:02.000Z\",\"session_id\":\"l1\",\"properties\":{\"tool\":\"cu_script\",\"tool_action\":\"cu_script\",\"ok\":true,\"timing_ms\":1500}}"
+    ].joined(separator: "\n") + "\n"
+    try? legLines.write(toFile: legPath, atomically: true, encoding: .utf8)
+    let legKpis = (TelemetryStore.computeInsights(fromPath: legPath)["kpis"] as? [String: Any]) ?? [:]
+    check((legKpis["total_calls"] as? Int) == 1 && (legKpis["nested_script_calls"] as? Int) == 4 && (legKpis["max_consec_eval"] as? Int) == 0,
+          "v3.4.1 computeInsights deduplicates legacy cu_script timestamp-overlap inner calls")
+
+    setenv("TANDEM_TELEMETRY", "0", 1)
+    let explicitStore = TelemetryStore(storePath: (tmpDir as NSString).appendingPathComponent("exp.jsonl"), sessionId: "exp")
+    let envStore = TelemetryStore(storePath: (tmpDir as NSString).appendingPathComponent("env.jsonl"), sessionId: "env", respectEnv: true)
+    unsetenv("TANDEM_TELEMETRY")
+    check(explicitStore.storePath != nil && envStore.storePath == nil,
+          "v3.4.1 TelemetryStore respectEnv:false preserves explicit storePath while respectEnv:true honors TANDEM_TELEMETRY=0")
+
+    let blockRefs = ChromeBridge.validateJavaScript("window.__agyDomRefs.items.length")
+    let blockWebMCP = ChromeBridge.validateJavaScript("navigator.modelContext.callTool('x', {})")
+    let refsBlocked: Bool = { if case .failure = blockRefs { return true }; return false }()
+    let webMCPBlocked: Bool = { if case .failure = blockWebMCP { return true }; return false }()
+    check(refsBlocked && webMCPBlocked,
+          "v3.4.1 ChromeBridge.validateJavaScript blocks direct __agyDomRefs and navigator.modelContext.callTool")
+
+    let helperEngine = ScriptEngine(watchdog: EventTapWatchdog(), invoker: { name, args in
+        (["tool": name, "args": args, "ok": true], false)
+    })
+    let helperRes = try? helperEngine.execute(code: "return { hasWait: typeof cu.chromeWait === 'function', hasFill: typeof cu.chromeFill === 'function' };")
+    let helperObj = (helperRes?["result"] as? [String: Any]) ?? [:]
+    check((helperObj["hasWait"] as? Bool) == true && (helperObj["hasFill"] as? Bool) == true,
+          "v3.4.1 ScriptEngine exposes cu.chromeWait and cu.chromeFill helpers")
+
     // 5. MCP schema & version invariants
     let allDefs = MCPServer.toolDefinitions(profile: .full)
     let minDefs = MCPServer.toolDefinitions(profile: .minimal)

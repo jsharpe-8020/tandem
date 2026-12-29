@@ -360,6 +360,8 @@ public final class ScriptEngine {
             wait: function(a) { return call("cu_wait", a || {}); },
             run: function(a) { return call("cu_run", a || {}); },
             chrome: function(a) { return call("cu_chrome", a || { action: "tabs" }); },
+            chromeWait: function(expect, opts) { var o = Object.assign({}, opts || {}); o.action = "eval"; o.js = "true"; o.expect = expect; return call("cu_chrome", o); },
+            chromeFill: function(fields, opts) { var o = Object.assign({}, opts || {}); o.action = "fill_fields"; o.fields = fields; return call("cu_chrome", o); },
             filePick: function(a) { return call("cu_file_pick", a || {}); },
             system: function(a) { return call("cu_system", typeof a === "string" ? { action: a } : (a || {})); },
             release: function(a) { return call("cu_release", a || {}); }

@@ -50,6 +50,8 @@ public final class ChromeBridge {
         "globalthis[",
         "window[",
         "document[",
+        "__agydomrefs",
+        "navigator.modelcontext.calltool",
         "top[",
         "self[",
         "parent[",
@@ -72,6 +74,7 @@ public final class ChromeBridge {
     private let domSnapshotLock = NSLock()
     private let backendLock = NSLock()
     private var _lastAppleScriptBackend: String = "osa_worker"
+    private var _osaExecAccumMs: Double = 0
     private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
 
     /// Thread-safe backend used by the most recent AppleScript execution (`"osa_worker"` or `"osascript"`).
@@ -84,6 +87,27 @@ public final class ChromeBridge {
     private func setLastAppleScriptBackend(_ backend: String) {
         backendLock.lock()
         _lastAppleScriptBackend = backend
+        backendLock.unlock()
+    }
+
+    public func resetOsaExecMs() {
+        backendLock.lock()
+        _osaExecAccumMs = 0
+        backendLock.unlock()
+    }
+
+    public func consumeOsaExecMs() -> Double {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        let ms = _osaExecAccumMs
+        _osaExecAccumMs = 0
+        return ms
+    }
+
+    private func addOsaExecMs(_ ms: Double) {
+        guard ms.isFinite, ms > 0 else { return }
+        backendLock.lock()
+        _osaExecAccumMs += ms
         backendLock.unlock()
     }
 
@@ -4548,6 +4572,8 @@ public final class ChromeBridge {
 
     private func runAppleScript(_ script: String, args: [String] = [], timeoutSec: Double = 5.0) throws -> (stdout: String, stderr: String, exitCode: Int32) {
         let mode = (TandemEnv.get("TANDEM_OSA_MODE", legacy: "AGY_CU_OSA_MODE") ?? "inproc").lowercased()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        defer { addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0) }
         if mode != "subprocess",
            let workerResult = osaWorker.execute(script, args: args, timeoutSec: timeoutSec) {
             setLastAppleScriptBackend("osa_worker")

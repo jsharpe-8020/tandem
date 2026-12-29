@@ -66,6 +66,8 @@ Use `computer-use` (`cu_chrome` / `cu_scope` / `cu_file_pick`) automatically —
 
 - **Batch >=3 sequential Chrome reads/mutations into ONE `cu_script` call (or invoked IIFE):** Inter-call LLM turn gaps (`5.0 s` p50 / `13.0 s` p90, `282.1 min` total) dwarfed Tandem execution (`14.6 min`).
 - **Use `cu_chrome(action: "fill_fields", fields: [{index, text, clear_first?}])` instead of multiple `type_index` calls:** Validates every field atomically before mutating any element (fail-closed on `SECRET_FIELD_BLOCKED` / `ELEMENT_DISABLED` / `DOM_HASH_MISMATCH`) and avoids serial `mutationGate` waits.
+- **Reuse one ephemeral worker tab (`tab_id`) across multi-URL loops:** Call `navigate` on the same tab instead of calling `new_window`/`new_tab` per URL (~1.1–1.3s each).
+- **Inside `cu_script`, prefer `cu.chrome({action: "navigate", ..., expect: ...})`, `cu.chromeWait(expect, {tab_id})`, and `cu.chromeFill(fields, {tab_id})`:** Avoid fixed `sleep()` + `eval` polling loops or repeated `type_index` calls, and bail out early on `INVALID_PARAMS`.
 - **Single-pass `type_index` & `click_index` + direct `tab id` fast path:** `atomicJSScript`/`atomicJSFileScript`/`navigateScript` resolve tabs directly by `tab id` first (`O(windows)` with legacy loop fallback); `type_index` drops its redundant pre-inspect; `click_index` runs single-pass with a destructive superset check + real `dialog_context`.
 - **Use `cu_chrome(expect: ...)` instead of `cu_wait` on Chrome tabs:** `cu_wait` requires a scoped native window and accounted for `17.1%` errors in Chrome flows.
 - **On `upload_file` `NO_FILE_INPUT`, inspect returned `candidates`:** Pass `trigger_selector` for upload buttons, `drop_selector` for dropzones, or `cu_file_pick` if an `NSOpenPanel` opened.

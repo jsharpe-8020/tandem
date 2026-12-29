@@ -157,6 +157,8 @@ public final class CUSession {
     private var lastSnapshotObserverSeq: UInt64 = 0
     private var lastSnapshotOptionsKey: String = ""
     private var lastSnapshotBounds: GlobalRect?
+    private var lastTypeIndexTabId: Int?
+    private var consecTypeIndexCount: Int = 0
     private lazy var scriptEngine: ScriptEngine = {
         ScriptEngine(watchdog: input.watchdog) { [weak self] toolName, toolArgs in
             guard let self else {
@@ -248,7 +250,8 @@ public final class CUSession {
         self.telemetry = telemetry ?? TelemetryStore(
             storePath: startEventTap ? TelemetryStore.defaultEventsPath : nil,
             sessionId: resolvedJournal.sessionId,
-            distinctId: clientId
+            distinctId: clientId,
+            respectEnv: true
         )
         self.foregroundLock = ForegroundLock(path: foregroundLockPath)
         if let rawTTL = TandemEnv.get("TANDEM_TAB_IDLE_TTL_SEC", legacy: "AGY_CU_TAB_IDLE_TTL_SEC"),
@@ -665,7 +668,8 @@ public final class CUSession {
                 background: bg,
                 ephemeral: eph,
                 dispatchStatus: ds,
-                stuckWarning: stuckWarn
+                stuckWarning: stuckWarn,
+                inScript: bypassGate
             )
         }
         let idemKey: String? = {
@@ -812,7 +816,7 @@ public final class CUSession {
                 clearCancel()
                 resp = try await handleWait(args)
             case "cu_run":
-                resp = try handleRun(args, intermediateStateChanged: &internalStateChanged)
+                resp = try handleRun(args, intermediateStateChanged: &internalStateChanged, timer: timer)
             case "cu_chrome":
                 resp = try handleChrome(args, timer: timer)
             case "cu_file_pick":
@@ -1804,7 +1808,7 @@ public final class CUSession {
         return ToolResponse(payload: payload, imageBase64: imageBase64, imageMimeType: imageMime)
     }
 
-    private func handleRun(_ args: [String: Any], intermediateStateChanged: inout Bool) throws -> ToolResponse {
+    private func handleRun(_ args: [String: Any], intermediateStateChanged: inout Bool, timer: PhaseTimer? = nil) throws -> ToolResponse {
         let scope = try requireActiveScope()
         try input.watchdog.checkForUserTakeover()
 
@@ -1878,6 +1882,20 @@ public final class CUSession {
         } else if (res.payload["error_code"] as? String) == CUErrorCode.focusEscapedToDeniedApp.rawValue {
             clearScope()
         }
+        var runAuditExtra: [String: Any] = ["steps_executed": res.payload["steps_executed"] ?? 0]
+        if let ms = timer?.snapshot()["total"] {
+            runAuditExtra["timing_ms"] = (ms * 100.0).rounded() / 100.0
+        }
+        audit.record(
+            tool: "cu_run",
+            windowId: scope.descriptor.windowId,
+            bundleId: scope.descriptor.bundleId,
+            ok: !res.isError,
+            method: "run",
+            errorCode: res.isError ? (res.payload["error_code"] as? String) : nil,
+            targetSummary: "steps=\(res.payload["steps_executed"] ?? 0)",
+            extra: runAuditExtra
+        )
         return ToolResponse(payload: res.payload, isError: res.isError)
     }
 
@@ -3618,7 +3636,7 @@ public final class CUSession {
         } else if action == "tabs" {
             // Allow read-only CDP discovery even if NSRunningApplication did not register Chrome cleanly.
             let cdpOut = try chromeBridge.tabs()
-            audit.record(tool: "cu_chrome", windowId: scopedWindowId, bundleId: "com.google.Chrome", ok: true, method: action, targetSummary: action)
+            audit.record(tool: "cu_chrome", windowId: scopedWindowId, bundleId: "com.google.Chrome", ok: true, method: action, targetSummary: action, extra: timer.map { ["timing_ms": (($0.snapshot()["total"] ?? 0) * 100.0).rounded() / 100.0] } ?? [:])
             return ToolResponse(payload: cdpOut)
         } else {
             throw CUError(.outOfScope, "Google Chrome is not running. Start Chrome (or launch via cu_apps) before using cu_chrome.")
@@ -3668,6 +3686,13 @@ public final class CUSession {
             try lt.acquireTab(targetTid, clientId: clientId)
         }
 
+        chromeBridge.resetOsaExecMs()
+        defer {
+            let osaMs = chromeBridge.consumeOsaExecMs()
+            if osaMs > 0 {
+                timer?.record("osa_exec", durationMs: osaMs)
+            }
+        }
         var out: [String: Any]
         switch action {
         case "tabs":
@@ -3858,10 +3883,8 @@ public final class CUSession {
             guard let idx = try parseStrictInt(args["index"]) else {
                 throw CUError(.invalidParams, "cu_chrome(action:'click_index') requires integer index.")
             }
-            let osaT0 = CFAbsoluteTimeGetCurrent()
             switch try chromeBridge.clickIndexSinglePass(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash, allowDestructive: false) {
             case .clicked(let clickedOut):
-                timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
                 out = clickedOut
             case .needsConfirmCheck(let ch):
                 if let destructive = SecurityPolicy.destructiveActionReason(label: ch.label, keyCombo: nil, dialogContext: ch.dialogContext) {
@@ -3874,7 +3897,6 @@ public final class CUSession {
                     )
                 }
                 out = try chromeBridge.clickIndex(index: idx, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash ?? ch.domHash, allowDestructive: true)
-                timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
             }
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
@@ -3888,9 +3910,7 @@ public final class CUSession {
                 throw CUError(.invalidParams, "cu_chrome(action:'type_index') requires text.")
             }
             let clearFirst = (args["clear_first"] as? Bool) ?? true
-            let osaT0 = CFAbsoluteTimeGetCurrent()
             out = try chromeBridge.typeIndex(index: idx, text: text, clearFirst: clearFirst, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
-            timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -3914,9 +3934,7 @@ public final class CUSession {
                 let clearFirst = (item["clear_first"] as? Bool) ?? true
                 parsedFields.append((index: idx, text: text, clearFirst: clearFirst))
             }
-            let osaT0 = CFAbsoluteTimeGetCurrent()
             out = try chromeBridge.fillFields(fields: parsedFields, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
-            timer?.record("osa_exec", durationMs: (CFAbsoluteTimeGetCurrent() - osaT0) * 1000.0)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
@@ -4138,6 +4156,27 @@ public final class CUSession {
             }
         }
 
+        if action == "type_index" {
+            let effTabId = (out["tab_id"] as? Int) ?? tabId
+            let showHint: Bool = stateLock.withLock {
+                if let effTabId, lastTypeIndexTabId == effTabId {
+                    consecTypeIndexCount += 1
+                } else {
+                    lastTypeIndexTabId = effTabId
+                    consecTypeIndexCount = 1
+                }
+                return consecTypeIndexCount >= 2
+            }
+            if showHint {
+                out["optimization_hint"] = "Batch multiple fields on the same tab with cu_chrome(action:'fill_fields', fields:[{index,text}]) to avoid repeated OSA roundtrips."
+            }
+        } else {
+            stateLock.withLock {
+                lastTypeIndexTabId = nil
+                consecTypeIndexCount = 0
+            }
+        }
+
         let openOwnedCount = ownedResources.ephemeralUnpinnedChromeTabCount()
         if openOwnedCount > 0 {
             out["open_owned_tabs"] = openOwnedCount
@@ -4345,7 +4384,8 @@ public final class CUSession {
             bundleId: scope.descriptor.bundleId,
             ok: true,
             method: goSnap != nil && goFieldEl != nil ? "nsopenpanel_ax_goto" : "nsopenpanel_goto_keys",
-            targetSummary: URL(fileURLWithPath: expandedPath).lastPathComponent
+            targetSummary: URL(fileURLWithPath: expandedPath).lastPathComponent,
+            extra: ["timing_ms": (totalMs * 100.0).rounded() / 100.0]
         )
         return ToolResponse(payload: [
             "ok": true,
@@ -4424,6 +4464,8 @@ public final class CUSession {
             after: afterSnap,
             diffChanges: changes
         )
+        var finalAuditExtra = auditExtra
+        finalAuditExtra["timing_ms"] = (totalMs * 100.0).rounded() / 100.0
         audit.record(
             tool: tool,
             windowId: scope.descriptor.windowId,
@@ -4431,7 +4473,7 @@ public final class CUSession {
             ok: true,
             method: method,
             targetSummary: resolvedTarget,
-            extra: auditExtra
+            extra: finalAuditExtra
         )
 
         return ToolResponse(payload: [

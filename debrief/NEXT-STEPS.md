@@ -4,21 +4,24 @@ Updated 2026-12-29 PT. Ordered by value. Each item: why, first action, owner if 
 
 ## Do next
 
-1. **Restart open MCP host sessions — Owner: Founder.** Why: running Antigravity/Claude/Cursor sessions hold the pre-v3.4 binary in memory until restarted, so live `cu_chrome.eval` stays on the slow O(N) loop and does not emit native PostHog telemetry. First action: restart active sessions so `mcp_config.json` launches `tandem` v3.4.0.
-2. **Review Tandem PostHog dashboard & decide Round-2 RL items — Owner: Founder.** Why: `rl_playbook.md` shows LLM inter-call think gaps (`~352 min`) still dwarf Tandem execution (`~15 min`) and highlights `cu_chrome.new_tab` (`1,256 ms` p50) and `upload_file` (`22.2%` err). First action: run `tandem --cli dashboard --sync --open`, mark Approve/Defer/Done in the **RL Autopilot Backlog** tab, and copy Markdown back into the next session.
-3. **Fix dashboard `f-source` per-source recomputation & expand `osa_exec` / `audit.jsonl` timing coverage — Owner: Agent.** Why: Step-2 review findings #7 and #10 leave `f-source` filtering over combined stats and omit `osa_exec` on non-index Chrome actions plus `timing_ms` on `finalizeMutation`/`cu_run`/`cu_file_pick` audit lines. First action: replay `debrief/repros/v34-repro-source-filter-and-phases.py`, add `by_source` maps in `scripts/tandem_hog.py`, and record `osa_exec` around `runAppleScript` in `ChromeBridge.swift`.
-4. **Live-verify CDP WebSocket mode (`--remote-debugging-port=9222`) & async WebMCP — Owner: Agent.** Why: `chrome_cdp_reachable` is `false`, so CDP `dom_snapshot`/`waitForNetworkIdle` and async WebMCP remain unit-tested only. First action: launch an isolated Chrome profile on port `9222` and compare latency against `osa_worker`.
-5. **Harden `eval` direct DOM-ref/WebMCP calls & staged v3.2/v3.4 social drafts — Owner: Founder/Agent.** Why: minor v3.3 review note (`validateJS` direct `window.__agyDomRefs`/`navigator.modelContext.callTool`), and staged drafts in `~/Work/launch-agy-cu/drafts/` cite `579/579` (stale vs `652/652`). First action: decide whether to ship drafts as v3.2 recap or refresh to v3.4.0 (`652/652`, Tandem PostHog).
+1. **Restart open MCP host sessions — Owner: Founder.** Why: running Antigravity/Claude/Cursor sessions hold the prior binary in memory until restarted, so live calls won't emit `in_script`, `gap_is_idle`, or multi-release summaries until relaunched. First action: restart active sessions so `mcp_config.json` launches the updated `tandem` v3.4.0 binary.
+2. **Review Tandem PostHog dashboard & decide Round-2 RL items — Owner: Founder.** Why: de-duplicated `rl_playbook.md` (`3,172` calls, `70` sessions) confirms LLM inter-call think gaps (`393.5 min`) dwarf Tandem exec (`23.4 min` top-level / `30.8 min` incl. nested) and highlights `cu_chrome.new_tab` (`1,256 ms` p50) and `upload_file` (`20.4%` err). First action: run `tandem --cli dashboard --open`, mark Approve/Defer/Done in the **RL Autopilot Backlog** tab, and copy Markdown back into the next session.
+3. **Live-verify CDP WebSocket mode (`--remote-debugging-port=9222`) & async WebMCP — Owner: Agent.** Why: `chrome_cdp_reachable` is `false`, so CDP `dom_snapshot`/`waitForNetworkIdle` and async WebMCP remain unit-tested only. First action: launch an isolated Chrome profile on port `9222` and compare latency against `osa_worker`.
+4. **Staged v3.2/v3.4 social drafts — Owner: Founder.** Why: staged drafts in `~/Work/launch-agy-cu/drafts/` cite `579/579` (stale vs `659/659`). First action: decide whether to ship drafts as v3.2 recap or leave superseded by `launch-tandem-speed-2026-12-29` and `launch-diy-posthog-2026-12-29`.
+
+## Completed (2026-12-29 PT)
+
+- **#7 (`scripts/tandem_hog.py`):** `f-source` now projects per-source `by_source` maps, `.rec-ev` wraps cleanly at 390px (`visual-qa.mjs`: 0 findings), nested `cu_script` calls are excluded from totals/streaks, and native-vs-backfill dedup now matches `(tool_action, round(timing_ms, 1))` within the execution time window (eliminating `254` ghost backfill duplicates incl. all `27` `cu_script` rows).
+- **#10 (`Sources/TandemCore/{ChromeBridge,Session}.swift`):** `osa_exec` now accumulates across all Chrome AppleScript actions via `ChromeBridge.consumeOsaExecMs()`, and `audit.jsonl` records `timing_ms` on `finalizeMutation`, `cu_run`, `cu_file_pick`, and CDP-only `tabs`.
+- **Telemetry fixes (`TelemetryStore.swift`):** `in_script` tagging + legacy overlap dedup, finish-to-start `ms_since_prev` (`gap_is_idle: true`), multi-release `session_summary`/`latest_rl_hints.json` refresh, `respectEnv` flag so `TANDEM_TELEMETRY=0` passes `659/659` tests, and `.tmp` unlink on failed rename.
+- **Runtime/security polish:** `validateJavaScript` blocks direct `__agyDomRefs` / `navigator.modelContext.callTool`; `ScriptEngine` adds `cu.chromeWait` and `cu.chromeFill`; `Session` emits `optimization_hint` after 2 consecutive `type_index` calls on the same tab; `SKILL.md` updated.
 
 ## Open questions
 
 | question | who can answer | blocks |
 |---|---|---|
-| Refresh staged drafts in `~/Work/launch-agy-cu/drafts/` to v3.4.0 (`652/652` + PostHog) or publish as v3.2 recap? | Founder | External social posts |
-| Should `tandem_hog.py` keep `dashboard.html` at `0o600` and wrap `.rec-ev.mono` for narrow screens? | Agent (verify visually at 390px) | Mobile dashboard polish |
+| Refresh staged drafts in `~/Work/launch-agy-cu/drafts/` to v3.4.0 (`659/659` + PostHog) or publish as v3.2 recap? | Founder | External social posts |
 
 ## Deferred findings from review
 
-- **#7 (medium, `scripts/tandem_hog.py:1143`):** `f-source` filter hides rows without matching source events but displays combined counts/percentiles across both sources. Repro: `debrief/repros/v34-repro-source-filter-and-phases.py`.
-- **#10 (low, `Sources/TandemCore/Session.swift`):** `osa_exec` recorded only for `click_index`/`type_index`/`fill_fields`; `audit.record` omits `timing_ms` for `finalizeMutation`, `cu_run`, and `cu_file_pick`. Repro: `debrief/repros/v34-repro-source-filter-and-phases.py`.
-- **Low/v3.3:** `ActionRunner.swift:599` ticking-clock theoretical `repeat_noop` suppression; `ChromeBridge.validateJS` direct `window.__agyDomRefs`/`navigator.modelContext.callTool`; `latest_rl_hints.json` atomic `.tmp` leak only on disk-full.
+- **Low/v3.3:** `ActionRunner.swift:599` ticking-clock theoretical `repeat_noop` suppression.

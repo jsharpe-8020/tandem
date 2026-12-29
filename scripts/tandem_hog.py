@@ -414,6 +414,7 @@ def sync_transcript_backfill() -> tuple[int, int]:
 def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
     loaded: list[dict[str, Any]] = []
     seen_native_keys: set[tuple[str, str, str]] = set()
+    native_fingerprints: dict[tuple[str, float], list[datetime]] = defaultdict(list)
     now = datetime.now(timezone.utc)
 
     # Load native telemetry first so it takes precedence over transcript backfill.
@@ -430,15 +431,18 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
                 continue
             ev["source"] = "native_telemetry"
             ts_str = str(ev.get("ts") or "")
+            dt = parse_ts(ts_str)
             if since_sec is not None:
-                dt = parse_ts(ts_str)
                 if not dt or (now - dt).total_seconds() > since_sec:
                     continue
             sid = str(ev.get("session_id") or "")
             ta = str(ev["properties"].get("tool_action") or "")
+            tm = round(float(ev["properties"].get("timing_ms") or 0.0), 1)
             if ev["properties"].get("error_code"):
                 ev["properties"]["error_code"] = redact_secret(ev["properties"]["error_code"])
             seen_native_keys.add((sid, ts_str[:19], ta))
+            if dt and tm > 0:
+                native_fingerprints[(ta, tm)].append(dt)
             loaded.append(ev)
 
     if BACKFILL_PATH.is_file() and not BACKFILL_PATH.is_symlink():
@@ -454,14 +458,19 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
                 continue
             ev["source"] = "transcript_backfill"
             ts_str = str(ev.get("ts") or "")
+            dt = parse_ts(ts_str)
             if since_sec is not None:
-                dt = parse_ts(ts_str)
                 if not dt or (now - dt).total_seconds() > since_sec:
                     continue
             sid = str(ev.get("session_id") or "")
             ta = str(ev["properties"].get("tool_action") or "")
+            tm = round(float(ev["properties"].get("timing_ms") or 0.0), 1)
             if (sid, ts_str[:19], ta) in seen_native_keys:
                 continue
+            if dt and tm > 0:
+                win = (tm / 1000.0) + 10.0
+                if any(abs((ndt - dt).total_seconds()) <= win for ndt in native_fingerprints.get((ta, tm), ())):
+                    continue
             if ev["properties"].get("error_code"):
                 ev["properties"]["error_code"] = redact_secret(ev["properties"]["error_code"])
             loaded.append(ev)
@@ -471,16 +480,66 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
 
 
 def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
-    total_calls = len(events)
-    native_calls = sum(1 for e in events if e.get("source") == "native_telemetry")
-    backfill_calls = total_calls - native_calls
-    err_calls = sum(1 for e in events if not e["properties"].get("ok", True))
+    # Pre-pass: flag nested cu_script inner calls (explicit in_script=true or legacy timestamp overlap)
+    # so top-level totals, eval streaks, n-grams, and LLM think-time are never double-counted.
+    by_sid_idx: dict[str, list[int]] = defaultdict(list)
+    nested_flags: list[bool] = [False] * len(events)
+    parsed_dts: list[datetime | None] = [parse_ts(str(e.get("ts") or "")) for e in events]
+    for i, ev in enumerate(events):
+        p = ev["properties"]
+        if p.get("in_script"):
+            nested_flags[i] = True
+        by_sid_idx[str(ev.get("session_id") or "unknown")].append(i)
 
-    sessions_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for _, idxs in by_sid_idx.items():
+        idxs_sorted = sorted(idxs, key=lambda idx: (parsed_dts[idx] or datetime.min.replace(tzinfo=timezone.utc), int(events[idx]["properties"].get("seq") or 0)))
+        for pos, script_idx in enumerate(idxs_sorted):
+            se = events[script_idx]
+            sp = se["properties"]
+            if se.get("source") != "native_telemetry":
+                continue
+            ta = str(sp.get("tool_action") or sp.get("tool") or "")
+            t_end = parsed_dts[script_idx]
+            if ta != "cu_script" or t_end is None:
+                continue
+            s_ms = float(sp.get("timing_ms") or 0.0)
+            back = pos - 1
+            while back >= 0:
+                j = idxs_sorted[back]
+                je = events[j]
+                jp = je["properties"]
+                if je.get("source") != "native_telemetry":
+                    break
+                if jp.get("gap_is_idle"):
+                    if jp.get("in_script"):
+                        back -= 1
+                        continue
+                    break
+                t_j = parsed_dts[j]
+                if t_j is None:
+                    break
+                dt_ms = (t_end - t_j).total_seconds() * 1000.0
+                if 0.0 <= dt_ms <= s_ms + 50.0:
+                    nested_flags[j] = True
+                    back -= 1
+                else:
+                    break
+
+    total_calls = 0
+    native_calls = 0
+    backfill_calls = 0
+    nested_script_calls = 0
+    err_calls = 0
+
+    def _new_src_bucket() -> dict[str, Any]:
+        return {"count": 0, "err_count": 0, "timings": [], "walls": [], "queues": [], "bytes": []}
+
+    sessions_map: dict[str, list[tuple[dict[str, Any], bool]]] = defaultdict(list)
     by_action: dict[str, dict[str, Any]] = defaultdict(lambda: {
         "count": 0, "err_count": 0, "timings": [], "walls": [], "queues": [],
         "bytes": [], "backends": Counter(), "error_codes": Counter(), "sources": Counter(),
         "domains": Counter(), "era_timings": defaultdict(list),
+        "by_source": defaultdict(_new_src_bucket),
     })
     by_era: dict[str, dict[str, Any]] = defaultdict(lambda: {
         "calls": 0, "errs": 0, "timings": [], "walls": [], "eval_timings": [], "nav_timings": [],
@@ -501,7 +560,8 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     eval_streak_calls = 0
     all_int_timings: list[float] = []
 
-    for ev in events:
+    for i, ev in enumerate(events):
+        is_nested = nested_flags[i]
         props = ev["properties"]
         src = str(ev.get("source") or "native_telemetry")
         ver = str(ev.get("version") or "")
@@ -520,24 +580,37 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         domain = props.get("domain")
         prev_ta = props.get("prev_tool_action")
         ms_gap = props.get("ms_since_prev")
+        gap_is_idle = bool(props.get("gap_is_idle"))
 
-        sessions_map[sid].append(ev)
+        sessions_map[sid].append((ev, is_nested))
+
+        # Per-action stats include all calls (including nested cu_script inner calls).
         a = by_action[ta]
+        sb = a["by_source"][src]
         a["count"] += 1
+        sb["count"] += 1
         if not ok:
             a["err_count"] += 1
+            sb["err_count"] += 1
             err_funnel[(ta, str(ec or "UNKNOWN"))] += 1
         if has_int and (t_ms > 0 or src == "native_telemetry"):
             a["timings"].append(t_ms)
-            all_int_timings.append(t_ms)
-            total_exec_ms += t_ms
+            sb["timings"].append(t_ms)
+            if not is_nested:
+                all_int_timings.append(t_ms)
+                total_exec_ms += t_ms
         if w_ms > 0:
             a["walls"].append(w_ms)
-            total_wall_ms += w_ms
+            sb["walls"].append(w_ms)
+            if not is_nested:
+                total_wall_ms += w_ms
         if src == "native_telemetry":
             a["queues"].append(q_ms)
-            total_queue_ms += q_ms
+            sb["queues"].append(q_ms)
+            if not is_nested:
+                total_queue_ms += q_ms
         a["bytes"].append(rbytes)
+        sb["bytes"].append(rbytes)
         if backend:
             a["backends"][str(backend)] += 1
             if str(backend) == "osascript":
@@ -550,6 +623,18 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             domains_cnt[str(domain)] += 1
         if has_int and (t_ms > 0 or src == "native_telemetry"):
             a["era_timings"][era].append(t_ms)
+
+        if is_nested:
+            nested_script_calls += 1
+            continue
+
+        total_calls += 1
+        if src == "native_telemetry":
+            native_calls += 1
+        else:
+            backfill_calls += 1
+        if not ok:
+            err_calls += 1
 
         er = by_era[era]
         er["calls"] += 1
@@ -577,45 +662,52 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             if ok:
                 retry_successes += 1
         if isinstance(ms_gap, (int, float)) and 0 <= ms_gap <= 120_000:
-            total_think_ms += float(ms_gap)
+            idle_gap = float(ms_gap) if (gap_is_idle or src != "native_telemetry") else max(0.0, float(ms_gap) - t_ms)
+            total_think_ms += idle_gap
 
-    # Eval streak distribution per session
+    # Eval streak distribution per session (top-level calls only)
     session_summaries: list[dict[str, Any]] = []
     for sid, evs in sessions_map.items():
-        evs_sorted = sorted(evs, key=lambda e: (int(e["properties"].get("seq") or 0), str(e.get("ts") or "")))
+        evs_sorted = sorted(evs, key=lambda pair: (int(pair[0]["properties"].get("seq") or 0), str(pair[0].get("ts") or "")))
         run = 0
         s_max = 0
         s_errs = 0
+        s_calls = 0
         s_exec = 0.0
         s_queue = 0.0
         s_wall = 0.0
         s_domains: Counter[str] = Counter()
         s_sources: set[str] = set()
         replay_steps: list[dict[str, Any]] = []
-        for e in evs_sorted:
+        for e, is_nested in evs_sorted:
             p = e["properties"]
+            src = str(e.get("source") or "native_telemetry")
             ta = str(p.get("tool_action") or p.get("tool") or "")
             ok = bool(p.get("ok", True))
-            if not ok:
-                s_errs += 1
             t_ms = float(p.get("timing_ms") or 0.0)
             q_ms = float(p.get("queue_wait_ms") or 0.0)
-            w_ms = float(p.get("wall_ms") or (t_ms if e.get("source") == "native_telemetry" else 0.0))
-            s_exec += t_ms
-            s_queue += q_ms
-            s_wall += w_ms
-            s_sources.add(str(e.get("source") or ""))
+            w_ms = float(p.get("wall_ms") or (t_ms if src == "native_telemetry" else 0.0))
+            raw_gap = float(p.get("ms_since_prev") or 0.0)
+            gap_ms = raw_gap if (p.get("gap_is_idle") or src != "native_telemetry") else max(0.0, raw_gap - t_ms)
+            s_sources.add(src)
             if p.get("domain"):
                 s_domains[str(p["domain"])] += 1
-            if ta == "cu_chrome.eval":
-                run += 1
-                if run > s_max:
-                    s_max = run
-            else:
-                if run >= 3:
-                    streak_dist[run] += 1
-                    eval_streak_calls += run
-                run = 0
+            if not is_nested:
+                s_calls += 1
+                if not ok:
+                    s_errs += 1
+                s_exec += t_ms
+                s_queue += q_ms
+                s_wall += w_ms
+                if ta == "cu_chrome.eval":
+                    run += 1
+                    if run > s_max:
+                        s_max = run
+                else:
+                    if run >= 3:
+                        streak_dist[run] += 1
+                        eval_streak_calls += run
+                    run = 0
             if len(replay_steps) < 120:
                 replay_steps.append({
                     "seq": int(p.get("seq") or len(replay_steps) + 1),
@@ -626,10 +718,11 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
                     "t_ms": round(t_ms, 1),
                     "q_ms": round(q_ms, 1),
                     "w_ms": round(w_ms, 1),
-                    "gap_ms": round(float(p.get("ms_since_prev") or 0.0), 1),
+                    "gap_ms": round(gap_ms, 1),
                     "domain": p.get("domain") or "",
                     "backend": p.get("backend") or "",
                     "bytes": int(p.get("response_bytes") or 0),
+                    "in_script": is_nested,
                 })
         if run >= 3:
             streak_dist[run] += 1
@@ -640,9 +733,9 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         session_summaries.append({
             "session_id": sid,
             "source": "native_telemetry" if "native_telemetry" in s_sources else "transcript_backfill",
-            "version": str(evs_sorted[-1].get("version") or ""),
-            "started_at": str(evs_sorted[0].get("ts") or "")[:19].replace("T", " "),
-            "calls": len(evs_sorted),
+            "version": str(evs_sorted[-1][0].get("version") or ""),
+            "started_at": str(evs_sorted[0][0].get("ts") or "")[:19].replace("T", " "),
+            "calls": s_calls,
             "errors": s_errs,
             "exec_s": round(s_exec / 1000.0, 2),
             "queue_s": round(s_queue / 1000.0, 2),
@@ -664,6 +757,24 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         wp50 = pct(a["walls"], 50)
         avg_b = int(sum(a["bytes"]) / cnt) if cnt else 0
         tot_s = round(sum(a["timings"]) / 1000.0, 1)
+        by_src_out: dict[str, dict[str, Any]] = {}
+        for sk, sb in a["by_source"].items():
+            sc = sb["count"]
+            if sc <= 0:
+                continue
+            by_src_out[sk] = {
+                "count": sc,
+                "err_count": sb["err_count"],
+                "err_rate_pct": round(100.0 * sb["err_count"] / sc, 1),
+                "p50_ms": pct(sb["timings"], 50),
+                "p90_ms": pct(sb["timings"], 90),
+                "max_ms": round(max(sb["timings"]), 1) if sb["timings"] else 0.0,
+                "wall_p50_ms": pct(sb["walls"], 50),
+                "queue_p50_ms": pct(sb["queues"], 50),
+                "avg_bytes": int(sum(sb["bytes"]) / sc),
+                "total_exec_s": round(sum(sb["timings"]) / 1000.0, 1),
+                "has_int": bool(sb["timings"]),
+            }
         actions_list.append({
             "tool_action": ta,
             "count": cnt,
@@ -681,6 +792,7 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             "error_codes": dict(a["error_codes"].most_common(5)),
             "top_domains": [d for d, _ in a["domains"].most_common(4)],
             "sources": dict(a["sources"]),
+            "by_source": by_src_out,
         })
 
     eras_list: list[dict[str, Any]] = []
@@ -711,7 +823,7 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         err_c = row["err_count"]
         qp50 = row["queue_p50_ms"]
         avg_b = row["avg_bytes"]
-        if p50 > 300 and n >= 3:
+        if p50 > 300 and n >= 3 and ta != "cu_script":
             recs.append({
                 "id": f"slow_{ta.replace('.', '_')}",
                 "severity": "high" if p50 >= 800 else "medium",
@@ -788,6 +900,7 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             "total_calls": total_calls,
             "native_calls": native_calls,
             "backfill_calls": backfill_calls,
+            "nested_script_calls": nested_script_calls,
             "sessions": len(sessions_map),
             "ok_rate_pct": round(100.0 * (total_calls - err_calls) / total_calls, 1) if total_calls else 0.0,
             "err_calls": err_calls,
@@ -914,7 +1027,7 @@ input,select,textarea{background:var(--card);color:var(--ink);border:1px solid v
 .rec{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}
 .rec-top{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center}
 .rec-title{font-weight:650;font-size:13.5px}
-.rec-ev{font-size:12px;color:var(--muted);margin:4px 0}
+.rec-ev{font-size:12px;color:var(--muted);margin:4px 0;overflow-wrap:anywhere;word-break:break-word}
 .rec-fix{font-size:12.5px;margin:4px 0 8px}
 .choice-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .cbtn{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
@@ -1165,14 +1278,19 @@ function renderInsights(){
   const q = document.getElementById('f-search').value.trim().toLowerCase();
   const st = document.getElementById('f-status').value;
   const src = document.getElementById('f-source').value;
-  let rows = D.actions.filter(r => {
-    if (q && !r.tool_action.toLowerCase().includes(q)) return false;
-    if (src !== 'all' && !(r.sources && r.sources[src])) return false;
-    if (st === 'fast' && !(r.has_int && r.p50_ms <= 150)) return false;
-    if (st === 'slow' && !(r.has_int && r.p50_ms > 350)) return false;
-    if (st === 'flaky' && !(r.err_rate_pct >= 5 && r.count >= 5)) return false;
-    return true;
-  });
+  let rows = D.actions
+    .filter(r => {
+      if (q && !r.tool_action.toLowerCase().includes(q)) return false;
+      if (src !== 'all' && !(r.by_source && r.by_source[src])) return false;
+      return true;
+    })
+    .map(r => (src !== 'all' && r.by_source && r.by_source[src]) ? Object.assign({}, r, r.by_source[src]) : r)
+    .filter(r => {
+      if (st === 'fast' && !(r.has_int && r.p50_ms <= 150)) return false;
+      if (st === 'slow' && !(r.has_int && r.p50_ms > 350)) return false;
+      if (st === 'flaky' && !(r.err_rate_pct >= 5 && r.count >= 5)) return false;
+      return true;
+    });
   rows.sort((a,b) => {
     const va = a[sortKey], vb = b[sortKey];
     if (typeof va === 'string') return sortDir * va.localeCompare(vb);
@@ -1237,7 +1355,8 @@ function renderWaterfall(){
     const qPct = Math.min(100, (100 * st.q_ms / maxMs)).toFixed(1);
     const tPct = Math.min(100 - qPct, Math.max(1.5, (100 * (st.t_ms || st.w_ms) / maxMs))).toFixed(1);
     const barCol = st.ok ? 'var(--bar1)' : 'var(--bar4)';
-    const label = `${st.seq}. ${st.ta}${st.domain ? ' · ' + st.domain : ''}`;
+    const prefix = st.in_script ? '↳ ' : '';
+    const label = `${prefix}${st.seq}. ${st.ta}${st.domain ? ' · ' + st.domain : ''}`;
     return `<div class="wf-row" title="${esc(st.ts)} ${esc(st.backend)} ${esc(st.ec)} gap=${st.gap_ms}ms bytes=${st.bytes}">
       <div class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(label)}</div>
       <div class="wf-track">

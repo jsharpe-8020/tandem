@@ -55,7 +55,8 @@ public final class TelemetryStore: @unchecked Sendable {
     private var errorCalls: Int = 0
     private var totalTimingMs: Double = 0
     private var totalQueueWaitMs: Double = 0
-    private var summaryEmitted: Bool = false
+    private var nonReleaseCalls: Int = 0
+    private var lastSummaryNonReleaseCalls: Int = 0
     private var latenciesByToolAction: [String: [Double]] = [:]
     private var errorsByToolAction: [String: Int] = [:]
     private var errorCodes: [String: Int] = [:]
@@ -66,9 +67,10 @@ public final class TelemetryStore: @unchecked Sendable {
         hintsPath: String? = nil,
         sessionId: String = String(UUID().uuidString.prefix(8)).lowercased(),
         distinctId: String = "local",
-        pid: pid_t = getpid()
+        pid: pid_t = getpid(),
+        respectEnv: Bool = false
     ) {
-        if let explicit = storePath, !explicit.isEmpty, TelemetryStore.isEnabledByEnv {
+        if let explicit = storePath, !explicit.isEmpty, (!respectEnv || TelemetryStore.isEnabledByEnv) {
             self.storePath = explicit
         } else {
             self.storePath = nil
@@ -113,6 +115,7 @@ public final class TelemetryStore: @unchecked Sendable {
         ephemeral: Bool? = nil,
         dispatchStatus: String? = nil,
         stuckWarning: Bool = false,
+        inScript: Bool = false,
         version: String = MCPServer.serverVersion
     ) {
         let nowAbs = CFAbsoluteTimeGetCurrent()
@@ -133,46 +136,57 @@ public final class TelemetryStore: @unchecked Sendable {
         stateLock.lock()
         seq += 1
         eventSeq = seq
-        prevTA = prevToolAction
-        if let lastEnd = lastCallEndTime {
-            let deltaMs = (nowAbs - lastEnd) * 1000.0
-            msSincePrev = deltaMs >= 0 ? (deltaMs * 10.0).rounded() / 10.0 : nil
-        } else {
+        if inScript {
+            prevTA = nil
             msSincePrev = nil
-        }
-        if prevToolAction == toolAction {
-            consecSameAction += 1
+            curConsec = 1
+            retryOfError = false
         } else {
-            consecSameAction = 1
-        }
-        curConsec = consecSameAction
-        if toolAction == "cu_chrome.eval" {
-            consecEval += 1
-            if consecEval > maxConsecEval { maxConsecEval = consecEval }
-        } else {
-            if consecEval >= 3 {
-                evalStreakCalls += consecEval
+            prevTA = prevToolAction
+            if let lastEnd = lastCallEndTime {
+                let rawDeltaMs = (nowAbs - lastEnd) * 1000.0
+                let idleMs = max(0.0, rawDeltaMs - safeTiming)
+                msSincePrev = rawDeltaMs >= 0 ? (idleMs * 10.0).rounded() / 10.0 : nil
+            } else {
+                msSincePrev = nil
             }
-            consecEval = 0
-        }
-        retryOfError = (prevFailedToolAction != nil && prevFailedToolAction == toolAction)
-        prevToolAction = toolAction
-        prevFailedToolAction = ok ? nil : toolAction
-        lastCallEndTime = nowAbs
+            if prevToolAction == toolAction {
+                consecSameAction += 1
+            } else {
+                consecSameAction = 1
+            }
+            curConsec = consecSameAction
+            if toolAction == "cu_chrome.eval" {
+                consecEval += 1
+                if consecEval > maxConsecEval { maxConsecEval = consecEval }
+            } else {
+                if consecEval >= 3 {
+                    evalStreakCalls += consecEval
+                }
+                consecEval = 0
+            }
+            retryOfError = (prevFailedToolAction != nil && prevFailedToolAction == toolAction)
+            prevToolAction = toolAction
+            prevFailedToolAction = ok ? nil : toolAction
+            lastCallEndTime = nowAbs
 
-        totalCalls += 1
-        if !ok {
-            errorCalls += 1
-            errorsByToolAction[toolAction, default: 0] += 1
-            if let ec = redactedCode, !ec.isEmpty {
-                errorCodes[ec, default: 0] += 1
+            totalCalls += 1
+            if tool != "cu_release" {
+                nonReleaseCalls += 1
             }
-        }
-        totalTimingMs += safeTiming
-        totalQueueWaitMs += safeQueue
-        latenciesByToolAction[toolAction, default: []].append(safeTiming)
-        if let d = domain {
-            domains[d, default: 0] += 1
+            if !ok {
+                errorCalls += 1
+                errorsByToolAction[toolAction, default: 0] += 1
+                if let ec = redactedCode, !ec.isEmpty {
+                    errorCodes[ec, default: 0] += 1
+                }
+            }
+            totalTimingMs += safeTiming
+            totalQueueWaitMs += safeQueue
+            latenciesByToolAction[toolAction, default: []].append(safeTiming)
+            if let d = domain {
+                domains[d, default: 0] += 1
+            }
         }
         ts = isoFormatter.string(from: Date())
         stateLock.unlock()
@@ -195,8 +209,10 @@ public final class TelemetryStore: @unchecked Sendable {
             "seq": eventSeq,
             "consec_same_action": curConsec,
             "retry_of_error": retryOfError,
-            "stuck_warning": stuckWarning
+            "stuck_warning": stuckWarning,
+            "gap_is_idle": true
         ]
+        if inScript { props["in_script"] = true }
         if !cleanAction.isEmpty { props["action"] = cleanAction }
         if let ec = redactedCode, !ec.isEmpty { props["error_code"] = ec }
         if !sanitizedPhases.isEmpty { props["phases_ms"] = sanitizedPhases }
@@ -231,8 +247,8 @@ public final class TelemetryStore: @unchecked Sendable {
             topSlow: [[String: Any]], topErr: [[String: Any]],
             topDomains: [String], ts: String, shouldWriteHints: Bool
         )? = stateLock.withLock {
-            if summaryEmitted || totalCalls == 0 { return nil }
-            summaryEmitted = true
+            if totalCalls == 0 || nonReleaseCalls <= lastSummaryNonReleaseCalls { return nil }
+            lastSummaryNonReleaseCalls = nonReleaseCalls
             let finalStreakCalls = evalStreakCalls + (consecEval >= 3 ? consecEval : 0)
             let topSlow = latenciesByToolAction
                 .map { (k, vals) -> (String, Double, Int) in (k, Self.percentile(vals, 50), vals.count) }
@@ -379,7 +395,9 @@ public final class TelemetryStore: @unchecked Sendable {
             }
         }
         _ = Darwin.close(fd)
-        _ = Darwin.rename(tmp, path)
+        if Darwin.rename(tmp, path) != 0 {
+            _ = Darwin.unlink(tmp)
+        }
     }
 
     // MARK: - Native Insights & RL Recommendation Engine
@@ -477,20 +495,39 @@ public final class TelemetryStore: @unchecked Sendable {
         var evalRunBySession: [String: Int] = [:]
         var maxConsecEval = 0
         var evalStreakCalls = 0
+        var nestedScriptCalls = 0
+
+        struct ParsedEvent {
+            let sid: String
+            let ts: Date?
+            let tool: String
+            let toolAction: String
+            let ok: Bool
+            let timingMs: Double
+            let queueMs: Double
+            let respBytes: Int
+            let backend: String?
+            let errorCode: String?
+            let prevTA: String?
+            let retryOfError: Bool
+            let explicitInScript: Bool
+            let hasGapIsIdle: Bool
+            var isNested: Bool
+        }
+
+        var parsedEvents: [ParsedEvent] = []
+        var indicesBySession: [String: [Int]] = [:]
 
         for line in raw.split(whereSeparator: \.isNewline) {
             guard let data = line.data(using: .utf8),
                   let obj = JSONCodec.parseObject(data),
                   (obj["event"] as? String) == "tool_call",
                   let props = obj["properties"] as? [String: Any] else { continue }
+            let tsDate: Date? = (obj["ts"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
             if let cutoff {
-                guard let tsStr = obj["ts"] as? String,
-                      let dt = isoFrac.date(from: tsStr) ?? isoPlain.date(from: tsStr),
-                      dt >= cutoff else { continue }
+                guard let dt = tsDate, dt >= cutoff else { continue }
             }
             let sid = (obj["session_id"] as? String) ?? "unknown"
-            sessions.insert(sid)
-
             let tool = (props["tool"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? tool
             let ok = (props["ok"] as? Bool) ?? true
@@ -501,45 +538,108 @@ public final class TelemetryStore: @unchecked Sendable {
             let respBytes = (props["response_bytes"] as? NSNumber)?.intValue ?? 0
             let backend = props["backend"] as? String
             let ec = props["error_code"] as? String
+            let prevTA = props["prev_tool_action"] as? String
+            let retry = (props["retry_of_error"] as? Bool) == true
+            let explicitInScript = (props["in_script"] as? Bool) == true
+            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
 
-            totalCalls += 1
-            if !ok { errCalls += 1 }
-            totalExecMs += timingMs
-            totalQueueMs += queueMs
-            allTimings.append(timingMs)
+            let idx = parsedEvents.count
+            parsedEvents.append(ParsedEvent(
+                sid: sid,
+                ts: tsDate,
+                tool: tool,
+                toolAction: ta,
+                ok: ok,
+                timingMs: timingMs,
+                queueMs: queueMs,
+                respBytes: respBytes,
+                backend: backend,
+                errorCode: ec,
+                prevTA: prevTA,
+                retryOfError: retry,
+                explicitInScript: explicitInScript,
+                hasGapIsIdle: hasGapIsIdle,
+                isNested: explicitInScript
+            ))
+            indicesBySession[sid, default: []].append(idx)
+        }
 
-            var agg = byAction[ta] ?? ActionAgg()
+        // Detect legacy v3.4.0 nested events inside cu_script runs via timestamp overlap.
+        for (_, idxs) in indicesBySession {
+            for pos in 0..<idxs.count {
+                let scriptIdx = idxs[pos]
+                let se = parsedEvents[scriptIdx]
+                guard se.toolAction == "cu_script", let tEnd = se.ts else { continue }
+                var back = pos - 1
+                while back >= 0 {
+                    let j = idxs[back]
+                    let je = parsedEvents[j]
+                    if je.hasGapIsIdle {
+                        if je.explicitInScript {
+                            back -= 1
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    guard let tJ = je.ts else { break }
+                    let dtMs = tEnd.timeIntervalSince(tJ) * 1000.0
+                    if dtMs >= 0 && dtMs <= se.timingMs + 50.0 {
+                        parsedEvents[j].isNested = true
+                        back -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        for ev in parsedEvents {
+            sessions.insert(ev.sid)
+
+            var agg = byAction[ev.toolAction] ?? ActionAgg()
             agg.count += 1
-            if !ok { agg.errCount += 1 }
-            agg.timings.append(timingMs)
-            agg.queueWaits.append(queueMs)
-            agg.totalBytes += respBytes
-            if let b = backend, !b.isEmpty {
+            if !ev.ok { agg.errCount += 1 }
+            agg.timings.append(ev.timingMs)
+            agg.queueWaits.append(ev.queueMs)
+            agg.totalBytes += ev.respBytes
+            if let b = ev.backend, !b.isEmpty {
                 agg.backends[b, default: 0] += 1
                 if b == "osascript" { osaSubprocessCalls += 1 }
             }
-            if let ec, !ec.isEmpty {
+            if let ec = ev.errorCode, !ec.isEmpty {
                 agg.errorCodes[ec, default: 0] += 1
                 errCodes[ec, default: 0] += 1
             }
-            byAction[ta] = agg
+            byAction[ev.toolAction] = agg
 
-            if let prev = props["prev_tool_action"] as? String, !prev.isEmpty {
-                ngrams["\(prev) -> \(ta)", default: 0] += 1
+            if ev.isNested {
+                nestedScriptCalls += 1
+                continue
             }
-            if (props["retry_of_error"] as? Bool) == true {
+
+            totalCalls += 1
+            if !ev.ok { errCalls += 1 }
+            totalExecMs += ev.timingMs
+            totalQueueMs += ev.queueMs
+            allTimings.append(ev.timingMs)
+
+            if let prev = ev.prevTA, !prev.isEmpty {
+                ngrams["\(prev) -> \(ev.toolAction)", default: 0] += 1
+            }
+            if ev.retryOfError {
                 retryAttempts += 1
-                if ok { retrySuccesses += 1 }
+                if ev.ok { retrySuccesses += 1 }
             }
 
-            if ta == "cu_chrome.eval" {
-                let run = (evalRunBySession[sid] ?? 0) + 1
-                evalRunBySession[sid] = run
+            if ev.toolAction == "cu_chrome.eval" {
+                let run = (evalRunBySession[ev.sid] ?? 0) + 1
+                evalRunBySession[ev.sid] = run
                 if run > maxConsecEval { maxConsecEval = run }
             } else {
-                let run = evalRunBySession[sid] ?? 0
+                let run = evalRunBySession[ev.sid] ?? 0
                 if run >= 3 { evalStreakCalls += run }
-                evalRunBySession[sid] = 0
+                evalRunBySession[ev.sid] = 0
             }
         }
         for (_, run) in evalRunBySession where run >= 3 {
@@ -586,7 +686,7 @@ public final class TelemetryStore: @unchecked Sendable {
             let qP50 = (row["queue_wait_p50_ms"] as? Double) ?? 0
             let avgBytes = (row["avg_bytes"] as? Int) ?? 0
 
-            if p50 > 300 && n >= 3 {
+            if p50 > 300 && n >= 3 && ta != "cu_script" {
                 recs.append([
                     "id": "slow_\(ta.replacingOccurrences(of: ".", with: "_"))",
                     "severity": p50 >= 800 ? "high" : "medium",
@@ -675,7 +775,8 @@ public final class TelemetryStore: @unchecked Sendable {
                 "eval_streak_calls": evalStreakCalls,
                 "retry_attempts": retryAttempts,
                 "retry_recovery_pct": retryPct,
-                "osa_subprocess_calls": osaSubprocessCalls
+                "osa_subprocess_calls": osaSubprocessCalls,
+                "nested_script_calls": nestedScriptCalls
             ],
             "actions": actionsList,
             "ngrams": ngramList,
@@ -693,7 +794,7 @@ public final class TelemetryStore: @unchecked Sendable {
         }
         var lines: [String] = []
         lines.append("Tandem PostHog Insights (\(insights["source_path"] ?? ""))")
-        lines.append("  calls=\(total) sessions=\(kpis["sessions"] ?? 0) ok=\(kpis["ok_rate_pct"] ?? 0)% p50=\(kpis["p50_ms"] ?? 0)ms p90=\(kpis["p90_ms"] ?? 0)ms exec=\(kpis["total_exec_s"] ?? 0)s queue=\(kpis["total_queue_wait_s"] ?? 0)s")
+        lines.append("  calls=\(total) (nested_in_script=\(kpis["nested_script_calls"] ?? 0)) sessions=\(kpis["sessions"] ?? 0) ok=\(kpis["ok_rate_pct"] ?? 0)% p50=\(kpis["p50_ms"] ?? 0)ms p90=\(kpis["p90_ms"] ?? 0)ms exec=\(kpis["total_exec_s"] ?? 0)s queue=\(kpis["total_queue_wait_s"] ?? 0)s")
         lines.append("  max_eval_streak=\(kpis["max_consec_eval"] ?? 0) streak_calls=\(kpis["eval_streak_calls"] ?? 0) retry_recovery=\(kpis["retry_recovery_pct"] ?? 0)% (\(kpis["retry_attempts"] ?? 0) attempts) osa_fallbacks=\(kpis["osa_subprocess_calls"] ?? 0)")
 
         if let actions = insights["actions"] as? [[String: Any]], !actions.isEmpty {
