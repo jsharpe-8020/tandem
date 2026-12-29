@@ -2877,6 +2877,9 @@ public final class CUSession {
             }
         }
 
+        if closeChrome {
+            chromeBridge.stopHeadlessChrome()
+        }
         clearScope(markHardKilled: false)
         audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
         telemetry.recordSessionSummary(reason: reason)
@@ -3565,8 +3568,8 @@ public final class CUSession {
             throw CUError(.invalidParams, "cu_chrome chrome_window_id must be >= 1 (got \(chromeWinIdParam)).")
         }
 
-        // Allow Chrome actions carrying tab_id (or tabs/close_tab/close_window) even while scoped to another app so agents don't call cu_release mid-job.
-        let carriesExplicitTarget = explicitTabId != nil || chromeWinIdParam != nil || action == "tabs" || action == "close_tab" || action == "close_window"
+        // Allow Chrome actions carrying tab_id (or tabs/close_tab/close_window/headless_scrape/network_*) even while scoped to another app so agents don't call cu_release mid-job.
+        let carriesExplicitTarget = explicitTabId != nil || chromeWinIdParam != nil || ["tabs", "close_tab", "close_window", "headless_scrape", "network_responses", "network_body"].contains(action)
         if !carriesExplicitTarget, let activeBundle = scopedBundleId, activeBundle.lowercased() != "com.google.chrome" {
             throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Pass tab_id explicitly or release scope before targeting default Chrome tabs.")
         }
@@ -3600,7 +3603,9 @@ public final class CUSession {
 
         let chromeProc = resolveChromeProcess()
         var modalSheetTitle: String? = nil
-        if let proc = chromeProc {
+        if action == "headless_scrape" {
+            // Isolated --headless=new worker does not touch the user's running Chrome or modal sheets.
+        } else if let proc = chromeProc {
             let exePath = SecurityPolicy.executablePath(for: proc.pid)
             if case .failure(let err) = policy.authorizeApp(
                 pid: proc.pid,
@@ -3638,6 +3643,8 @@ public final class CUSession {
             let cdpOut = try chromeBridge.tabs()
             audit.record(tool: "cu_chrome", windowId: scopedWindowId, bundleId: "com.google.Chrome", ok: true, method: action, targetSummary: action, extra: timer.map { ["timing_ms": (($0.snapshot()["total"] ?? 0) * 100.0).rounded() / 100.0] } ?? [:])
             return ToolResponse(payload: cdpOut)
+        } else if action == "network_responses" || action == "network_body" {
+            // Allow CDP network inspection even without NSRunningApplication registration.
         } else {
             throw CUError(.outOfScope, "Google Chrome is not running. Start Chrome (or launch via cu_apps) before using cu_chrome.")
         }
@@ -3776,7 +3783,9 @@ public final class CUSession {
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             let preCgIds = chromeProc.map { ax.allWindowIds(forPid: $0.pid, minDimension: 50) } ?? Set<CGWindowID>()
             out = try chromeBridge.newWindow(url: url, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
-            if let proc = chromeProc {
+            if action == "headless_scrape" {
+            // Isolated --headless=new worker does not touch the user's running Chrome or modal sheets.
+        } else if let proc = chromeProc {
                 var newIds = ax.allWindowIds(forPid: proc.pid, minDimension: 50).subtracting(preCgIds)
                 var attempts = 0
                 while newIds.isEmpty && attempts < 6 {
@@ -3847,7 +3856,8 @@ public final class CUSession {
                 journal.recordTabUpdated(tabId: tid, url: finalURL)
             }
         case "extract_page":
-            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains)
+            let cleanMode = (args["clean"] as? Bool) ?? true
+            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode)
             var pageParts: [String] = []
             if let title = out["title"] as? String { pageParts.append(title) }
             if let h1 = out["h1"] as? String { pageParts.append(h1) }
@@ -4081,8 +4091,48 @@ public final class CUSession {
         case "network_errors":
             let urlContains = args["url_contains"] as? String
             out = chromeBridge.networkErrors(urlContains: urlContains, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId)
+        case "network_responses":
+            let urlContains = args["url_contains"] as? String
+            let filterURL = args["filter_url"] as? String
+            let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
+            out = chromeBridge.networkResponses(urlContains: urlContains, filterURL: filterURL, port: port)
+        case "network_body":
+            guard let reqId = args["request_id"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'network_body') requires request_id.")
+            }
+            let urlContains = args["url_contains"] as? String
+            let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
+            out = chromeBridge.networkBody(requestId: reqId, urlContains: urlContains, port: port)
+            if let bodyStr = out["body"] as? String, !bodyStr.isEmpty {
+                let hits = OutputGuard.annotateInjectionSignals(&out, text: bodyStr)
+                if !hits.isEmpty {
+                    recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
+                }
+            }
+        case "headless_scrape":
+            guard let url = args["url"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'headless_scrape') requires url.")
+            }
+            let js = args["js"] as? String
+            let captureNetwork = (args["capture_network"] as? Bool) ?? true
+            let waitMs = (try parseStrictInt(args["timeout_ms"])) ?? 4000
+            let port = (try parseStrictInt(args["cdp_port"])) ?? 9223
+            out = try chromeBridge.headlessScrape(url: url, js: js, captureNetwork: captureNetwork, waitMs: waitMs, port: port)
+            var scanParts: [String] = []
+            if let resObj = out["result"] as? [String: Any] {
+                if let t = resObj["text"] as? String { scanParts.append(t) }
+                if let h = resObj["h1"] as? String { scanParts.append(h) }
+            } else if let resStr = out["result"] as? String {
+                scanParts.append(resStr)
+            }
+            if !scanParts.isEmpty {
+                let hits = OutputGuard.annotateInjectionSignals(&out, text: scanParts.joined(separator: " "))
+                if !hits.isEmpty {
+                    recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
+                }
+            }
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors|network_responses|network_body|headless_scrape.")
         }
 
         if let expectSpec, ["navigate", "eval", "upload_file", "click_index", "type_index", "fill_fields", "webmcp_call"].contains(action) {

@@ -9,7 +9,7 @@ Updated 2026-12-29 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Core library & safety engine | `Sources/TandemCore/` + `Sources/CTandemFast/` | Tandem v3.4.0: native C/C++ fast paths (`direct_ae` Mach-port Apple Events + `cdp_cpp` strict-loopback RFC 6455 POSIX `TCP_NODELAY` WebSocket CDP), `ManagedHeadlessChrome` isolated `--headless=new` worker, CDP network-body/AX/preload helpers, native PostHog telemetry (`tandem-event-v1`, hostname-only `domain`, `0o600`, `O_NOFOLLOW`), single-pass `type_index`/`click_index`, atomic `fill_fields`, `cu.chromeWait`/`cu.chromeFill` |
 | Entrypoint & CLI modes | `Sources/tandem/main.swift` | `--profile full\|minimal`, `--daemon [--node-port <p>]`, `--connect [--autostart]`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve <id>` |
 | PostHog analytics & dashboard | `scripts/tandem_hog.py` | Pure stdlib script installed to `~/.gemini/config/plugins/computer-use/bin/` and `~/.local/share/tandem/`; backfills transcripts with secret redaction, merges native telemetry by `(session_id, ts[:19], tool_action)` + `(tool_action, timing_ms)` window fingerprint, deduplicates nested `cu_script` calls, recomputes per-source `by_source` stats for `f-source`, writes `0o600` symlink-safe `backfill_transcripts.jsonl`, `rl_digest.json`, `rl_playbook.md`, and 5-tab Warm Paper `dashboard.html` |
-| Native unit test suite | `Sources/tandem-tests/main.swift` | 663 deterministic checks across v2.x–v3.4.0 + `CTandemFast` (`direct_ae` fail-closed PID, `cdp_cpp` strict-loopback rejection, CDP helper fail-closed, `ManagedHeadlessChrome` cleanup) |
+| Native unit test suite | `Sources/tandem-tests/main.swift` | 667 deterministic checks across v2.x–v3.4.0 + `CTandemFast`, `extractPageScript(clean:true)`, `validateTargetURL` parity, `networkResponses`/`networkBody` fail-closed, and MCP schema checks |
 | Benchmark harnesses | `benchmarks/bench_v3.mjs`, `benchmarks/run_benchmarks.mjs` | Schema, concurrent reads, daemon IPC, journal fold, OSA worker vs subprocess microbench + Calculator/TextEdit & 13 held-out fault traps |
 | Antigravity plugin & skill | `plugin/plugin.json`, `plugin/mcp_config.json.template`, `plugin/skills/computer-use/SKILL.md`, `scripts/install.sh` | Keeps `computer-use` slot and `cu_*` tools; installs `tandem` v3.4.0, `agy-cu -> tandem` symlink, and `tandem_hog.py` |
 
@@ -37,14 +37,14 @@ tandem --cli insights --since 7d           # Terminal PostHog KPIs, transitions 
 tandem --cli dashboard --sync --open       # Backfill transcripts + open Warm Paper dashboard.html
 ```
 
-Verification status (2026-12-29 PT, `CTandemFast` `direct_ae` + `cdp_cpp` gauntlet):
-- `make test`: `663/663 passed, 0 failed` (exit `0`).
-- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: `663/663 passed, 0 failed` (exit `0`).
-- `make install`: installed `tandem` v3.4.0 + `agy-cu -> tandem` + `tandem_hog.py`; `tandem --cli doctor` (`overall_ready: true`, `ax_reach: "all"`).
-- `node benchmarks/bench_v3.mjs`: exit `0`; `16`/`4` tools (`85.6%` cut); `8/8` concurrent reads (`98.41 ms`); `daemon_ipc` `0.022 ms` p50; `journal_fold` `28.16 ms`; `chrome_tabs_osa` `101.62 ms` inproc / `99.59 ms` subprocess (`direct_ae`, ~9.3x faster than prior `946.6 ms`).
-- Live signed-in Chrome (`round1_prime_direct_ae.mjs`, zero Chrome restart): `tabs` p50 **`100.05 ms`** (`direct_ae`) vs **`969.98 ms`** (`osa_worker`, **9.7x**); `eval` p50 **`32.07 ms`** / p90 `34.3 ms` (`direct_ae`) vs **`182.88 ms`** (`osa_worker`, **5.7x**); Prime Sports 16/16 detail pages resolved cleanly (`52.21 ms` p50 eval, `1229.28 ms` p50 nav).
-- Isolated `--headless=new` CDP (`round2_3_cdp_report.json`): local 150-card SPA replay `cdp_cpp` `eval` p50 **`0.186 ms`** (vs Node WS `0.211 ms`), `dom_snapshot` `0.199 ms` (`6,221 B`) vs `AXTree` `13.867 ms` (`646,865 B`); live Craigslist SF Bay (`433` links, `0` CAPTCHAs) `cdp_cpp` `eval` p50 **`0.151 ms`**, `dom_snapshot` `0.342 ms` (`5,025 B`) vs `AXTree` `74.546 ms` (`6,408,226 B`), captured `sapi.craigslist.org/web/v8/postings/search/full`.
-- `tandem --cli dashboard --sync`: `3,359` de-duplicated calls (`517` native, `2,842` backfill, `456` nested `cu_script` excluded), `78` sessions, `96.3%` OK, `osa_fallbacks: 0`; privacy check passed (`mode=0o600`, `0` raw URLs, `0` tokens); `visual-qa.mjs` `0 finding(s) across 1 page(s)`.
+Verification status (2026-12-29 PT, Track A `headless_scrape` / `clean` / `close_tab` / F-350 gauntlet):
+- `make test` & `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`667/667 passed, 0 failed`** (exit `0`).
+- `make install`: installed `tandem` v3.4.0; `tandem --cli doctor` (`overall_ready: true`, `ax_reach: "all"`).
+- `node benchmarks/bench_v3.mjs`: exit `0`; `16/4` tools (`85%` reduction), `8/8` concurrent reads (`108.46 ms`), `daemon_ipc` `0.028 ms` p50, `chrome_tabs_osa` `117.05 ms` inproc / `116.08 ms` subprocess (`direct_ae`).
+- Live `headless_scrape` regression (`run_gauntlet_v2.mjs`): Craigslist Tacoma `backend: "cdp_cpp"`, `433` links, **`200` listings**, `cdp_transport_ms: 11.083 ms`, captured `sapi.craigslist.org/web/v8/postings/search/full`, **`0` leaked headless Chrome processes**.
+- Live 12-city Sun Belt 1995–97 F-350 7.3L hunt (`run_f350_clean.mjs`): `12` metros (`2.1–8.9 ms` CDP eval, `0` CAPTCHAs), `22` unique genuine F-350 candidates after filtering cross-posted F-250 VIN spam, `20` detail pages checked, `13` verified 4x4 longbed 7.3L F-350s, **`0` leaked headless Chrome processes**.
+- Live Prime Sports regression (`extract_page(clean:true)`): `extract_backend: "direct_ae"`, `45.94 ms`, `rufus_blocked: true`; surfaced remaining Amazon dark-mode `isHiddenElement` edge case (`hidden_nodes_stripped: 272`, `h1: ""`, `text: ""`) documented honestly for follow-up.
+- Previous commit `c8f43e1`: `CTandemFast` (`direct_ae` + `cdp_cpp`), `663/663` tests (`tabs 969.98 ms -> 100.05 ms`, `eval 182.88 ms -> 32.07 ms`, `cdp_cpp eval 0.151–0.186 ms`).
 - Previous commit `7dfe895` (`v3.4.1`): telemetry & review fixes (`659/659`).
 - Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261229-1117-23a9126.zip` (`1917 KB`, `76 files`, `HEAD 23a9126`, `--no-drive`).
 

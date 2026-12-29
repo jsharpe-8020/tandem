@@ -365,7 +365,7 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors", "network_responses", "network_body", "headless_scrape"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -409,6 +409,11 @@ public final class MCPServer: @unchecked Sendable {
                         "drop_selector": ["type": "string", "description": "Optional CSS selector for a drag-and-drop upload zone to receive synthetic dragenter/dragover/drop events with a File DataTransfer."],
                         "expected_dom_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if Chrome dom_hash changed before eval/upload_file."],
                         "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, timeout_ms)."],
+                        "clean": ["type": "boolean", "description": "For extract_page: strip nav/header/footer/chat widgets and extract og_title/json_ld (default true)."],
+                        "request_id": ["type": "string", "description": "CDP requestId for network_body."],
+                        "cdp_port": ["type": "integer", "minimum": 1, "maximum": 65535, "description": "Loopback CDP port (default 9222, or 9223 for headless_scrape)."],
+                        "filter_url": ["type": "string", "description": "Substring filter for network_responses."],
+                        "capture_network": ["type": "boolean", "description": "For headless_scrape: capture passive CDP network responses (default true)."],
                         "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
                         "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
                     ],

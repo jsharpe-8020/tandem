@@ -75,11 +75,48 @@ public final class ChromeBridge {
     public let cdpClient: ChromeCDPClient
     private let domSnapshotLock = NSLock()
     private let backendLock = NSLock()
+    private let headlessLock = NSLock()
+    private var headlessChrome: ManagedHeadlessChrome?
     private var _lastAppleScriptBackend: String = "osa_worker"
     private var _osaExecAccumMs: Double = 0
     private var tabWindowCache: [Int: Int] = [:]
     private var cachedChromePid: (pid: pid_t, at: CFAbsoluteTime)?
     private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
+
+    public func ensureHeadlessChrome(port: Int = 9223) -> Int? {
+        guard port > 0 && port <= 65535 else { return nil }
+        headlessLock.lock()
+        if let existing = headlessChrome, existing.port == port {
+            headlessLock.unlock()
+            if cdpClient.isEndpointReachable(port: port) {
+                return port
+            }
+            headlessLock.lock()
+            existing.stop()
+            headlessChrome = nil
+        }
+        let worker = ManagedHeadlessChrome(port: port)
+        headlessChrome = worker
+        headlessLock.unlock()
+        if worker.start(timeoutSec: 8.0) {
+            return port
+        }
+        headlessLock.lock()
+        if headlessChrome === worker {
+            headlessChrome = nil
+        }
+        headlessLock.unlock()
+        worker.stop()
+        return nil
+    }
+
+    public func stopHeadlessChrome() {
+        headlessLock.lock()
+        let worker = headlessChrome
+        headlessChrome = nil
+        headlessLock.unlock()
+        worker?.stop()
+    }
 
     public static var isDirectAEEnabled: Bool {
         ProcessInfo.processInfo.environment["TANDEM_DIRECT_AE"] != "0"
@@ -1255,7 +1292,7 @@ public final class ChromeBridge {
         let deadline = Date().addingTimeInterval(Double(boundedMs) / 1000.0)
         var finalTitle = initialTitle
         var finalURL = initialURL
-        var pollSec = 0.05
+        var pollSec = 0.03
 
         while Date() < deadline {
             do {
@@ -1298,7 +1335,7 @@ public final class ChromeBridge {
                 // Transient JS execution miss while tab initializes; keep polling until deadline.
             }
             Thread.sleep(forTimeInterval: pollSec)
-            pollSec = min(0.12, pollSec + 0.03)
+            pollSec = min(0.08, pollSec + 0.02)
         }
         return (false, finalTitle, finalURL)
     }
@@ -1911,6 +1948,34 @@ public final class ChromeBridge {
         skipHostCheck: Bool = false
     ) throws -> (status: String, url: String) {
         try ChromeBridge.validatePositiveIndices(windowIndex: nil, tabIndex: nil, tabId: tabId)
+        if !checkUserViewing, let winId = cachedWindowId(forTabId: tabId), let pid = resolveDirectChromePid() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var urlPtr: UnsafeMutablePointer<CChar>?
+            var infoStatus: Int32 = 0
+            let infoRC = tandem_ae_chrome_get_tab_info(pid, Int64(winId), Int64(tabId), 3000, &urlPtr, nil, &infoStatus)
+            let curURL = urlPtr.map { String(cString: $0) } ?? ""
+            if let urlPtr { tandem_fast_free(urlPtr) }
+            if infoRC == 0 {
+                if !skipHostCheck, let exp = expectedHost, !exp.isEmpty,
+                   ChromeBridge.normalizedHost(for: curURL) != exp {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    return ("SKIPPED_USER_NAVIGATED", curURL)
+                }
+                var closeStatus: Int32 = 0
+                let closeRC = tandem_ae_chrome_close_tab(pid, Int64(winId), Int64(tabId), 3000, &closeStatus)
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                if closeRC == 0 {
+                    invalidateTabWindow(tabId: tabId)
+                    setLastAppleScriptBackend("direct_ae")
+                    return ("CLOSED", curURL)
+                }
+                invalidateTabWindow(tabId: tabId)
+            } else {
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                invalidateTabWindow(tabId: tabId)
+            }
+        }
         let res = try runAppleScript(
             ChromeBridge.closeTabScript(),
             args: [String(tabId), expectedHost ?? "", checkUserViewing ? "1" : "0", skipHostCheck ? "1" : "0"],
@@ -3248,16 +3313,32 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public static func extractPageScript() -> String {
-        """
+    public static func extractPageScript(clean: Bool = true) -> String {
+        let cleanFlag = clean ? "true" : "false"
+        return """
         (() => {
+          const CLEAN_MODE = \(cleanFlag);
           const href = (location.href || '').toLowerCase();
           if (!href.startsWith('http://') && !href.startsWith('https://')) {
             return JSON.stringify({ error: 'BLOCKED_SCHEME' });
           }
-          const root = document.querySelector('article') || document.querySelector('main') || document.body;
-          const h1El = document.querySelector('h1');
+          const rootCandidates = (typeof document.querySelectorAll === 'function') ? [...document.querySelectorAll('article, main, [role="main"]')] : [];
+          const root = rootCandidates.find(el => !isBoilerplate(el) && ((el.innerText || '').trim().length >= 80)) || (typeof document.querySelector === 'function' ? (document.querySelector('article') || document.querySelector('main')) : null) || document.body;
           let hiddenNodesStripped = 0;
+          function isBoilerplate(el) {
+            if (!CLEAN_MODE || !el || el.nodeType !== 1) return false;
+            const tag = (el.tagName || '').toUpperCase();
+            if (tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER' || tag === 'ASIDE') return true;
+            if (el.getAttribute) {
+              const role = (el.getAttribute('role') || '').toLowerCase();
+              if (role === 'banner' || role === 'navigation' || role === 'contentinfo') return true;
+              const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+              if (aria.includes('rufus')) return true;
+            }
+            const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+            if (/(?:rufus|intercom|zendesk|drift-widget|drift-frame)/.test(idCls)) return true;
+            return false;
+          }
           function parseRGBA(raw) {
             if (!raw) return null;
             const s = String(raw).trim().toLowerCase();
@@ -3272,13 +3353,14 @@ public final class ChromeBridge {
             while (cur && cur.nodeType === 1 && hops < 64) {
               if (typeof window.getComputedStyle === 'function') {
                 const cs = window.getComputedStyle(cur);
+                if (cs && cs.backgroundImage && cs.backgroundImage !== 'none') return null;
                 const bg = cs ? parseRGBA(cs.backgroundColor) : null;
                 if (bg && bg[3] > 0.1) return bg;
               }
               cur = cur.parentElement;
               hops++;
             }
-            return [255, 255, 255, 1];
+            return null;
           }
           function isHiddenElement(el) {
             if (!el || el.nodeType !== 1) return false;
@@ -3300,7 +3382,7 @@ public final class ChromeBridge {
                 if (fg) {
                   if (fg[3] < 0.05) return true;
                   const bg = effectiveBgColor(el);
-                  if (Math.abs(fg[0] - bg[0]) <= 18 && Math.abs(fg[1] - bg[1]) <= 18 && Math.abs(fg[2] - bg[2]) <= 18) return true;
+                  if (bg && Math.abs(fg[0] - bg[0]) <= 18 && Math.abs(fg[1] - bg[1]) <= 18 && Math.abs(fg[2] - bg[2]) <= 18) return true;
                 }
                 if (typeof el.getBoundingClientRect === 'function') {
                   const r = el.getBoundingClientRect();
@@ -3323,11 +3405,41 @@ public final class ChromeBridge {
             }
             return false;
           }
-          const h1 = (h1El && !hasHiddenAncestor(h1El)) ? ((h1El.innerText || h1El.textContent || '').trim()) : '';
+          function hasBoilerplateAncestor(el) {
+            if (!CLEAN_MODE) return false;
+            let cur = el;
+            let depth = 0;
+            while (cur && cur.nodeType === 1 && cur !== root && depth < 64) {
+              if (isBoilerplate(cur)) return true;
+              cur = cur.parentElement;
+              depth++;
+            }
+            return false;
+          }
+          const ogTitle = (document.querySelector('meta[property="og:title"]')?.content || '').trim();
+          const ogDesc = (document.querySelector('meta[property="og:description"]')?.content || '').trim();
+          const jsonLd = [];
+          try {
+            const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+            for (let i = 0; i < scripts.length && jsonLd.length < 3; i++) {
+              const raw = JSON.parse(scripts[i].textContent || '{}');
+              const arr = Array.isArray(raw) ? raw : (Array.isArray(raw['@graph']) ? raw['@graph'] : [raw]);
+              for (const n of arr) {
+                if (!n || typeof n !== 'object' || jsonLd.length >= 3) continue;
+                jsonLd.push({
+                  type: String(n['@type'] || '').slice(0, 60),
+                  name: String(n.name || '').slice(0, 140),
+                  startDate: String(n.startDate || '').slice(0, 60),
+                  description: String(n.description || '').slice(0, 200)
+                });
+              }
+            }
+          } catch (_) {}
           function queryAllDeep(node, sel, limit) {
             const out = [];
             const walk = (n) => {
               if (!n || out.length >= limit) return;
+              if (n.nodeType === 1 && n !== root && isBoilerplate(n)) return;
               if (n.nodeType === 1 && n.matches && n.matches(sel)) out.push(n);
               if (n.shadowRoot) walk(n.shadowRoot);
               if (n.tagName === 'IFRAME') {
@@ -3338,6 +3450,28 @@ public final class ChromeBridge {
             };
             walk(node);
             return out;
+          }
+          const autoTitleEl = CLEAN_MODE ? document.querySelector('[data-automation-id="title"]') : null;
+          let h1 = '';
+          if (autoTitleEl && !hasHiddenAncestor(autoTitleEl)) {
+            h1 = (autoTitleEl.innerText || autoTitleEl.textContent || '').trim();
+          }
+          if (!h1) {
+            const rootH1s = queryAllDeep(root, 'h1', 10).filter(el => !hasHiddenAncestor(el) && !hasBoilerplateAncestor(el));
+            if (rootH1s.length > 0) {
+              h1 = (rootH1s[0].innerText || rootH1s[0].textContent || '').trim();
+            }
+          }
+          if (!h1) {
+            const bodyH1s = (typeof document.querySelectorAll === 'function')
+              ? [...document.querySelectorAll('h1')].filter(el => !hasHiddenAncestor(el) && !hasBoilerplateAncestor(el) && (el.innerText || el.textContent || '').trim().length > 0)
+              : [];
+            if (bodyH1s.length > 0) {
+              h1 = (bodyH1s[0].innerText || bodyH1s[0].textContent || '').trim();
+            } else if (typeof document.querySelector === 'function') {
+              const fallbackH1 = document.querySelector('h1');
+              h1 = (fallbackH1 && !hasHiddenAncestor(fallbackH1)) ? ((fallbackH1.innerText || fallbackH1.textContent || '').trim()) : '';
+            }
           }
           function collectVisibleTextFromRoot(sr) {
             if (!sr) return '';
@@ -3352,6 +3486,7 @@ public final class ChromeBridge {
               if (pTag === 'STYLE' || pTag === 'SCRIPT' || pTag === 'NOSCRIPT' || pTag === 'TEMPLATE') continue;
               const txt = (cur.nodeValue || '').trim();
               if (!txt) continue;
+              if (p && hasBoilerplateAncestor(p)) continue;
               if (p && hasHiddenAncestor(p)) {
                 hiddenNodesStripped++;
                 continue;
@@ -3373,6 +3508,7 @@ public final class ChromeBridge {
             const seenRoots = [];
             const walkShadow = (n) => {
               if (!n || shadowParts.join('\\n').length >= limit) return;
+              if (n.nodeType === 1 && n !== root && isBoilerplate(n)) return;
               if (n.shadowRoot && !seenRoots.includes(n.shadowRoot)) {
                 seenRoots.push(n.shadowRoot);
                 const st = collectVisibleTextFromRoot(n.shadowRoot);
@@ -3396,11 +3532,11 @@ public final class ChromeBridge {
             return combined.replace(/\\n{3,}/g, '\\n\\n').slice(0, limit);
           }
           const headings = queryAllDeep(root, 'h1,h2,h3', 30)
-            .filter(h => !hasHiddenAncestor(h))
+            .filter(h => !hasHiddenAncestor(h) && !hasBoilerplateAncestor(h))
             .map(h => (h.innerText || h.textContent || '').replace(/\\s+/g, ' ').trim())
             .filter(Boolean);
           const links = queryAllDeep(root, 'a[href]', 80)
-            .filter(a => !hasHiddenAncestor(a))
+            .filter(a => !hasHiddenAncestor(a) && !hasBoilerplateAncestor(a))
             .map(a => ({
               text: (a.innerText || a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120),
               href: a.href
@@ -3412,6 +3548,9 @@ public final class ChromeBridge {
             url: location.href || '',
             title: document.title || '',
             h1,
+            og_title: ogTitle,
+            og_description: ogDesc,
+            json_ld: jsonLd,
             headings,
             links,
             hidden_nodes_stripped: hiddenNodesStripped,
@@ -3426,10 +3565,11 @@ public final class ChromeBridge {
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
         tabId: Int? = nil,
-        expectedUrlContains: String? = nil
+        expectedUrlContains: String? = nil,
+        clean: Bool = true
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
-        let js = ChromeBridge.extractPageScript()
+        let js = ChromeBridge.extractPageScript(clean: clean)
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
@@ -3917,10 +4057,12 @@ public final class ChromeBridge {
                     setLastAppleScriptBackend("direct_ae")
                     throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(expNeedle)'.")
                 }
-                if Self.isBlockedDirectAEURL(url) || ChromeBridge.isRestrictedOrSensitiveTab(title: "", url: url) {
+                do {
+                    try enforceTabSafety(title: "", url: url)
+                } catch {
                     addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                     setLastAppleScriptBackend("direct_ae")
-                    throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
+                    throw error
                 }
                 var outPtr: UnsafeMutablePointer<CChar>?
                 var execStatus: Int32 = 0
@@ -4549,10 +4691,12 @@ public final class ChromeBridge {
                     setLastAppleScriptBackend("direct_ae")
                     throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(expNeedle)'.")
                 }
-                if Self.isBlockedDirectAEURL(url) || ChromeBridge.isRestrictedOrSensitiveTab(title: "", url: url) {
+                do {
+                    try enforceTabSafety(title: "", url: url)
+                } catch {
                     addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                     setLastAppleScriptBackend("direct_ae")
-                    throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
+                    throw error
                 }
                 var outPtr: UnsafeMutablePointer<CChar>?
                 var execStatus: Int32 = 0
@@ -4766,6 +4910,226 @@ public final class ChromeBridge {
             "url": resolved.url,
             "count": errs.count,
             "errors": errs
+        ]
+    }
+
+    public func networkResponses(
+        urlContains: String? = nil,
+        filterURL: String? = nil,
+        port: Int = ChromeCDPClient.defaultPort
+    ) -> [String: Any] {
+        guard let targets = cdpClient.listTargets(port: port) else {
+            return [
+                "ok": true,
+                "action": "network_responses",
+                "cdp_required": true,
+                "responses": [] as [[String: Any]],
+                "hint": "Launch Chrome with --remote-debugging-port=\(port) or use action:'headless_scrape' for passive CDP network capture."
+            ]
+        }
+        let target: ChromeCDPClient.TargetInfo?
+        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
+            let matches = targets.filter { Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            target = matches.count == 1 ? matches[0] : nil
+        } else if targets.count == 1 {
+            target = targets[0]
+        } else {
+            target = nil
+        }
+        guard let resolved = target else {
+            return [
+                "ok": true,
+                "action": "network_responses",
+                "cdp_required": false,
+                "ambiguous": true,
+                "responses": [] as [[String: Any]],
+                "hint": "Pass url_contains to target a specific CDP tab."
+            ]
+        }
+        if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
+            return [
+                "ok": false,
+                "error_code": CUErrorCode.needsHuman.rawValue,
+                "message": "Target Chrome tab looks sensitive; refusing CDP network read."
+            ]
+        }
+        let resps = cdpClient.recentNetworkResponses(for: resolved, urlContains: filterURL)
+        return [
+            "ok": true,
+            "action": "network_responses",
+            "backend": cdpClient.lastWSBackend,
+            "url": resolved.url,
+            "count": resps.count,
+            "responses": resps
+        ]
+    }
+
+    public func networkBody(
+        requestId: String,
+        urlContains: String? = nil,
+        port: Int = ChromeCDPClient.defaultPort,
+        maxBytes: Int = 65_536
+    ) -> [String: Any] {
+        guard !requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return [
+                "ok": false,
+                "error_code": CUErrorCode.invalidParams.rawValue,
+                "message": "cu_chrome(action:'network_body') requires non-empty request_id."
+            ]
+        }
+        guard let targets = cdpClient.listTargets(port: port) else {
+            return [
+                "ok": false,
+                "action": "network_body",
+                "cdp_required": true,
+                "error_code": CUErrorCode.outOfScope.rawValue,
+                "message": "CDP endpoint on port \(port) is unreachable."
+            ]
+        }
+        let target: ChromeCDPClient.TargetInfo?
+        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
+            let matches = targets.filter { Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            target = matches.count == 1 ? matches[0] : nil
+        } else if targets.count == 1 {
+            target = targets[0]
+        } else {
+            target = nil
+        }
+        guard let resolved = target else {
+            return [
+                "ok": false,
+                "action": "network_body",
+                "ambiguous": true,
+                "error_code": CUErrorCode.outOfScope.rawValue,
+                "message": "Pass url_contains to target a specific CDP tab."
+            ]
+        }
+        if ChromeBridge.isRestrictedOrSensitiveTab(title: resolved.title, url: resolved.url) {
+            return [
+                "ok": false,
+                "error_code": CUErrorCode.needsHuman.rawValue,
+                "message": "Target Chrome tab looks sensitive; refusing CDP response body read."
+            ]
+        }
+        let res = cdpClient.getResponseBody(target: resolved, requestId: requestId)
+        guard res.ok else {
+            return [
+                "ok": false,
+                "action": "network_body",
+                "backend": cdpClient.lastWSBackend,
+                "error_code": CUErrorCode.actionFailed.rawValue,
+                "message": res.errorMessage ?? "Failed to read CDP response body."
+            ]
+        }
+        let rawBody = res.body ?? ""
+        let truncated = rawBody.utf8.count > maxBytes
+        let bodyOut = truncated ? String(rawBody.prefix(maxBytes)) : rawBody
+        return [
+            "ok": true,
+            "action": "network_body",
+            "backend": cdpClient.lastWSBackend,
+            "url": resolved.url,
+            "request_id": requestId,
+            "base64_encoded": res.base64Encoded,
+            "truncated": truncated,
+            "body_bytes": rawBody.utf8.count,
+            "body": bodyOut
+        ]
+    }
+
+    public func headlessScrape(
+        url: String,
+        js: String? = nil,
+        captureNetwork: Bool = true,
+        waitMs: Int = 4000,
+        port: Int = 9223
+    ) throws -> [String: Any] {
+        if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
+            throw err
+        }
+        let trimmedJS = js?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedJS.isEmpty {
+            if case .failure(let err) = ChromeBridge.validateJavaScript(trimmedJS) {
+                throw err
+            }
+        }
+        guard let activePort = ensureHeadlessChrome(port: port) else {
+            throw CUError(.actionFailed, "Failed to start isolated --headless=new Chrome worker on loopback port \(port).")
+        }
+        guard let target = cdpClient.createTarget(url: "about:blank", port: activePort, timeoutSec: 3.0) else {
+            throw CUError(.actionFailed, "Failed to open scratch tab on isolated headless Chrome worker (port \(activePort)).")
+        }
+        defer {
+            cdpClient.disconnect(targetId: target.id)
+            _ = cdpClient.closeTarget(targetId: target.id, port: activePort, timeoutSec: 2.0)
+        }
+        // Enable passive Runtime/Network capture before navigating so XHR/fetch JSON APIs are captured.
+        _ = cdpClient.recentNetworkResponses(for: target)
+        _ = cdpClient.navigate(target: target, url: url, timeoutSec: 8.0)
+
+        let boundedMs = max(500, min(30_000, waitMs))
+        let deadline = Date().addingTimeInterval(Double(boundedMs) / 1000.0)
+        var finalURL = url
+        var finalTitle = ""
+        var sawReady = false
+        while Date() < deadline {
+            let chk = cdpClient.evaluate(target: target, expression: "JSON.stringify({ready:document.readyState,url:location.href,title:document.title,bodyLen:(document.body?.innerText||'').trim().length,links:document.querySelectorAll('a').length})", timeoutSec: 2.0)
+            if chk.ok, let str = chk.value as? String, let data = str.data(using: .utf8), let obj = JSONCodec.parseObject(data) {
+                finalURL = (obj["url"] as? String) ?? finalURL
+                finalTitle = (obj["title"] as? String) ?? finalTitle
+                let rdy = (obj["ready"] as? String) == "complete"
+                let isHTTP = finalURL.lowercased().hasPrefix("http://") || finalURL.lowercased().hasPrefix("https://")
+                let bodyLen = (obj["bodyLen"] as? NSNumber)?.intValue ?? 0
+                let links = (obj["links"] as? NSNumber)?.intValue ?? 0
+                if rdy && isHTTP {
+                    sawReady = true
+                    if bodyLen >= 200 || links >= 3 {
+                        break
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.06)
+        }
+        if sawReady {
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        _ = cdpClient.waitForNetworkIdle(target: target, idleMs: 300.0, timeoutMs: min(2500.0, Double(boundedMs)))
+        try enforceTabSafety(title: finalTitle, url: finalURL)
+
+        let expr = trimmedJS.isEmpty ? ChromeBridge.extractPageScript(clean: true) : ChromeBridge.evalWrapperJS(trimmedJS)
+        let evalRes = cdpClient.evaluate(target: target, expression: expr, timeoutSec: 6.0)
+        let transportMs = cdpClient.lastTransportMs
+        let backend = cdpClient.lastWSBackend
+        guard evalRes.ok else {
+            throw CUError(.actionFailed, "headless_scrape evaluation failed: \(evalRes.errorMessage ?? "unknown error")")
+        }
+        let parsedResult: Any = {
+            guard let s = evalRes.value as? String, let data = s.data(using: .utf8),
+                  let obj = JSONCodec.parseObject(data) else {
+                return evalRes.value ?? NSNull()
+            }
+            // Unwrap evalWrapperJS envelope ({ ok, dom_hash, result }) when running caller JS
+            if !trimmedJS.isEmpty, obj["dom_hash"] != nil, let inner = obj["result"] {
+                if let innerStr = inner as? String, let innerData = innerStr.data(using: .utf8),
+                   let innerObj = JSONCodec.parseObject(innerData) {
+                    return innerObj
+                }
+                return inner
+            }
+            return obj
+        }()
+        let netResps: [[String: Any]] = captureNetwork ? Array(cdpClient.recentNetworkResponses(for: target).suffix(40)) : []
+        return [
+            "ok": true,
+            "action": "headless_scrape",
+            "backend": backend,
+            "cdp_port": activePort,
+            "url": finalURL,
+            "title": finalTitle,
+            "result": parsedResult,
+            "network_responses": netResps,
+            "network_response_count": netResps.count,
+            "cdp_transport_ms": (transportMs * 1000.0).rounded() / 1000.0
         ]
     }
 

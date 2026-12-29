@@ -4361,6 +4361,50 @@ private func runCTandemFastTests() {
     let existsAfter = FileManager.default.fileExists(atPath: headless.profileDir)
     check(pathOK && existedBefore && !existsAfter,
           "ManagedHeadlessChrome isolates profile under /private/tmp/tandem-headless-* and cleans up on stop()")
+
+    // 5. extractPageScript(clean: true) strips Rufus/boilerplate and returns og_title/json_ld
+    let cleanExtract = ChromeBridge.extractPageScript(clean: true)
+    let rawExtract = ChromeBridge.extractPageScript(clean: false)
+    let hasCleanFeatures = cleanExtract.contains("CLEAN_MODE = true") &&
+        cleanExtract.contains("rufus") &&
+        cleanExtract.contains("og_title") &&
+        cleanExtract.contains("json_ld") &&
+        cleanExtract.contains("data-automation-id") &&
+        rawExtract.contains("CLEAN_MODE = false")
+    check(hasCleanFeatures,
+          "extractPageScript(clean:true) enables boilerplate/Rufus stripping and og_title/json_ld extraction")
+
+    // 6. direct_ae URL safety parity: blocked scheme -> .deniedApp, sensitive login -> .needsHuman
+    let blockedRes = ChromeBridge.validateTargetURL("chrome://settings/passwords")
+    let sensitiveRes = ChromeBridge.validateTargetURL("https://accounts.google.com/signin/v2/identifier")
+    let blockedCode: CUErrorCode? = { if case .failure(let e) = blockedRes { return e.code }; return nil }()
+    let sensitiveCode: CUErrorCode? = { if case .failure(let e) = sensitiveRes { return e.code }; return nil }()
+    check(blockedCode == .deniedApp && sensitiveCode == .needsHuman,
+          "ChromeBridge.validateTargetURL distinguishes .deniedApp vs .needsHuman for direct_ae parity")
+
+    // 7. ChromeBridge networkResponses & networkBody fail closed cleanly when CDP unreachable
+    let bridge = ChromeBridge()
+    let nrOut = bridge.networkResponses(port: 19298)
+    let nbOut = bridge.networkBody(requestId: "req-missing", port: 19298)
+    check((nrOut["cdp_required"] as? Bool) == true &&
+          (nbOut["ok"] as? Bool) == false &&
+          (nbOut["cdp_required"] as? Bool) == true,
+          "ChromeBridge networkResponses/networkBody fail closed cleanly when CDP unreachable")
+
+    // 8. MCP schema exposes new CDP/headless/clean properties while keeping v3.4 invariants
+    let defs = MCPServer.toolDefinitions(profile: .full)
+    let chrome = defs.first { ($0["name"] as? String) == "cu_chrome" }
+    let props = ((chrome?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let actions = ((props["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    check(actions.contains("network_responses") &&
+          actions.contains("network_body") &&
+          actions.contains("headless_scrape") &&
+          props["clean"] != nil &&
+          props["request_id"] != nil &&
+          props["cdp_port"] != nil &&
+          props["filter_url"] != nil &&
+          props["capture_network"] != nil,
+          "cu_chrome schema exposes network_responses, network_body, headless_scrape, and clean properties")
 }
 
 @main
