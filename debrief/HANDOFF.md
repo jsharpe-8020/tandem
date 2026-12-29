@@ -6,10 +6,10 @@ Updated 2026-12-29 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 
 | component | path | purpose |
 |---|---|---|
-| Core library & safety engine | `Sources/TandemCore/` (`TelemetryStore.swift` + 27 v3.3 modules) | Tandem v3.4.0: native PostHog telemetry (`tandem-event-v1`, hostname-only `domain`, `0o600`, `O_NOFOLLOW`, `in_script` + legacy overlap dedup, `gap_is_idle` finish-to-start gap, multi-release `session_summary`, `respectEnv`), native insights & RL hints, O(windows) direct `tab id` fast path, single-pass `type_index`/`click_index` (full 21-pattern Policy parity + `dialog_context`), `type_index` `fill_fields` nudge, atomic `fill_fields` batch (+ `expect`), `cu.chromeWait`/`cu.chromeFill` helpers, full `osa_exec` phase coverage, hardened `validateJavaScript`, `upload_file` candidate hints, `cu_wait` Chrome hint, full `audit.jsonl` `timing_ms` coverage |
+| Core library & safety engine | `Sources/TandemCore/` + `Sources/CTandemFast/` | Tandem v3.4.0: native C/C++ fast paths (`direct_ae` Mach-port Apple Events + `cdp_cpp` strict-loopback RFC 6455 POSIX `TCP_NODELAY` WebSocket CDP), `ManagedHeadlessChrome` isolated `--headless=new` worker, CDP network-body/AX/preload helpers, native PostHog telemetry (`tandem-event-v1`, hostname-only `domain`, `0o600`, `O_NOFOLLOW`), single-pass `type_index`/`click_index`, atomic `fill_fields`, `cu.chromeWait`/`cu.chromeFill` |
 | Entrypoint & CLI modes | `Sources/tandem/main.swift` | `--profile full\|minimal`, `--daemon [--node-port <p>]`, `--connect [--autostart]`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve <id>` |
 | PostHog analytics & dashboard | `scripts/tandem_hog.py` | Pure stdlib script installed to `~/.gemini/config/plugins/computer-use/bin/` and `~/.local/share/tandem/`; backfills transcripts with secret redaction, merges native telemetry by `(session_id, ts[:19], tool_action)` + `(tool_action, timing_ms)` window fingerprint, deduplicates nested `cu_script` calls, recomputes per-source `by_source` stats for `f-source`, writes `0o600` symlink-safe `backfill_transcripts.jsonl`, `rl_digest.json`, `rl_playbook.md`, and 5-tab Warm Paper `dashboard.html` |
-| Native unit test suite | `Sources/tandem-tests/main.swift` | 659 deterministic checks across v2.x–v3.4.0 including Step-2 review regressions and v3.4.1 telemetry/JS/helper fixes |
+| Native unit test suite | `Sources/tandem-tests/main.swift` | 663 deterministic checks across v2.x–v3.4.0 + `CTandemFast` (`direct_ae` fail-closed PID, `cdp_cpp` strict-loopback rejection, CDP helper fail-closed, `ManagedHeadlessChrome` cleanup) |
 | Benchmark harnesses | `benchmarks/bench_v3.mjs`, `benchmarks/run_benchmarks.mjs` | Schema, concurrent reads, daemon IPC, journal fold, OSA worker vs subprocess microbench + Calculator/TextEdit & 13 held-out fault traps |
 | Antigravity plugin & skill | `plugin/plugin.json`, `plugin/mcp_config.json.template`, `plugin/skills/computer-use/SKILL.md`, `scripts/install.sh` | Keeps `computer-use` slot and `cu_*` tools; installs `tandem` v3.4.0, `agy-cu -> tandem` symlink, and `tandem_hog.py` |
 
@@ -37,13 +37,15 @@ tandem --cli insights --since 7d           # Terminal PostHog KPIs, transitions 
 tandem --cli dashboard --sync --open       # Backfill transcripts + open Warm Paper dashboard.html
 ```
 
-Verification status (2026-12-29 PT, v3.4.1 telemetry & review fix sweep):
-- `make test`: `659/659 passed, 0 failed` (exit `0`).
-- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: `659/659 passed, 0 failed` (exit `0`).
+Verification status (2026-12-29 PT, `CTandemFast` `direct_ae` + `cdp_cpp` gauntlet):
+- `make test`: `663/663 passed, 0 failed` (exit `0`).
+- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: `663/663 passed, 0 failed` (exit `0`).
 - `make install`: installed `tandem` v3.4.0 + `agy-cu -> tandem` + `tandem_hog.py`; `tandem --cli doctor` (`overall_ready: true`, `ax_reach: "all"`).
-- `debrief/repros/v34-repro-source-filter-and-phases.py`: `DASH_FILTER_USES_COMBINED_COUNTS: False`, `FILL_FIELDS_IN_EXPECT_ALLOWLIST: True`, `OSA_EXEC_RECORD_COUNT_IN_SESSION: 1`, `AUDIT_TIMING_MS_COUNT_IN_SESSION: 19`.
-- `node benchmarks/bench_v3.mjs`: exit `0`; `16`/`4` tools (`85.6%` cut); `8/8` concurrent reads (`81.13 ms`); `daemon_ipc` `0.036 ms` p50; `journal_fold` `57.82 ms`; `chrome_tabs_osa` `inproc.ok: true` (`834.86 ms` vs `946.6 ms`, `1.13x`).
-- `tandem --cli dashboard --sync`: `3,172` de-duplicated calls (`342` native, `2,830` backfill, `354` nested `cu_script` excluded), `70` sessions, `96.1%` OK, `cu_script: 27` (0 backfill duplicates); privacy check passed (`0` raw URLs, `0` tokens); `visual-qa.mjs` `0 finding(s) across 1 page(s)`.
+- `node benchmarks/bench_v3.mjs`: exit `0`; `16`/`4` tools (`85.6%` cut); `8/8` concurrent reads (`98.41 ms`); `daemon_ipc` `0.022 ms` p50; `journal_fold` `28.16 ms`; `chrome_tabs_osa` `101.62 ms` inproc / `99.59 ms` subprocess (`direct_ae`, ~9.3x faster than prior `946.6 ms`).
+- Live signed-in Chrome (`round1_prime_direct_ae.mjs`, zero Chrome restart): `tabs` p50 **`100.05 ms`** (`direct_ae`) vs **`969.98 ms`** (`osa_worker`, **9.7x**); `eval` p50 **`32.07 ms`** / p90 `34.3 ms` (`direct_ae`) vs **`182.88 ms`** (`osa_worker`, **5.7x**); Prime Sports 16/16 detail pages resolved cleanly (`52.21 ms` p50 eval, `1229.28 ms` p50 nav).
+- Isolated `--headless=new` CDP (`round2_3_cdp_report.json`): local 150-card SPA replay `cdp_cpp` `eval` p50 **`0.186 ms`** (vs Node WS `0.211 ms`), `dom_snapshot` `0.199 ms` (`6,221 B`) vs `AXTree` `13.867 ms` (`646,865 B`); live Craigslist SF Bay (`433` links, `0` CAPTCHAs) `cdp_cpp` `eval` p50 **`0.151 ms`**, `dom_snapshot` `0.342 ms` (`5,025 B`) vs `AXTree` `74.546 ms` (`6,408,226 B`), captured `sapi.craigslist.org/web/v8/postings/search/full`.
+- `tandem --cli dashboard --sync`: `3,359` de-duplicated calls (`517` native, `2,842` backfill, `456` nested `cu_script` excluded), `78` sessions, `96.3%` OK, `osa_fallbacks: 0`; privacy check passed (`mode=0o600`, `0` raw URLs, `0` tokens); `visual-qa.mjs` `0 finding(s) across 1 page(s)`.
+- Previous commit `7dfe895` (`v3.4.1`): telemetry & review fixes (`659/659`).
 - Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261229-1117-23a9126.zip` (`1917 KB`, `76 files`, `HEAD 23a9126`, `--no-drive`).
 
 ## Known limits

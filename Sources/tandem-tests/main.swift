@@ -1,4 +1,5 @@
 @preconcurrency import TandemCore
+import CTandemFast
 import AppKit
 import CoreGraphics
 import Darwin
@@ -4301,6 +4302,67 @@ private func runV34TelemetryAndRLTests() async {
           "v3.4 MCP invariants: v3.4.0, 16/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
 }
 
+private func runCTandemFastTests() {
+    // 1. direct_ae fails closed on invalid PIDs
+    var aeOut: UnsafeMutablePointer<CChar>?
+    var aeStatus: Int32 = 0
+    let execRC0 = tandem_ae_chrome_exec_js(0, 1, 1, "1+1", 250, &aeOut, &aeStatus)
+    if let aeOut { tandem_fast_free(aeOut) }
+    aeOut = nil
+    let execRCneg = tandem_ae_chrome_exec_js(-1, 1, 1, "1+1", 250, &aeOut, &aeStatus)
+    if let aeOut { tandem_fast_free(aeOut) }
+    aeOut = nil
+    let listRC0 = tandem_ae_chrome_list_tabs(0, 250, &aeOut, &aeStatus)
+    if let aeOut { tandem_fast_free(aeOut) }
+    aeOut = nil
+    let listRCneg = tandem_ae_chrome_list_tabs(-1, 250, &aeOut, &aeStatus)
+    if let aeOut { tandem_fast_free(aeOut) }
+    check(execRC0 != 0 && execRCneg != 0 && listRC0 != 0 && listRCneg != 0,
+          "CTandemFast direct_ae fails closed on invalid PIDs (0, -1)")
+
+    // 2. cdp_cpp WebSocket strictly rejects non-loopback hosts and invalid ports with -2
+    var wsHandle: UnsafeMutableRawPointer?
+    var wsErr: UnsafeMutablePointer<CChar>?
+    let rcExample = tandem_cdp_ws_open("example.com", 9222, "/devtools/browser", 250, &wsHandle, &wsErr)
+    if let wsErr { tandem_fast_free(wsErr) }
+    wsErr = nil
+    let rcDNS = tandem_cdp_ws_open("8.8.8.8", 9222, "/devtools/browser", 250, &wsHandle, &wsErr)
+    if let wsErr { tandem_fast_free(wsErr) }
+    wsErr = nil
+    let rcPort0 = tandem_cdp_ws_open("127.0.0.1", 0, "/devtools/browser", 250, &wsHandle, &wsErr)
+    if let wsErr { tandem_fast_free(wsErr) }
+    wsErr = nil
+    let rcPortHigh = tandem_cdp_ws_open("127.0.0.1", 70000, "/devtools/browser", 250, &wsHandle, &wsErr)
+    if let wsErr { tandem_fast_free(wsErr) }
+    check(rcExample == -2 && rcDNS == -2 && rcPort0 == -2 && rcPortHigh == -2 && wsHandle == nil,
+          "CTandemFast cdp_cpp rejects non-loopback hosts and invalid ports with -2")
+
+    // 3. ChromeCDPClient new helpers fail closed cleanly on unreachable endpoint
+    let cdp = ChromeCDPClient()
+    let dummyTarget = ChromeCDPClient.TargetInfo(
+        id: "dead-target",
+        url: "http://127.0.0.1:1/dead",
+        title: "Dead",
+        wsURL: "ws://127.0.0.1:1/devtools/page/dead-target"
+    )
+    let netResps = cdp.recentNetworkResponses(for: dummyTarget, urlContains: "api")
+    let bodyRes = cdp.getResponseBody(target: dummyTarget, requestId: "req-1", timeoutSec: 0.3)
+    let axRes = cdp.getFullAXTree(target: dummyTarget, depth: 2, timeoutSec: 0.3)
+    let preloadRes = cdp.addScriptToEvaluateOnNewDocument(target: dummyTarget, source: "window.__test = 1;", timeoutSec: 0.3)
+    check(netResps.isEmpty && !bodyRes.ok && !axRes.ok && axRes.nodes.isEmpty && !preloadRes.ok,
+          "ChromeCDPClient network/AX/preload helpers fail closed cleanly on unreachable target")
+
+    // 4. ManagedHeadlessChrome uses isolated /private/tmp/tandem-headless-* profile and cleans up
+    let headless = ManagedHeadlessChrome(port: 19299)
+    let pathOK = headless.profileDir.hasPrefix("/private/tmp/tandem-headless-")
+    try? FileManager.default.createDirectory(atPath: headless.profileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let existedBefore = FileManager.default.fileExists(atPath: headless.profileDir)
+    headless.stop()
+    let existsAfter = FileManager.default.fileExists(atPath: headless.profileDir)
+    check(pathOK && existedBefore && !existsAfter,
+          "ManagedHeadlessChrome isolates profile under /private/tmp/tandem-headless-* and cleans up on stop()")
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -4332,6 +4394,7 @@ struct TandemTestsRunner {
             runV32OnlyTerpControlsTests()
             await runV33EcosystemControlsTests()
             await runV34TelemetryAndRLTests()
+            runCTandemFastTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")

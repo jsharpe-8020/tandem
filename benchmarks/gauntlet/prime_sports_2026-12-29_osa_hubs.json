@@ -1,0 +1,701 @@
+{
+  "results": {
+    "cfb": {
+      "count": 6,
+      "items": [
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVV6W29V",
+          "id": "B0HVV6W29V",
+          "text": "SMU vs. #15 UCLAUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HCL2T229",
+          "id": "B0HCL2T229",
+          "text": "Sacramento State vs. HawaiiREPLAYStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRDPN7KW",
+          "id": "B0HRDPN7KW",
+          "text": "Grambling State vs. SouthernREPLAYStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HGKSM9CM",
+          "id": "B0HGKSM9CM",
+          "text": "SMU vs. #6 Notre DameREPLAYStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HFDWKXCT",
+          "id": "B0HFDWKXCT",
+          "text": "Boston College vs. #11 Notre DameREPLAYStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HG731GJJ",
+          "id": "B0HG731GJJ",
+          "text": "#1 Miami (FL) vs. #11 Notre DameREPLAYStore Filled"
+        }
+      ],
+      "title": "Watch NCAA Division I on Prime Video"
+    },
+    "nba": {
+      "count": 24,
+      "items": [
+        {
+          "aria": "Mind the Game",
+          "href": "/gp/video/detail/B0FTSCYLJJ",
+          "id": "B0FTSCYLJJ",
+          "text": "Mind the GameSeason 3\u30fbMind the Game returns as LeBron & Steve Nash dive into plays, prep, and all the little things that make basketball great.PlayPlayInfoEntitledIncluded with PrimeTV-MA"
+        },
+        {
+          "aria": "Play",
+          "href": "/gp/video/detail/0Q2LMPAG8AX6JHLCM2JTLTYBQR",
+          "id": "0Q2LMPAG8AX6JHLCM2JTLTYBQR",
+          "text": "Mind the GameSeason 3\u30fbMind the Game returns as LeBron & Steve Nash dive into plays, prep, and all the little things that make basketball great.PlayPlayInfoEntitledIncluded with PrimeTV-MA"
+        },
+        {
+          "aria": "Nuggets vs. Timberwolves",
+          "href": "/gp/video/detail/B0HN4Y8LLX",
+          "id": "B0HN4Y8LLX",
+          "text": "Nuggets vs. TimberwolvesUPCOMINGThu, Dec 31 12:00 PM PSTNuggets visit Timberwolves on New Year\u2019s Eve, followed by Ravens at Bengals at 7pm ET on TNF.PlayPlayInfoEntitledIncluded with PrimeALL"
+        },
+        {
+          "aria": "Play",
+          "href": "/gp/video/detail/0GR5SN4W0EFLZCPXS8AIOQ83GB",
+          "id": "0GR5SN4W0EFLZCPXS8AIOQ83GB",
+          "text": "Nuggets vs. TimberwolvesUPCOMINGThu, Dec 31 12:00 PM PSTNuggets visit Timberwolves on New Year\u2019s Eve, followed by Ravens at Bengals at 7pm ET on TNF.PlayPlayInfoEntitledIncluded with PrimeALL"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVRGL1BX",
+          "id": "B0HVRGL1BX",
+          "text": "Timberwolves vs. RaptorsUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HR9LQBNP",
+          "id": "B0HR9LQBNP",
+          "text": "Celtics vs. LakersUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTPL19GY",
+          "id": "B0HTPL19GY",
+          "text": "Pelicans vs. SpursUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVPSJF19",
+          "id": "B0HVPSJF19",
+          "text": "Spurs vs. PelicansUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTRTRW54",
+          "id": "B0HTRTRW54",
+          "text": "Clippers vs. PacersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HGMJG4HL",
+          "id": "B0HGMJG4HL",
+          "text": "Bulls vs. HawksUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTB7NHPZ",
+          "id": "B0HTB7NHPZ",
+          "text": "Heat vs. MavericksUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTQSQBJ2",
+          "id": "B0HTQSQBJ2",
+          "text": "Magic vs. HornetsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTF66ZKQ",
+          "id": "B0HTF66ZKQ",
+          "text": "Bucks vs. ThunderUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT7L9W1Y",
+          "id": "B0HT7L9W1Y",
+          "text": "Spurs vs. GrizzliesUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRZXSJTP",
+          "id": "B0HRZXSJTP",
+          "text": "76ers vs. KingsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTJY63T6",
+          "id": "B0HTJY63T6",
+          "text": "Nets vs. Trail BlazersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTPKY963",
+          "id": "B0HTPKY963",
+          "text": "Rockets vs. LakersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HWF3VWH6",
+          "id": "B0HWF3VWH6",
+          "text": "Jessica Benson ShowUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HW62HFZD",
+          "id": "B0HW62HFZD",
+          "text": "Gary Parrish ShowUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTJGHL7H",
+          "id": "B0HTJGHL7H",
+          "text": "Chris Vernon ShowUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HMRT1PT3",
+          "id": "B0HMRT1PT3",
+          "text": "Pelicans vs. PistonsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B09QGT8P3L",
+          "id": "B09QGT8P3L",
+          "text": "Space JamDEALStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0G2RYFRX8",
+          "id": "B0G2RYFRX8",
+          "text": "Space Jam: A New LegacyDEALStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT2M25V8",
+          "id": "B0HT2M25V8",
+          "text": "Warriors vs. SunsREPLAYStore Filled"
+        }
+      ],
+      "title": "Watch NBA on Prime Video"
+    },
+    "nfl": {
+      "count": 17,
+      "items": [
+        {
+          "aria": "TNF Nightcap presented by Allstate - Week 16",
+          "href": "/gp/video/detail/0IB06D5XNGYBQT6MEF6A3TRRF3",
+          "id": "0IB06D5XNGYBQT6MEF6A3TRRF3",
+          "text": "TNF Nightcap presented by Allstate - Week 16Happy Holidays from the TNF Nightcap crew, who kept the party going well after the Texans comeback win. Tony was crowned the champion of \"Who Ya Got,\" and then they welcomed in"
+        },
+        {
+          "aria": "Ravens vs. Bengals",
+          "href": "/gp/video/detail/B0GYHYM912",
+          "id": "B0GYHYM912",
+          "text": "Ravens vs. BengalsUPCOMINGThu, Dec 31 4 PM PSTBengals host Ravens on New Year\u2019s Eve with AFC North division title on the line. Live coverage starts at 7:00pm ET. Catch the Fitz & Whit Podcast at 6:30pm ET.PlayPlayInfoEnt"
+        },
+        {
+          "aria": "Play",
+          "href": "/gp/video/detail/0N38QVQDOLEGBUKCEJPPO9IX6Y",
+          "id": "0N38QVQDOLEGBUKCEJPPO9IX6Y",
+          "text": "Ravens vs. BengalsUPCOMINGThu, Dec 31 4 PM PSTBengals host Ravens on New Year\u2019s Eve with AFC North division title on the line. Live coverage starts at 7:00pm ET. Catch the Fitz & Whit Podcast at 6:30pm ET.PlayPlayInfoEnt"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXD1R7D6",
+          "id": "B0HXD1R7D6",
+          "text": "The NFL TodayUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HWYVZ97K",
+          "id": "B0HWYVZ97K",
+          "text": "Seahawks vs. PanthersUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXFGLRY2",
+          "id": "B0HXFGLRY2",
+          "text": "NFL Today PostgameUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HGB2XRSC",
+          "id": "B0HGB2XRSC",
+          "text": "NFL FootballUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXFJBYZ7",
+          "id": "B0HXFJBYZ7",
+          "text": "Commanders vs. JaguarsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVKCJ9TS",
+          "id": "B0HVKCJ9TS",
+          "text": "Chiefs vs. ChargersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HX9CYL94",
+          "id": "B0HX9CYL94",
+          "text": "FOX NFL KickoffUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HL6M7PD6",
+          "id": "B0HL6M7PD6",
+          "text": "FOX NFL SundayUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HWZK1MJV",
+          "id": "B0HWZK1MJV",
+          "text": "Giants vs. CowboysUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVRDGXRL",
+          "id": "B0HVRDGXRL",
+          "text": "Lions vs. BearsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HX17G9NJ",
+          "id": "B0HX17G9NJ",
+          "text": "Broncos vs. PatriotsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0GSC6MGHH",
+          "id": "B0GSC6MGHH",
+          "text": "American Gladiators"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0D3Y1NWCG",
+          "id": "B0D3Y1NWCG",
+          "text": "Hot Wheels Monster Trucks: Camp Crush"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0H1M7M2PM",
+          "id": "B0H1M7M2PM",
+          "text": "Chiefs vs. RamsREPLAY"
+        }
+      ],
+      "title": "Watch NFL on Prime Video"
+    },
+    "nhl": {
+      "count": 16,
+      "items": [
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HMJWW9T1",
+          "id": "B0HMJWW9T1",
+          "text": "Flyers vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HJ47CZZN",
+          "id": "B0HJ47CZZN",
+          "text": "Kraken vs. CanucksUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HPBMRYTQ",
+          "id": "B0HPBMRYTQ",
+          "text": "Islanders vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HLD36T3W",
+          "id": "B0HLD36T3W",
+          "text": "Canucks vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTPY3FXK",
+          "id": "B0HTPY3FXK",
+          "text": "Lightning vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HFH2146J",
+          "id": "B0HFH2146J",
+          "text": "Kraken vs. AvalancheUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0H7SH26Q9",
+          "id": "B0H7SH26Q9",
+          "text": "Kraken vs. Golden KnightsUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HP9NTDB1",
+          "id": "B0HP9NTDB1",
+          "text": "Panthers vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HGRJRK7Q",
+          "id": "B0HGRJRK7Q",
+          "text": "Kraken vs. CanucksUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HPR53D8J",
+          "id": "B0HPR53D8J",
+          "text": "Sharks vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HLWMT6YG",
+          "id": "B0HLWMT6YG",
+          "text": "Blue Jackets vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HHW7X1C7",
+          "id": "B0HHW7X1C7",
+          "text": "Kraken vs. SabresUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HHJ8Q75W",
+          "id": "B0HHJ8Q75W",
+          "text": "Kraken vs. IslandersUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVY24NXC",
+          "id": "B0HVY24NXC",
+          "text": "Road To The NHL Winter Classic, Ep. 4UPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HWKDWDQ6",
+          "id": "B0HWKDWDQ6",
+          "text": "Avalanche vs. MammothUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HCTKDWSQ",
+          "id": "B0HCTKDWSQ",
+          "text": "Sabres vs. BruinsUPCOMINGStore Filled"
+        }
+      ],
+      "title": "Watch National Hockey League on Prime Video"
+    },
+    "sports_home": {
+      "count": 40,
+      "items": [
+        {
+          "aria": "Nuggets vs. Timberwolves",
+          "href": "/gp/video/detail/B0HN4Y8LLX",
+          "id": "B0HN4Y8LLX",
+          "text": "Nuggets vs. TimberwolvesUPCOMINGThu, Dec 31 12:00 PM PSTNuggets visit Timberwolves on New Year\u2019s Eve, followed by Ravens at Bengals at 7pm ET on TNF.More detailsAddEntitledIncluded with PrimeALL"
+        },
+        {
+          "aria": "Eli Manning Presents: The Undercovers",
+          "href": "/gp/video/detail/B0HKF4CJ8C",
+          "id": "B0HKF4CJ8C",
+          "text": "Eli Manning Presents: The UndercoversTrending#3 in comedy TV showsSeason 2\u30fbEli Manning sends sports stars undercover to prank fans and teammates.PlayEpisode 1 Watch nowAddInfoEntitledIncluded with PrimeTV-14"
+        },
+        {
+          "aria": "Episode 1 \nWatch now",
+          "href": "/gp/video/detail/0U5UP4VD6MJN3L6O1Z42BLBSK5",
+          "id": "0U5UP4VD6MJN3L6O1Z42BLBSK5",
+          "text": "Eli Manning Presents: The UndercoversTrending#3 in comedy TV showsSeason 2\u30fbEli Manning sends sports stars undercover to prank fans and teammates.PlayEpisode 1 Watch nowAddInfoEntitledIncluded with PrimeTV-14"
+        },
+        {
+          "aria": "Heat vs. Mavericks",
+          "href": "/gp/video/detail/B0HTB7NHPZ",
+          "id": "B0HTB7NHPZ",
+          "text": "Heat vs. MavericksUPCOMINGLive at 4 PM PSTWatch the Miami Heat vs. the Dallas Mavericks live from Dallas.Watch Live December 29 at 4:00 PM PSTStart your Peacock Premium Plus 7-day free trialAddInfoStore FilledFree trial "
+        },
+        {
+          "aria": "Ravens vs. Bengals",
+          "href": "/gp/video/detail/B0GYHYM912",
+          "id": "B0GYHYM912",
+          "text": "Ravens vs. BengalsUPCOMINGThu, Dec 31 4 PM PSTBengals host Ravens on New Year\u2019s Eve with AFC North division title on the line. Live coverage starts at 7:00pm ET. Catch the Fitz & Whit Podcast at 6:30pm ET.More detailsRem"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXRMMMKL",
+          "id": "B0HXRMMMKL",
+          "text": "Southampton vs. West Ham UnitedLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRKDLTRB",
+          "id": "B0HRKDLTRB",
+          "text": "AHA Hockey: Yale vs Sacred Heart - Men'sLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HQ3XNM1F",
+          "id": "B0HQ3XNM1F",
+          "text": "Middlesbrough vs. Bolton WanderersLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HPGTZ4F4",
+          "id": "B0HPGTZ4F4",
+          "text": "Maryland-Eastern Shore vs. TowsonLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HN4VCXVL",
+          "id": "B0HN4VCXVL",
+          "text": "Watford vs. WolvesLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HSWDXTJQ",
+          "id": "B0HSWDXTJQ",
+          "text": "Birmingham City vs. Cardiff CityLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRV273T7",
+          "id": "B0HRV273T7",
+          "text": "Burnley vs. Lincoln CityLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HFZ824DR",
+          "id": "B0HFZ824DR",
+          "text": "Swansea City vs. Queens Park RangersLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXMPRGLN",
+          "id": "B0HXMPRGLN",
+          "text": "Dec 29 - PTT Newport BeachLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HXLVR8T1",
+          "id": "B0HXLVR8T1",
+          "text": "Dec 29 - PTT Boca Raton WomenLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTG4CT2B",
+          "id": "B0HTG4CT2B",
+          "text": "Dec 29 - PTT WacoLIVE"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HW52KM9D",
+          "id": "B0HW52KM9D",
+          "text": "Molloy College vs. HofstraUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HMJWW9T1",
+          "id": "B0HMJWW9T1",
+          "text": "Flyers vs. KrakenUPCOMING"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTRTRW54",
+          "id": "B0HTRTRW54",
+          "text": "Clippers vs. PacersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HGMJG4HL",
+          "id": "B0HGMJG4HL",
+          "text": "Bulls vs. HawksUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTQSQBJ2",
+          "id": "B0HTQSQBJ2",
+          "text": "Magic vs. HornetsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTF66ZKQ",
+          "id": "B0HTF66ZKQ",
+          "text": "Bucks vs. ThunderUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT7L9W1Y",
+          "id": "B0HT7L9W1Y",
+          "text": "Spurs vs. GrizzliesUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRZXSJTP",
+          "id": "B0HRZXSJTP",
+          "text": "76ers vs. KingsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTJY63T6",
+          "id": "B0HTJY63T6",
+          "text": "Nets vs. Trail BlazersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HMRT1PT3",
+          "id": "B0HMRT1PT3",
+          "text": "Pelicans vs. PistonsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HSXX9VRK",
+          "id": "B0HSXX9VRK",
+          "text": "Wizards vs. RaptorsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTMJQBTS",
+          "id": "B0HTMJQBTS",
+          "text": "Celtics vs. BullsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HR9N6JCD",
+          "id": "B0HR9N6JCD",
+          "text": "76ers vs. SunsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT7497YD",
+          "id": "B0HT7497YD",
+          "text": "Rockets vs. WarriorsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HS65Q9QB",
+          "id": "B0HS65Q9QB",
+          "text": "Spurs vs. HornetsUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTFHBQ2F",
+          "id": "B0HTFHBQ2F",
+          "text": "USC vs. WisconsinLIVEStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HQWRBVMM",
+          "id": "B0HQWRBVMM",
+          "text": "Benfica vs. Sporting CPLIVEStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HS4QJP48",
+          "id": "B0HS4QJP48",
+          "text": "OKTAGON 100: Jotko vs. MuradovLIVEStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT4DL326",
+          "id": "B0HT4DL326",
+          "text": "Lincoln (CA) vs. San Jose StateUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT8NZ26M",
+          "id": "B0HT8NZ26M",
+          "text": "Fairleigh Dickinson vs. VillanovaUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HVZG1L25",
+          "id": "B0HVZG1L25",
+          "text": "Radford vs. MarylandUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HT4KBM6V",
+          "id": "B0HT4KBM6V",
+          "text": "Westminster (UT) vs. UNLVUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HRBB1SMD",
+          "id": "B0HRBB1SMD",
+          "text": "Delaware State vs. RutgersUPCOMINGStore Filled"
+        },
+        {
+          "aria": "",
+          "href": "/gp/video/detail/B0HTSNWRVY",
+          "id": "B0HTSNWRVY",
+          "text": "Cleveland Monsters vs. Charlotte CheckersUPCOMINGStore Filled"
+        }
+      ],
+      "title": "Prime Video: Watch sports \u2014 Stream live now"
+    },
+    "ufc": {
+      "count": 0,
+      "items": [],
+      "title": "Watch Ultimate Fighting Championship on Prime Video"
+    }
+  },
+  "timings": [
+    {
+      "evMs": 195,
+      "evOk": true,
+      "hub": "sports_home",
+      "navMs": 6658,
+      "navOk": true
+    },
+    {
+      "evMs": 188,
+      "evOk": true,
+      "hub": "nfl",
+      "navMs": 1874,
+      "navOk": true
+    },
+    {
+      "evMs": 196,
+      "evOk": true,
+      "hub": "nba",
+      "navMs": 1922,
+      "navOk": true
+    },
+    {
+      "evMs": 225,
+      "evOk": true,
+      "hub": "nhl",
+      "navMs": 2078,
+      "navOk": true
+    },
+    {
+      "evMs": 188,
+      "evOk": true,
+      "hub": "cfb",
+      "navMs": 1592,
+      "navOk": true
+    },
+    {
+      "evMs": 189,
+      "evOk": true,
+      "hub": "ufc",
+      "navMs": 1218,
+      "navOk": true
+    }
+  ]
+}

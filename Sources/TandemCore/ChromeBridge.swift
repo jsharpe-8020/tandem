@@ -1,5 +1,7 @@
+import AppKit
 import ApplicationServices
 import CryptoKit
+import CTandemFast
 import Darwin
 import Foundation
 import JavaScriptCore
@@ -75,7 +77,55 @@ public final class ChromeBridge {
     private let backendLock = NSLock()
     private var _lastAppleScriptBackend: String = "osa_worker"
     private var _osaExecAccumMs: Double = 0
+    private var tabWindowCache: [Int: Int] = [:]
+    private var cachedChromePid: (pid: pid_t, at: CFAbsoluteTime)?
     private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
+
+    public static var isDirectAEEnabled: Bool {
+        ProcessInfo.processInfo.environment["TANDEM_DIRECT_AE"] != "0"
+    }
+
+    private func resolveDirectChromePid() -> pid_t? {
+        guard Self.isDirectAEEnabled else { return nil }
+        let now = CFAbsoluteTimeGetCurrent()
+        backendLock.lock()
+        if let c = cachedChromePid, (now - c.at) < 5.0, kill(c.pid, 0) == 0 {
+            backendLock.unlock()
+            return c.pid
+        }
+        backendLock.unlock()
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first?.processIdentifier,
+              pid > 0 else { return nil }
+        backendLock.lock()
+        cachedChromePid = (pid, now)
+        backendLock.unlock()
+        return pid
+    }
+
+    public func cacheTabWindow(tabId: Int, chromeWindowId: Int) {
+        guard tabId > 0, chromeWindowId > 0 else { return }
+        backendLock.lock()
+        tabWindowCache[tabId] = chromeWindowId
+        backendLock.unlock()
+    }
+
+    private func cachedWindowId(forTabId tabId: Int) -> Int? {
+        backendLock.lock()
+        defer { backendLock.unlock() }
+        return tabWindowCache[tabId]
+    }
+
+    private func invalidateTabWindow(tabId: Int) {
+        backendLock.lock()
+        tabWindowCache.removeValue(forKey: tabId)
+        backendLock.unlock()
+    }
+
+    private static func isBlockedDirectAEURL(_ url: String) -> Bool {
+        let lower = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("about:") { return true }
+        return blockedURLSchemes.contains { lower.hasPrefix($0) }
+    }
 
     /// Thread-safe backend used by the most recent AppleScript execution (`"osa_worker"` or `"osascript"`).
     public var lastAppleScriptBackend: String {
@@ -672,84 +722,109 @@ public final class ChromeBridge {
     }
 
     public func tabs() throws -> [String: Any] {
+        var directRaw: String?
+        if let pid = resolveDirectChromePid() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var outPtr: UnsafeMutablePointer<CChar>?
+            var status: Int32 = 0
+            let rc = tandem_ae_chrome_list_tabs(pid, 4000, &outPtr, &status)
+            addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+            if rc == 0, let outPtr {
+                directRaw = String(cString: outPtr)
+                tandem_fast_free(outPtr)
+                setLastAppleScriptBackend("direct_ae")
+            } else if let outPtr {
+                tandem_fast_free(outPtr)
+            }
+        }
+
+        let parseAndBuild: (String, String) -> [String: Any] = { rawInput, backendLabel in
+            var tabItems: [[String: Any]] = []
+            var windowOrder: [Int] = []
+            var windowMeta: [Int: (windowIndex: Int, tabCount: Int, activeTabId: Int?, activeTabRestricted: Bool, bounds: GlobalRect?)] = [:]
+            let raw = rawInput.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            if !raw.isEmpty {
+                let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
+                for rec in records {
+                    let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 7, omittingEmptySubsequences: false).map(String.init)
+                    guard parts.count >= 8,
+                          let wIdx = ChromeBridge.parseAppleScriptInt(parts[0]),
+                          let tIdx = ChromeBridge.parseAppleScriptInt(parts[1]),
+                          let wId = ChromeBridge.parseAppleScriptInt(parts[3]),
+                          let tId = ChromeBridge.parseAppleScriptInt(parts[4]) else { continue }
+                    self.cacheTabWindow(tabId: tId, chromeWindowId: wId)
+                    let bounds = ChromeBridge.parseWindowBounds(parts[5])
+                    let url = parts[6]
+                    let cleanTitle = parts[7].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+                    let isActive = parts[2] == "true"
+                    let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
+                    tabItems.append([
+                        "window_index": wIdx,
+                        "tab_index": tIdx,
+                        "chrome_window_id": wId,
+                        "tab_id": tId,
+                        "active": isActive,
+                        "url": isRestricted ? "<RESTRICTED>" : url,
+                        "title": isRestricted ? "<REDACTED>" : cleanTitle,
+                        "restricted": isRestricted
+                    ])
+                    if var existing = windowMeta[wId] {
+                        existing.tabCount += 1
+                        if isActive {
+                            existing.activeTabId = tId
+                            existing.activeTabRestricted = isRestricted
+                        }
+                        if existing.bounds == nil { existing.bounds = bounds }
+                        windowMeta[wId] = existing
+                    } else {
+                        windowOrder.append(wId)
+                        windowMeta[wId] = (
+                            windowIndex: wIdx,
+                            tabCount: 1,
+                            activeTabId: isActive ? tId : nil,
+                            activeTabRestricted: isActive ? isRestricted : false,
+                            bounds: bounds
+                        )
+                    }
+                }
+            }
+            let windowItems: [[String: Any]] = windowOrder.compactMap { wId in
+                guard let meta = windowMeta[wId] else { return nil }
+                var entry: [String: Any] = [
+                    "window_index": meta.windowIndex,
+                    "chrome_window_id": wId,
+                    "tab_count": meta.tabCount,
+                    "active_tab_restricted": meta.activeTabRestricted
+                ]
+                if let activeId = meta.activeTabId {
+                    entry["active_tab_id"] = activeId
+                }
+                if let b = meta.bounds {
+                    entry["bounds"] = b.toArray()
+                }
+                return entry
+            }
+            return [
+                "ok": true,
+                "action": "tabs",
+                "backend": backendLabel,
+                "count": tabItems.count,
+                "tabs": tabItems,
+                "windows": windowItems
+            ]
+        }
+
+        if let directRaw {
+            return parseAndBuild(directRaw, "direct_ae")
+        }
+
         let script = ChromeBridge.tabsScript()
 
         var appleScriptErrStderr: String?
         do {
             let res = try runAppleScript(script, timeoutSec: 5.0)
             if res.exitCode == 0 {
-                var tabItems: [[String: Any]] = []
-                var windowOrder: [Int] = []
-                var windowMeta: [Int: (windowIndex: Int, tabCount: Int, activeTabId: Int?, activeTabRestricted: Bool, bounds: GlobalRect?)] = [:]
-                let raw = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-                if !raw.isEmpty {
-                    let records = raw.split(separator: Character(UnicodeScalar(30)), omittingEmptySubsequences: true)
-                    for rec in records {
-                        let parts = rec.split(separator: Character(UnicodeScalar(31)), maxSplits: 7, omittingEmptySubsequences: false).map(String.init)
-                        guard parts.count >= 8,
-                              let wIdx = ChromeBridge.parseAppleScriptInt(parts[0]),
-                              let tIdx = ChromeBridge.parseAppleScriptInt(parts[1]),
-                              let wId = ChromeBridge.parseAppleScriptInt(parts[3]),
-                              let tId = ChromeBridge.parseAppleScriptInt(parts[4]) else { continue }
-                        let bounds = ChromeBridge.parseWindowBounds(parts[5])
-                        let url = parts[6]
-                        let cleanTitle = parts[7].replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-                        let isActive = parts[2] == "true"
-                        let isRestricted = ChromeBridge.isRestrictedOrSensitiveTab(title: cleanTitle, url: url)
-                        tabItems.append([
-                            "window_index": wIdx,
-                            "tab_index": tIdx,
-                            "chrome_window_id": wId,
-                            "tab_id": tId,
-                            "active": isActive,
-                            "url": isRestricted ? "<RESTRICTED>" : url,
-                            "title": isRestricted ? "<REDACTED>" : cleanTitle,
-                            "restricted": isRestricted
-                        ])
-                        if var existing = windowMeta[wId] {
-                            existing.tabCount += 1
-                            if isActive {
-                                existing.activeTabId = tId
-                                existing.activeTabRestricted = isRestricted
-                            }
-                            if existing.bounds == nil { existing.bounds = bounds }
-                            windowMeta[wId] = existing
-                        } else {
-                            windowOrder.append(wId)
-                            windowMeta[wId] = (
-                                windowIndex: wIdx,
-                                tabCount: 1,
-                                activeTabId: isActive ? tId : nil,
-                                activeTabRestricted: isActive ? isRestricted : false,
-                                bounds: bounds
-                            )
-                        }
-                    }
-                }
-                let windowItems: [[String: Any]] = windowOrder.compactMap { wId in
-                    guard let meta = windowMeta[wId] else { return nil }
-                    var entry: [String: Any] = [
-                        "window_index": meta.windowIndex,
-                        "chrome_window_id": wId,
-                        "tab_count": meta.tabCount,
-                        "active_tab_restricted": meta.activeTabRestricted
-                    ]
-                    if let activeId = meta.activeTabId {
-                        entry["active_tab_id"] = activeId
-                    }
-                    if let b = meta.bounds {
-                        entry["bounds"] = b.toArray()
-                    }
-                    return entry
-                }
-                return [
-                    "ok": true,
-                    "action": "tabs",
-                    "backend": "apple_events",
-                    "count": tabItems.count,
-                    "tabs": tabItems,
-                    "windows": windowItems
-                ]
+                return parseAndBuild(res.stdout, "apple_events")
             }
             appleScriptErrStderr = res.stderr
         } catch {
@@ -1262,6 +1337,9 @@ public final class ChromeBridge {
         let resolvedWinId = parts.count > 4 ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
         let resolvedTabId = parts.count > 5 ? ChromeBridge.parseAppleScriptInt(parts[5]) : nil
         let createdWindow = parts.count > 6 ? (parts[6].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true") : false
+        if let rw = resolvedWinId, let rt = resolvedTabId {
+            cacheTabWindow(tabId: rt, chromeWindowId: rw)
+        }
 
         var readySatisfied = !waitReady
         if waitReady {
@@ -1344,6 +1422,9 @@ public final class ChromeBridge {
         var finalURL = parts.count > 3 ? parts[3] : url
         let resolvedWinId = parts.count > 4 ? ChromeBridge.parseAppleScriptInt(parts[4]) : nil
         let resolvedTabId = parts.count > 5 ? ChromeBridge.parseAppleScriptInt(parts[5]) : nil
+        if let rw = resolvedWinId, let rt = resolvedTabId {
+            cacheTabWindow(tabId: rt, chromeWindowId: rw)
+        }
 
         var readySatisfied = !waitReady
         if waitReady {
@@ -1518,18 +1599,69 @@ public final class ChromeBridge {
         let tId = tabId ?? 0
         let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let skipDelayStr = waitReady ? "1" : "0"
-        let res = try runAppleScript(ChromeBridge.navigateScript(), args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
-        if res.exitCode != 0 {
-            throw mapAppleScriptError(res.stderr)
+
+        var finalTitle = ""
+        var finalURL = url
+        var resolvedTabId: Int? = tabId
+        var resolvedWinId: Int? = nil
+        var preURL: String? = nil
+        var navigatedDirect = false
+
+        if tId > 0, let winId = cachedWindowId(forTabId: tId), let pid = resolveDirectChromePid() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var urlPtr: UnsafeMutablePointer<CChar>?
+            var titlePtr: UnsafeMutablePointer<CChar>?
+            var infoStatus: Int32 = 0
+            let infoRC = tandem_ae_chrome_get_tab_info(pid, Int64(winId), Int64(tId), 4000, &urlPtr, &titlePtr, &infoStatus)
+            let curURL = urlPtr.map { String(cString: $0) } ?? ""
+            let curTitle = titlePtr.map { String(cString: $0) } ?? ""
+            if let urlPtr { tandem_fast_free(urlPtr) }
+            if let titlePtr { tandem_fast_free(titlePtr) }
+            if infoRC == 0 {
+                if !expNeedle.isEmpty && !curURL.lowercased().contains(expNeedle.lowercased()) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(.outOfScope, "Resolved Chrome tab URL '\(curURL)' did not match expected_url_contains '\(expNeedle)'.")
+                }
+                var navStatus: Int32 = 0
+                let navRC = url.withCString { uPtr in
+                    tandem_ae_chrome_set_url(pid, Int64(winId), Int64(tId), uPtr, 5000, &navStatus)
+                }
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                if navRC == 0 {
+                    setLastAppleScriptBackend("direct_ae")
+                    preURL = curURL
+                    finalTitle = curTitle
+                    finalURL = url
+                    resolvedTabId = tId
+                    resolvedWinId = winId
+                    navigatedDirect = true
+                } else {
+                    invalidateTabWindow(tabId: tId)
+                }
+            } else {
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                invalidateTabWindow(tabId: tId)
+            }
         }
-        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
-            .split(separator: Character(UnicodeScalar(31)), maxSplits: 4, omittingEmptySubsequences: false)
-            .map(String.init)
-        var finalTitle = parts.count > 0 ? parts[0] : ""
-        var finalURL = parts.count > 1 ? parts[1] : url
-        let resolvedTabId = (parts.count > 2 ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil) ?? tabId
-        let resolvedWinId = parts.count > 3 ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
-        let preURL = parts.count > 4 ? parts[4] : nil
+
+        if !navigatedDirect {
+            let res = try runAppleScript(ChromeBridge.navigateScript(), args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
+            if res.exitCode != 0 {
+                throw mapAppleScriptError(res.stderr)
+            }
+            let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+                .split(separator: Character(UnicodeScalar(31)), maxSplits: 4, omittingEmptySubsequences: false)
+                .map(String.init)
+            finalTitle = parts.count > 0 ? parts[0] : ""
+            finalURL = parts.count > 1 ? parts[1] : url
+            resolvedTabId = (parts.count > 2 ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil) ?? tabId
+            resolvedWinId = parts.count > 3 ? ChromeBridge.parseAppleScriptInt(parts[3]) : nil
+            preURL = parts.count > 4 ? parts[4] : nil
+            if let rt = resolvedTabId, let rw = resolvedWinId {
+                cacheTabWindow(tabId: rt, chromeWindowId: rw)
+            }
+        }
 
         var readySatisfied = !waitReady
         if waitReady {
@@ -3769,6 +3901,47 @@ public final class ChromeBridge {
         let tIdx = max(0, tabIndex ?? 0)
         let tId = max(0, tabId ?? 0)
         let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Direct C Mach-port Apple Event fast path (~15-31ms vs ~240ms OSAKit) when tab_id + win_id are cached.
+        if tId > 0, let winId = cachedWindowId(forTabId: tId), let pid = resolveDirectChromePid() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var urlPtr: UnsafeMutablePointer<CChar>?
+            var status: Int32 = 0
+            let infoRC = tandem_ae_chrome_get_tab_info(pid, Int64(winId), Int64(tId), 4000, &urlPtr, nil, &status)
+            let url = urlPtr.map { String(cString: $0) } ?? ""
+            let title = ""
+            if let urlPtr { tandem_fast_free(urlPtr) }
+            if infoRC == 0 {
+                if !expNeedle.isEmpty && !url.lowercased().contains(expNeedle.lowercased()) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(expNeedle)'.")
+                }
+                if Self.isBlockedDirectAEURL(url) || ChromeBridge.isRestrictedOrSensitiveTab(title: "", url: url) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
+                }
+                var outPtr: UnsafeMutablePointer<CChar>?
+                var execStatus: Int32 = 0
+                let execRC = js.withCString { jsPtr in
+                    tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 5000, &outPtr, &execStatus)
+                }
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                if execRC == 0 {
+                    let payload = outPtr.map { String(cString: $0) } ?? ""
+                    if let outPtr { tandem_fast_free(outPtr) }
+                    setLastAppleScriptBackend("direct_ae")
+                    return (title, url, payload, winId, tId)
+                }
+                if let outPtr { tandem_fast_free(outPtr) }
+                invalidateTabWindow(tabId: tId)
+            } else {
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                invalidateTabWindow(tabId: tId)
+            }
+        }
+
         let res = try runAppleScript(
             ChromeBridge.atomicJSFileScript(),
             args: [tmpURL.path, String(wIdx), String(tIdx), String(tId), expNeedle],
@@ -3787,8 +3960,12 @@ public final class ChromeBridge {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
-        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
+        let resolvedWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
         let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil
+        if let rw = resolvedWinId, let rt = resolvedTabId {
+            cacheTabWindow(tabId: rt, chromeWindowId: rw)
+        }
+        let chromeWinId = resolvedWinId
         let url = isOK ? parts[3] : parts[1]
         let title = isOK ? parts[4] : parts[3]
         let payload = isOK ? parts[5] : parts[2]
@@ -4356,6 +4533,47 @@ public final class ChromeBridge {
         let tIdx = max(0, tabIndex ?? 0)
         let tId = max(0, tabId ?? 0)
         let expNeedle = expectedUrlContains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Direct C Mach-port Apple Event fast path (~15-31ms vs ~240ms OSAKit) when tab_id + win_id are cached.
+        if tId > 0, let winId = cachedWindowId(forTabId: tId), let pid = resolveDirectChromePid() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var urlPtr: UnsafeMutablePointer<CChar>?
+            var status: Int32 = 0
+            let infoRC = tandem_ae_chrome_get_tab_info(pid, Int64(winId), Int64(tId), 4000, &urlPtr, nil, &status)
+            let url = urlPtr.map { String(cString: $0) } ?? ""
+            let title = ""
+            if let urlPtr { tandem_fast_free(urlPtr) }
+            if infoRC == 0 {
+                if !expNeedle.isEmpty && !url.lowercased().contains(expNeedle.lowercased()) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(.outOfScope, "Resolved Chrome tab URL '\(url)' did not match expected_url_contains '\(expNeedle)'.")
+                }
+                if Self.isBlockedDirectAEURL(url) || ChromeBridge.isRestrictedOrSensitiveTab(title: "", url: url) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(.deniedApp, "Blocked restricted Chrome tab scheme before JS execution.")
+                }
+                var outPtr: UnsafeMutablePointer<CChar>?
+                var execStatus: Int32 = 0
+                let execRC = js.withCString { jsPtr in
+                    tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 5000, &outPtr, &execStatus)
+                }
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                if execRC == 0 {
+                    let payload = outPtr.map { String(cString: $0) } ?? ""
+                    if let outPtr { tandem_fast_free(outPtr) }
+                    setLastAppleScriptBackend("direct_ae")
+                    return (title, url, payload, winId, tId)
+                }
+                if let outPtr { tandem_fast_free(outPtr) }
+                invalidateTabWindow(tabId: tId)
+            } else {
+                addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                invalidateTabWindow(tabId: tId)
+            }
+        }
+
         let res = try runAppleScript(
             ChromeBridge.atomicJSScript(),
             args: [js, String(wIdx), String(tIdx), String(tId), expNeedle],
@@ -4374,8 +4592,12 @@ public final class ChromeBridge {
             throw CUError(.actionFailed, "Unexpected response format from Chrome Apple Event.")
         }
         let status = parts[0]
-        let chromeWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
+        let resolvedWinId = isOK ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
         let resolvedTabId = isOK ? ChromeBridge.parseAppleScriptInt(parts[2]) : nil
+        if let rw = resolvedWinId, let rt = resolvedTabId {
+            cacheTabWindow(tabId: rt, chromeWindowId: rw)
+        }
+        let chromeWinId = resolvedWinId
         let url = isOK ? parts[3] : parts[1]
         let title = isOK ? parts[4] : parts[3]
         let payload = isOK ? parts[5] : parts[2]

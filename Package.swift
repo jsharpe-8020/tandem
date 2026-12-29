@@ -15,7 +15,22 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CTandemFast",
+            publicHeadersPath: "include",
+            cSettings: [
+                .unsafeFlags(["-O3"])
+            ],
+            cxxSettings: [
+                .unsafeFlags(["-O3", "-std=c++17"])
+            ],
+            linkerSettings: [
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
+        .target(
             name: "TandemCore",
+            dependencies: ["CTandemFast"],
             swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -38,7 +53,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "tandem-tests",
-            dependencies: ["TandemCore"],
+            dependencies: ["TandemCore", "CTandemFast"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

@@ -1,4 +1,6 @@
+import CTandemFast
 import Foundation
+import Darwin
 
 /// Thread-safe bounded ring buffer capturing passive console/network errors from CDP.
 /// Enforces max entry count, string truncation, and strips all headers/cookies/tokens.
@@ -106,12 +108,21 @@ public final class ChromeCDPClient: @unchecked Sendable {
         public let url: String
         public let title: String
         public let wsURL: String
+
+        public init(id: String, url: String, title: String, wsURL: String) {
+            self.id = id
+            self.url = url
+            self.title = title
+            self.wsURL = wsURL
+        }
     }
 
     private final class Connection {
         let targetId: String
         let wsURL: URL
-        let task: URLSessionWebSocketTask
+        let task: URLSessionWebSocketTask?
+        let cppHandle: UnsafeMutableRawPointer?
+        let isCpp: Bool
         let lock = NSLock()
         var nextId: Int = 1
         var pending: [Int: (sem: DispatchSemaphore, response: [String: Any]?)] = [:]
@@ -119,14 +130,26 @@ public final class ChromeCDPClient: @unchecked Sendable {
         var domainsEnabled = false
         let consoleErrors = CDPErrorRingBuffer(capacity: 50, maxStringLength: 500)
         let networkErrors = CDPErrorRingBuffer(capacity: 50, maxStringLength: 500)
+        let networkResponses = CDPErrorRingBuffer(capacity: 64, maxStringLength: 500)
         let networkTracker = CDPNetworkTracker()
 
-        init(targetId: String, wsURL: URL, task: URLSessionWebSocketTask) {
+        init(targetId: String, wsURL: URL, task: URLSessionWebSocketTask?, cppHandle: UnsafeMutableRawPointer? = nil) {
             self.targetId = targetId
             self.wsURL = wsURL
             self.task = task
+            self.cppHandle = cppHandle
+            self.isCpp = (cppHandle != nil)
         }
     }
+
+    public var useFastCppWS: Bool = (ProcessInfo.processInfo.environment["TANDEM_CDP_WS"]?.lowercased() != "swift")
+    private var _lastTransportMs: Double = 0
+    private var _lastParseMs: Double = 0
+    private var _lastWSBackend: String = "cdp_cpp"
+
+    public var lastTransportMs: Double { poolLock.lock(); defer { poolLock.unlock() }; return _lastTransportMs }
+    public var lastParseMs: Double { poolLock.lock(); defer { poolLock.unlock() }; return _lastParseMs }
+    public var lastWSBackend: String { poolLock.lock(); defer { poolLock.unlock() }; return _lastWSBackend }
 
     public static var defaultPort: Int {
         if let raw = TandemEnv.get("TANDEM_CDP_PORT", legacy: "AGY_CU_CDP_PORT"),
@@ -413,6 +436,63 @@ public final class ChromeCDPClient: @unchecked Sendable {
         return conn.networkTracker.idleDurationMs() >= idleMs
     }
 
+    public func recentNetworkResponses(for target: TargetInfo, urlContains: String? = nil) -> [[String: Any]] {
+        guard let conn = getOrCreateConnection(target: target) else { return [] }
+        ensurePassiveDomains(conn)
+        let snap = conn.networkResponses.snapshot()
+        guard let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty else {
+            return snap
+        }
+        return snap.filter { (($0["url"] as? String) ?? "").lowercased().contains(needle) }
+    }
+
+    public func getResponseBody(target: TargetInfo, requestId: String, timeoutSec: Double = 5.0) -> (ok: Bool, body: String?, base64Encoded: Bool, errorMessage: String?) {
+        guard !requestId.isEmpty else { return (false, nil, false, "Empty requestId") }
+        guard let conn = getOrCreateConnection(target: target) else {
+            return (false, nil, false, "CDP WebSocket unavailable")
+        }
+        ensurePassiveDomains(conn)
+        guard let resp = send(conn, method: "Network.getResponseBody", params: ["requestId": requestId], timeoutSec: timeoutSec) else {
+            return (false, nil, false, "Network.getResponseBody timed out")
+        }
+        if let err = setRespError(resp) {
+            return (false, nil, false, err)
+        }
+        let res = resp["result"] as? [String: Any] ?? [:]
+        return (true, res["body"] as? String, (res["base64Encoded"] as? Bool) ?? false, nil)
+    }
+
+    public func getFullAXTree(target: TargetInfo, depth: Int? = nil, timeoutSec: Double = 5.0) -> (ok: Bool, nodes: [[String: Any]], errorMessage: String?) {
+        guard let conn = getOrCreateConnection(target: target) else {
+            return (false, [], "CDP WebSocket unavailable")
+        }
+        ensurePassiveDomains(conn)
+        var params: [String: Any] = [:]
+        if let depth, depth > 0 { params["depth"] = depth }
+        guard let resp = send(conn, method: "Accessibility.getFullAXTree", params: params, timeoutSec: timeoutSec) else {
+            return (false, [], "Accessibility.getFullAXTree timed out")
+        }
+        if let err = setRespError(resp) {
+            return (false, [], err)
+        }
+        let nodes = (resp["result"] as? [String: Any])?["nodes"] as? [[String: Any]] ?? []
+        return (true, nodes, nil)
+    }
+
+    public func addScriptToEvaluateOnNewDocument(target: TargetInfo, source: String, timeoutSec: Double = 5.0) -> (ok: Bool, identifier: String?, errorMessage: String?) {
+        guard let conn = getOrCreateConnection(target: target) else {
+            return (false, nil, "CDP WebSocket unavailable")
+        }
+        guard let resp = send(conn, method: "Page.addScriptToEvaluateOnNewDocument", params: ["source": source], timeoutSec: timeoutSec) else {
+            return (false, nil, "Page.addScriptToEvaluateOnNewDocument timed out")
+        }
+        if let err = setRespError(resp) {
+            return (false, nil, err)
+        }
+        let ident = (resp["result"] as? [String: Any])?["identifier"] as? String
+        return (true, ident, nil)
+    }
+
     public func disconnect(targetId: String) {
         poolLock.lock()
         let conn = connections.removeValue(forKey: targetId)
@@ -453,9 +533,34 @@ public final class ChromeCDPClient: @unchecked Sendable {
             }
             connections.removeValue(forKey: target.id)
         }
+        poolLock.unlock()
+        if useFastCppWS,
+           let host = wsURL.host,
+           let port = wsURL.port {
+            let path = wsURL.path.isEmpty ? "/" : wsURL.path + (wsURL.query.map { "?\($0)" } ?? "")
+            var handle: UnsafeMutableRawPointer?
+            var errPtr: UnsafeMutablePointer<CChar>?
+            let rc = host.withCString { hPtr in
+                path.withCString { pPtr in
+                    tandem_cdp_ws_open(hPtr, Int32(port), pPtr, 2500, &handle, &errPtr)
+                }
+            }
+            if let errPtr { tandem_fast_free(errPtr) }
+            if rc == 0, let handle {
+                let conn = Connection(targetId: target.id, wsURL: wsURL, task: nil, cppHandle: handle)
+                poolLock.lock()
+                connections[target.id] = conn
+                _lastWSBackend = "cdp_cpp"
+                poolLock.unlock()
+                startCppReceiveLoop(conn)
+                return conn
+            }
+        }
         let task = session.webSocketTask(with: wsURL)
-        let conn = Connection(targetId: target.id, wsURL: wsURL, task: task)
+        let conn = Connection(targetId: target.id, wsURL: wsURL, task: task, cppHandle: nil)
+        poolLock.lock()
         connections[target.id] = conn
+        _lastWSBackend = "cdp_swift"
         poolLock.unlock()
 
         task.resume()
@@ -497,13 +602,36 @@ public final class ChromeCDPClient: @unchecked Sendable {
             return nil
         }
 
-        conn.task.send(.string(text)) { [weak self] err in
-            if err != nil {
-                self?.closeConnection(conn)
+        let tSend = CFAbsoluteTimeGetCurrent()
+        if conn.isCpp, let handle = conn.cppHandle {
+            let rc = text.withCString { ptr in
+                tandem_cdp_ws_send_text(handle, ptr, text.utf8.count, Int32(max(100, timeoutSec * 1000.0)))
             }
+            if rc != 0 {
+                closeConnection(conn)
+                conn.lock.lock()
+                conn.pending.removeValue(forKey: reqId)
+                conn.lock.unlock()
+                return nil
+            }
+        } else if let task = conn.task {
+            task.send(.string(text)) { [weak self] err in
+                if err != nil {
+                    self?.closeConnection(conn)
+                }
+            }
+        } else {
+            conn.lock.lock()
+            conn.pending.removeValue(forKey: reqId)
+            conn.lock.unlock()
+            return nil
         }
 
         let waitResult = sem.wait(timeout: .now() + timeoutSec)
+        let totalMs = (CFAbsoluteTimeGetCurrent() - tSend) * 1000.0
+        poolLock.lock()
+        _lastTransportMs = totalMs
+        poolLock.unlock()
         conn.lock.lock()
         let entry = conn.pending.removeValue(forKey: reqId)
         conn.lock.unlock()
@@ -513,8 +641,65 @@ public final class ChromeCDPClient: @unchecked Sendable {
         return entry?.response
     }
 
+    private func startCppReceiveLoop(_ conn: Connection) {
+        let th = Thread { [weak self] in
+            guard let self, let handle = conn.cppHandle else { return }
+            while true {
+                conn.lock.lock()
+                let isClosed = conn.closed
+                conn.lock.unlock()
+                if isClosed { break }
+                var outPtr: UnsafeMutablePointer<CChar>?
+                var outLen: Int = 0
+                var didClose: Int32 = 0
+                let rc = tandem_cdp_ws_recv_text(handle, 500, &outPtr, &outLen, &didClose)
+                if rc == 1 {
+                    continue
+                }
+                if rc != 0 || didClose != 0 {
+                    if let outPtr { tandem_fast_free(outPtr) }
+                    self.closeConnection(conn)
+                    self.poolLock.lock()
+                    if self.connections[conn.targetId] === conn {
+                        self.connections.removeValue(forKey: conn.targetId)
+                    }
+                    self.poolLock.unlock()
+                    break
+                }
+                if let outPtr {
+                    let data = Data(bytes: outPtr, count: outLen)
+                    tandem_fast_free(outPtr)
+                    self.dispatchIncomingFrame(conn, data: data)
+                }
+            }
+        }
+        th.name = "com.8020lab.tandem.cdp-cpp-rx"
+        th.start()
+    }
+
+    private func dispatchIncomingFrame(_ conn: Connection, data: Data) {
+        let p0 = CFAbsoluteTimeGetCurrent()
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let parseMs = (CFAbsoluteTimeGetCurrent() - p0) * 1000.0
+        poolLock.lock()
+        _lastParseMs = parseMs
+        poolLock.unlock()
+        if let id = json["id"] as? Int {
+            conn.lock.lock()
+            if var pending = conn.pending[id] {
+                pending.response = json
+                conn.pending[id] = pending
+                pending.sem.signal()
+            }
+            conn.lock.unlock()
+        } else if let method = json["method"] as? String {
+            handleEvent(conn, method: method, params: json["params"] as? [String: Any] ?? [:])
+        }
+    }
+
     private func receiveLoop(_ conn: Connection) {
-        conn.task.receive { [weak self] result in
+        guard let task = conn.task else { return }
+        task.receive { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure:
@@ -531,18 +716,8 @@ public final class ChromeCDPClient: @unchecked Sendable {
                 case .data(let d): data = d
                 @unknown default: data = nil
                 }
-                if let data, let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    if let id = json["id"] as? Int {
-                        conn.lock.lock()
-                        if var pending = conn.pending[id] {
-                            pending.response = json
-                            conn.pending[id] = pending
-                            pending.sem.signal()
-                        }
-                        conn.lock.unlock()
-                    } else if let method = json["method"] as? String {
-                        self.handleEvent(conn, method: method, params: json["params"] as? [String: Any] ?? [:])
-                    }
+                if let data {
+                    self.dispatchIncomingFrame(conn, data: data)
                 }
                 conn.lock.lock()
                 let isClosed = conn.closed
@@ -630,8 +805,21 @@ public final class ChromeCDPClient: @unchecked Sendable {
         case "Network.responseReceived":
             let resp = params["response"] as? [String: Any] ?? [:]
             let status = resp["status"] as? Int ?? 0
-            guard status >= 400 else { return }
             let rawURL = resp["url"] as? String ?? ""
+            let reqId = params["requestId"] as? String ?? ""
+            let mime = resp["mimeType"] as? String ?? ""
+            if !reqId.isEmpty && status >= 200 && status < 400 {
+                let lowerMime = mime.lowercased()
+                if lowerMime.contains("json") || lowerMime.contains("html") || lowerMime.contains("text") {
+                    conn.networkResponses.append([
+                        "request_id": reqId,
+                        "status": status,
+                        "mime_type": mime,
+                        "url": Self.sanitizeNetworkURL(rawURL)
+                    ])
+                }
+            }
+            guard status >= 400 else { return }
             conn.networkErrors.append([
                 "kind": "http",
                 "status": status,
@@ -666,6 +854,101 @@ public final class ChromeCDPClient: @unchecked Sendable {
         for p in pending {
             p.sem.signal()
         }
-        conn.task.cancel(with: .normalClosure, reason: nil)
+        if let task = conn.task {
+            task.cancel(with: .normalClosure, reason: nil)
+        }
+        if let handle = conn.cppHandle {
+            tandem_cdp_ws_close(handle)
+        }
+    }
+}
+
+/// Manages an isolated zero-focus `--headless=new` Chrome worker process on a loopback CDP port.
+/// Never touches the user's running Google Chrome or macOS WindowServer focus.
+public final class ManagedHeadlessChrome: @unchecked Sendable {
+    public let port: Int
+    public let profileDir: String
+    private var process: Process?
+    private let lock = NSLock()
+
+    public init(port: Int = 9223, profileDir: String? = nil) {
+        self.port = port
+        self.profileDir = profileDir ?? ("/private/tmp/tandem-headless-\(getpid())-\(port)")
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func start(timeoutSec: Double = 8.0) -> Bool {
+        lock.lock()
+        if let p = process, p.isRunning {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+
+        let chromeBin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        guard FileManager.default.isExecutableFile(atPath: chromeBin) else { return false }
+        try? FileManager.default.createDirectory(
+            atPath: profileDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: chromeBin)
+        proc.arguments = [
+            "--headless=new",
+            "--remote-debugging-port=\(port)",
+            "--user-data-dir=\(profileDir)",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-extensions",
+            "--window-size=1440,900",
+            "about:blank"
+        ]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+        lock.lock()
+        process = proc
+        lock.unlock()
+
+        let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
+        let probe = ChromeCDPClient()
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if !proc.isRunning { return false }
+            if probe.listTargets(port: port, timeoutSec: 0.4) != nil {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+        stop()
+        return false
+    }
+
+    public func stop() {
+        lock.lock()
+        let proc = process
+        process = nil
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
+            let end = CFAbsoluteTimeGetCurrent() + 2.0
+            while proc.isRunning && CFAbsoluteTimeGetCurrent() < end {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+        }
+        try? FileManager.default.removeItem(atPath: profileDir)
     }
 }

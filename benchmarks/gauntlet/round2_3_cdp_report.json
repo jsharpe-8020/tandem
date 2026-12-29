@@ -1,0 +1,122 @@
+{
+  "replay": {
+    "cpp": {
+      "label": "replay_cpp",
+      "ws_open_ms": 0.494,
+      "preload_ok": true,
+      "eval_n": 50,
+      "eval_p50_ms": 0.186,
+      "eval_p90_ms": 0.261,
+      "eval_min_ms": 0.087,
+      "ax_n": 20,
+      "ax_p50_ms": 13.867,
+      "ax_p90_ms": 17.574,
+      "ax_bytes": 646865,
+      "dom_n": 20,
+      "dom_p50_ms": 0.199,
+      "dom_p90_ms": 0.273,
+      "dom_bytes": 6221
+    },
+    "network_get_response_body": {
+      "ok": true,
+      "bytes": 1308,
+      "ms": 0.696
+    },
+    "node_ws": {
+      "eval_n": 50,
+      "eval_p50_ms": 0.211,
+      "eval_p90_ms": 0.276,
+      "eval_min_ms": 0.173
+    }
+  },
+  "craigslist": {
+    "nav_wait_ms": 3499.1,
+    "url": "https://www.craigslist.org/search/area/sfbay?cat=cta&query=tacoma#search=2~gallery~0",
+    "title": "SF bay area cars & trucks for sale \"tacoma\" - craigslist",
+    "hasCaptcha": false,
+    "totalLinks": 433,
+    "count": 25,
+    "network_responses_captured": 24,
+    "json_responses": [
+      {
+        "status": 200,
+        "url": "https://sapi.craigslist.org/web/v8/postings/search/full"
+      },
+      {
+        "status": 200,
+        "url": "https://sapi.craigslist.org/web/v8/postings/search/full"
+      },
+      {
+        "status": 200,
+        "url": "https://www.craigslist.org/search/field/price"
+      },
+      {
+        "status": 200,
+        "url": "https://sapi.craigslist.org/web/v8/categories/counts-for-search-url"
+      },
+      {
+        "status": 200,
+        "url": "https://sapi.craigslist.org/web/v8/postings/search/batch"
+      }
+    ],
+    "sample": [
+      {
+        "text": "• • • • • • • • 2005 tacoma <1hr ago 278k mi Rohnert Park $1",
+        "href": "https://www.craigslist.org/view/d/rohnert-park-2005-tacoma/fhYAY2ioY2cWvbxwuPquCT"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • • • • • • 1991 TOYOTA PICKUP DELUXE 3.0L 4X4-5SPEED MANUAL- EXCELLENT CONDITION! 1h ago 152k mi san jo",
+        "href": "https://www.craigslist.org/view/d/san-jose-1991-toyota-pickup-deluxe-30l/buYZUqau5WgotS9SWNbgpe"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • • • • • • 2022 Toyota Tacoma TRD Sport 4x4 4dr Double Cab 5.0 ft SB 6A - We Finance !!! 2h ago 52k mi ",
+        "href": "https://www.craigslist.org/view/d/santa-clara-2022-toyota-tacoma-trd/8kDrUUaC6vo57kFiz8J3KY"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • 2014 Toyota Tacoma TRD OFF ROAD 4h ago 164k mi Campbell $16,000",
+        "href": "https://www.craigslist.org/view/d/campbell-2014-toyota-tacoma-trd-off-road/wE98S4CQWKVCwDuy17tUTe"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • 2019 Toyota Tacoma SR5 V6 4x4 4dr Double Cab 6.1 ft LB 4h ago 176k mi north bay / marin $22,022",
+        "href": "https://www.craigslist.org/view/d/santa-rosa-2019-toyota-tacoma-sr5-v6/t9BFVEvRd2qYsjHSVrBkjc"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • 2002 Toyota Tacoma PreRunner V6 2dr Xtracab 2WD SB 4h ago 46k mi north bay / marin $18,622",
+        "href": "https://www.craigslist.org/view/d/santa-rosa-2002-toyota-tacoma-prerunner/neiuKNbMwKCbzNKr2RJBiu"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • 2015 Toyota Tacoma Prerunner Trd Sport Package Low Miles 4h ago 76k mi Sacramento $23,000",
+        "href": "https://www.craigslist.org/view/d/sacramento-2015-toyota-tacoma-prerunner/doakJUS2soPVevYzQ1K2eL"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • • • • • 2015 Toyota Tacoma Base 7h ago 97k mi sunnyvale $18,999",
+        "href": "https://www.craigslist.org/view/d/sunnyvale-2015-toyota-tacoma-base/o5BMpbs9AuLRu37sa7kGqH"
+      },
+      {
+        "text": "• • • • • • • • • • • • • • • • • • • • • • • • 2025 Toyota Tacoma TRD Pro * Mud Bath 4x4 * $$$ Upgrades 6K Miles Mint !!! 12/28 6,500mi con",
+        "href": "https://www.craigslist.org/view/d/lafayette-2025-toyota-tacoma-trd-pro/2e5guWZvHFFTmxFb2jVQDM"
+      },
+      {
+        "text": "• • • • • • • • • • • • • 2017 Toyota Tacoma SR5 SR 5 SR-5 12/28 114k mi 190 WELBURN AVE GILROY, CA 95020 $25,788",
+        "href": "https://www.craigslist.org/view/d/gilroy-2017-toyota-tacoma-sr5-sr-sr/utR9JnTbPEzrt3ADmWoNGa"
+      }
+    ],
+    "cpp_bench": {
+      "label": "craigslist_cpp",
+      "ws_open_ms": 0.353,
+      "preload_ok": true,
+      "eval_n": 20,
+      "eval_p50_ms": 0.151,
+      "eval_p90_ms": 0.211,
+      "eval_min_ms": 0.121,
+      "ax_n": 20,
+      "ax_p50_ms": 74.546,
+      "ax_p90_ms": 76.71,
+      "ax_bytes": 6408226,
+      "dom_n": 20,
+      "dom_p50_ms": 0.342,
+      "dom_p90_ms": 0.353,
+      "dom_bytes": 5025
+    }
+  }
+}

@@ -4186,6 +4186,10 @@ public final class CUSession {
             try input.watchdog.checkForUserTakeover()
         }
 
+        if out["backend"] == nil {
+            out["backend"] = chromeBridge.lastAppleScriptBackend
+        }
+
         var chromeAuditExtra: [String: Any] = ["backend": chromeBridge.lastAppleScriptBackend]
         if let ms = timer?.snapshot()["total"] {
             chromeAuditExtra["timing_ms"] = (ms * 100.0).rounded() / 100.0
