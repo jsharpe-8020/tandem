@@ -324,13 +324,23 @@ public final class TelemetryStore: @unchecked Sendable {
         let parent = (path as NSString).deletingLastPathComponent
         guard !parent.isEmpty else { return false }
         if isSymlink(parent) { return false }
-        try? FileManager.default.createDirectory(
-            atPath: parent,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        if isSymlink(parent) { return false }
-        _ = Darwin.chmod(parent, 0o700)
+        let existed = FileManager.default.fileExists(atPath: parent)
+        if !existed {
+            try? FileManager.default.createDirectory(
+                atPath: parent,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            if isSymlink(parent) { return false }
+            _ = Darwin.chmod(parent, 0o700)
+        } else {
+            let stdParent = URL(fileURLWithPath: parent).standardizedFileURL.path
+            let stdDefaultRoot = URL(fileURLWithPath: defaultRootDir).standardizedFileURL.path
+            let stdDefaultTel = (stdDefaultRoot as NSString).appendingPathComponent("telemetry")
+            if stdParent == stdDefaultRoot || stdParent == stdDefaultTel {
+                _ = Darwin.chmod(parent, 0o700)
+            }
+        }
         return true
     }
 
@@ -473,9 +483,10 @@ public final class TelemetryStore: @unchecked Sendable {
                   let obj = JSONCodec.parseObject(data),
                   (obj["event"] as? String) == "tool_call",
                   let props = obj["properties"] as? [String: Any] else { continue }
-            if let cutoff, let tsStr = obj["ts"] as? String {
-                let dt = isoFrac.date(from: tsStr) ?? isoPlain.date(from: tsStr)
-                if let dt, dt < cutoff { continue }
+            if let cutoff {
+                guard let tsStr = obj["ts"] as? String,
+                      let dt = isoFrac.date(from: tsStr) ?? isoPlain.date(from: tsStr),
+                      dt >= cutoff else { continue }
             }
             let sid = (obj["session_id"] as? String) ?? "unknown"
             sessions.insert(sid)
@@ -483,8 +494,10 @@ public final class TelemetryStore: @unchecked Sendable {
             let tool = (props["tool"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? tool
             let ok = (props["ok"] as? Bool) ?? true
-            let timingMs = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
-            let queueMs = (props["queue_wait_ms"] as? NSNumber)?.doubleValue ?? 0
+            let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+            let timingMs = rawTiming.isFinite ? max(0, rawTiming) : 0
+            let rawQueue = (props["queue_wait_ms"] as? NSNumber)?.doubleValue ?? 0
+            let queueMs = rawQueue.isFinite ? max(0, rawQueue) : 0
             let respBytes = (props["response_bytes"] as? NSNumber)?.intValue ?? 0
             let backend = props["backend"] as? String
             let ec = props["error_code"] as? String

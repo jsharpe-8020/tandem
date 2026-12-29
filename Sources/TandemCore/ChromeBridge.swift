@@ -2483,8 +2483,9 @@ public final class ChromeBridge {
           }
           const allowDestructive = \(allowDestructive ? "true" : "false");
           if (!allowDestructive) {
-            const destructiveSuperset = /\\b(?:delete|remove|destroy|erase|wipe|drop|purge|reset|revoke|terminate|cancel|close\\s+account|uninstall|format|shutdown|shut\\s+down|restart|reboot|log\\s*out|sign\\s*out|submit|send|post|publish|reply|comment|confirm|approve|pay|purchase|buy|order|checkout|transfer|withdraw|wire|book|apply|deploy|merge|push|force|overwrite|replace|discard|ok|yes|continue|next|done|accept|agree)\\b/i;
-            if (destructiveSuperset.test(info.label || '')) {
+            const normLabel = String(info.label || '').replace(/[\\u2018\\u2019]/g, "'");
+            const destructiveSuperset = /\\b(?:delete|remove|destroy|erase|wipe|drop|purge|reset|revoke|terminate|cancel|close\\s+(?:(?:my|your|the)\\s+)?account|uninstall|format|shutdown|shut\\s+down|restart|reboot|log\\s*out|sign\\s*out|submit|send|post|repost|publish|reply|tweet|comment|confirm|approve|authorize|grant|sign|block|pay|purchase|buy|order|checkout|transfer|wire|withdraw|book|apply|deploy|merge|push|force|overwrite|replace|discard|empty\\s+trash|move\\s+to\\s+trash|trash|don'?t\\s+save|deactivate|unsubscribe|unfriend|go\\s+live|ok|okay|yes|continue|next|done|accept|agree|allow|always\\s+allow|proceed)\\b/i;
+            if (destructiveSuperset.test(normLabel)) {
               let dialogCtx = '';
               try {
                 const dlg = (typeof el.closest === 'function')
@@ -2768,6 +2769,9 @@ public final class ChromeBridge {
             if err == "DOM_HASH_MISMATCH" {
                 throw CUError(.stateMismatch, "Chrome DOM changed before click_index (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
             }
+            if err == "ELEMENT_DISABLED" {
+                throw CUError(.actionFailed, "Element at index \(index) is disabled or read-only.")
+            }
             throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
         }
         parsed["url"] = execResult.url
@@ -2877,6 +2881,9 @@ public final class ChromeBridge {
             }
             if err == "DOM_HASH_MISMATCH" {
                 throw CUError(.stateMismatch, "Chrome DOM changed before type_index (expected '\(parsed["expected_dom_hash"] ?? "")', actual '\(parsed["actual_dom_hash"] ?? "")').")
+            }
+            if err == "ELEMENT_DISABLED" {
+                throw CUError(.actionFailed, "Element at index \(index) is disabled or read-only.")
             }
             throw CUError(.staleRef, (parsed["message"] as? String) ?? "DOM index \(index) is out of range or stale; run dom_snapshot first.")
         }
@@ -3984,13 +3991,15 @@ public final class ChromeBridge {
               const addCand = (el) => {
                 if (!el || seen.has(el) || candidates.length >= 6) return;
                 const tag = (el.tagName || '').toLowerCase();
-                const txt = String(el.getAttribute('aria-label') || el.innerText || el.textContent || el.title || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+                const getAttr = (k) => (typeof el.getAttribute === 'function' ? el.getAttribute(k) : null);
+                const cssEsc = (v) => String(v || '').replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+                const txt = String(getAttr('aria-label') || el.innerText || el.textContent || el.title || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
                 if (tag === 'iframe' || matchRe.test(txt)) {
                   let hint = tag;
-                  if (el.id) hint = '#' + el.id;
-                  else if (el.getAttribute('data-testid')) hint = '[data-testid="' + el.getAttribute('data-testid') + '"]';
-                  else if (el.getAttribute('aria-label')) hint = tag + '[aria-label="' + el.getAttribute('aria-label').slice(0, 40) + '"]';
-                  else if (el.name) hint = tag + '[name="' + el.name + '"]';
+                  if (el.id) hint = '#' + cssEsc(el.id);
+                  else if (getAttr('data-testid')) hint = '[data-testid="' + cssEsc(getAttr('data-testid')) + '"]';
+                  else if (getAttr('aria-label')) hint = tag + '[aria-label="' + cssEsc(getAttr('aria-label').slice(0, 40)) + '"]';
+                  else if (el.name) hint = tag + '[name="' + cssEsc(el.name) + '"]';
                   candidates.push({ tag, text: txt, selector_hint: hint });
                   seen.add(el);
                 }

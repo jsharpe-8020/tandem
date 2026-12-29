@@ -4064,10 +4064,10 @@ public final class CUSession {
             let urlContains = args["url_contains"] as? String
             out = chromeBridge.networkErrors(urlContains: urlContains, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId)
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors.")
         }
 
-        if let expectSpec, ["navigate", "eval", "upload_file", "click_index", "type_index", "webmcp_call"].contains(action) {
+        if let expectSpec, ["navigate", "eval", "upload_file", "click_index", "type_index", "fill_fields", "webmcp_call"].contains(action) {
             do {
                 let evidence = try chromeBridge.verifyExpect(
                     expectSpec,

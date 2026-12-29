@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -100,8 +101,61 @@ def sanitize_domain(raw_url: str | None) -> str | None:
         return None
 
 
+SECRET_PATTERNS = [
+    re.compile(r"(?i)(token|api[_-]?key|secret|password|passwd|auth|cookie)=[^\s&\"']+"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"),
+]
+
+
+def redact_secret(raw: str | None) -> str | None:
+    if not raw:
+        return raw
+    out = str(raw)
+    for pat in SECRET_PATTERNS:
+        out = pat.sub("<REDACTED>", out)
+    return out
+
+
+def safe_write_text(path: Path, content: str, mode: int = 0o600) -> None:
+    """Atomically write `content` to `path` with `O_NOFOLLOW` and strict `0o600` mode."""
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite symlink: {path}")
+    parent = path.parent
+    if parent.is_symlink():
+        raise RuntimeError(f"Refusing to write inside symlinked directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".{path.name}.tmp.{os.getpid()}"
+    if tmp.is_symlink():
+        raise RuntimeError(f"Refusing symlinked temp path: {tmp}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Refusing non-regular temp file: {tmp}")
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if path.is_symlink():
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"Refusing to replace symlink: {path}")
+    os.replace(tmp, path)
+
+
 def classify_era(ts_str: str, version: str, source: str) -> str:
-    if source == "native_telemetry" or (version and version >= "3.4"):
+    if source == "native_telemetry":
+        return "v3.4+ (live)"
+    m = re.match(r"^(\d+)\.(\d+)", str(version or "").strip())
+    if m and (int(m.group(1)), int(m.group(2))) >= (3, 4):
         return "v3.4+ (live)"
     d = (ts_str or "")[:10]
     if d and d <= "2026-12-19":
@@ -112,8 +166,8 @@ def classify_era(ts_str: str, version: str, source: str) -> str:
 
 
 def parse_created_completed(content: str) -> float | None:
-    m1 = re.search(r"Created At:\s*([0-9T:\-+Z]+)", content)
-    m2 = re.search(r"Completed At:\s*([0-9T:\-+Z]+)", content)
+    m1 = re.search(r"Created At:\s*([0-9T:\-+.Z]+)", content)
+    m2 = re.search(r"Completed At:\s*([0-9T:\-+.Z]+)", content)
     if m1 and m2:
         t1, t2 = parse_ts(m1.group(1)), parse_ts(m2.group(1))
         if t1 and t2:
@@ -315,7 +369,7 @@ def sync_transcript_backfill() -> tuple[int, int]:
                     if action:
                         props["action"] = action
                     if err_code:
-                        props["error_code"] = err_code
+                        props["error_code"] = redact_secret(err_code)
                     if backend:
                         props["backend"] = backend
                     if domain:
@@ -349,18 +403,17 @@ def sync_transcript_backfill() -> tuple[int, int]:
             convos_with_cu += 1
             events.extend(convo_events)
 
-    tmp = BACKFILL_PATH.with_suffix(".jsonl.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, separators=(",", ":")) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, BACKFILL_PATH)
+    safe_write_text(
+        BACKFILL_PATH,
+        "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in events),
+        mode=0o600,
+    )
     return convos_with_cu, len(events)
 
 
 def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
     loaded: list[dict[str, Any]] = []
-    seen_native_keys: set[tuple[str, str]] = set()
+    seen_native_keys: set[tuple[str, str, str]] = set()
     now = datetime.now(timezone.utc)
 
     # Load native telemetry first so it takes precedence over transcript backfill.
@@ -379,10 +432,13 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
             ts_str = str(ev.get("ts") or "")
             if since_sec is not None:
                 dt = parse_ts(ts_str)
-                if dt and (now - dt).total_seconds() > since_sec:
+                if not dt or (now - dt).total_seconds() > since_sec:
                     continue
+            sid = str(ev.get("session_id") or "")
             ta = str(ev["properties"].get("tool_action") or "")
-            seen_native_keys.add((ts_str[:19], ta))
+            if ev["properties"].get("error_code"):
+                ev["properties"]["error_code"] = redact_secret(ev["properties"]["error_code"])
+            seen_native_keys.add((sid, ts_str[:19], ta))
             loaded.append(ev)
 
     if BACKFILL_PATH.is_file() and not BACKFILL_PATH.is_symlink():
@@ -400,11 +456,14 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
             ts_str = str(ev.get("ts") or "")
             if since_sec is not None:
                 dt = parse_ts(ts_str)
-                if dt and (now - dt).total_seconds() > since_sec:
+                if not dt or (now - dt).total_seconds() > since_sec:
                     continue
+            sid = str(ev.get("session_id") or "")
             ta = str(ev["properties"].get("tool_action") or "")
-            if (ts_str[:19], ta) in seen_native_keys:
+            if (sid, ts_str[:19], ta) in seen_native_keys:
                 continue
+            if ev["properties"].get("error_code"):
+                ev["properties"]["error_code"] = redact_secret(ev["properties"]["error_code"])
             loaded.append(ev)
 
     loaded.sort(key=lambda e: str(e.get("ts") or ""))
@@ -794,7 +853,7 @@ def write_playbook(digest: dict[str, Any]) -> None:
         "- On `upload_file` `NO_FILE_INPUT`, inspect returned `candidates` (`trigger_selector` / `drop_selector`).",
         "",
     ])
-    PLAYBOOK_PATH.write_text("\n".join(lines), encoding="utf-8")
+    safe_write_text(PLAYBOOK_PATH, "\n".join(lines), mode=0o600)
 
 
 DASHBOARD_HTML_TEMPLATE = r"""<!doctype html>
@@ -1270,7 +1329,7 @@ renderBacklog();
 def render_dashboard(digest: dict[str, Any]) -> None:
     safe_json = json.dumps(digest, separators=(",", ":")).replace("</", "<\\/")
     html = DASHBOARD_HTML_TEMPLATE.replace("__DIGEST_JSON__", safe_json)
-    DASHBOARD_PATH.write_text(html, encoding="utf-8")
+    safe_write_text(DASHBOARD_PATH, html, mode=0o600)
 
 
 def main() -> int:
@@ -1282,19 +1341,26 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", default=False, help="Print digest JSON to stdout")
     args = ap.parse_args()
 
+    since_sec: float | None = None
+    if args.since is not None:
+        since_sec = parse_since_seconds(args.since)
+        if since_sec is None:
+            print(f"Invalid --since duration '{args.since}'. Expected e.g. 90m, 24h, 7d, 30d.", file=sys.stderr)
+            return 2
+
     ensure_dirs()
     do_sync = not args.no_sync and (args.sync or not BACKFILL_PATH.exists())
     convos, backfilled = (0, 0)
     if do_sync:
         convos, backfilled = sync_transcript_backfill()
 
-    since_sec = parse_since_seconds(args.since)
     events = load_events(since_sec=since_sec)
     digest = analyze_events(events)
 
-    DIGEST_PATH.write_text(json.dumps(digest, indent=2) + "\n", encoding="utf-8")
-    write_playbook(digest)
-    render_dashboard(digest)
+    if since_sec is None:
+        safe_write_text(DIGEST_PATH, json.dumps(digest, indent=2) + "\n", mode=0o600)
+        write_playbook(digest)
+        render_dashboard(digest)
 
     if args.json:
         print(json.dumps(digest, indent=2))

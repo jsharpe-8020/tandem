@@ -4015,6 +4015,30 @@ private func runV34TelemetryAndRLTests() async {
     check(isolatedSession.telemetry.storePath == nil,
           "v3.4 CUSession(startEventTap: false) disables telemetry disk writes by default")
 
+    // Review #3 & #8: TelemetryStore preserves pre-existing parent dir perms, clamps negative timing_ms, skips unparseable ts under sinceSeconds
+    let sharedDir = (tmpDir as NSString).appendingPathComponent("shared0755")
+    try? fm.createDirectory(atPath: sharedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+    _ = Darwin.chmod(sharedDir, 0o755)
+    let sharedEvPath = (sharedDir as NSString).appendingPathComponent("ev.jsonl")
+    let sharedStore = TelemetryStore(storePath: sharedEvPath, sessionId: "shared")
+    sharedStore.recordToolCall(tool: "cu_status", ok: true, timingMs: 12)
+    sharedStore.flush(timeoutSec: 1.0)
+    let sharedMode = (((try? fm.attributesOfItem(atPath: sharedDir)[.posixPermissions]) as? Int) ?? 0) & 0o777
+    check(sharedMode == 0o755, "v3.4 review #3: TelemetryStore preserves pre-existing parent dir mode 0o755 (got \(String(sharedMode, radix: 8)))")
+
+    let edgePath = (tmpDir as NSString).appendingPathComponent("edge.jsonl")
+    let edgeLines = [
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"session_id\":\"e1\",\"properties\":{\"tool\":\"cu_status\",\"tool_action\":\"cu_status\",\"ok\":true,\"timing_ms\":-500}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"session_id\":\"e2\",\"ts\":\"2026-12-29T19:00:00Z\",\"properties\":{\"tool\":\"cu_status\",\"tool_action\":\"cu_status\",\"ok\":true,\"timing_ms\":10}}"
+    ].joined(separator: "\n") + "\n"
+    try? edgeLines.write(toFile: edgePath, atomically: true, encoding: .utf8)
+    let edgeAll = TelemetryStore.computeInsights(fromPath: edgePath)
+    let edgeSince = TelemetryStore.computeInsights(fromPath: edgePath, sinceSeconds: 1.0)
+    let edgeExec = ((edgeAll["kpis"] as? [String: Any])?["total_exec_s"] as? Double) ?? -1
+    let edgeSinceCalls = ((edgeSince["kpis"] as? [String: Any])?["total_calls"] as? Int) ?? -1
+    check(edgeExec >= 0 && edgeSinceCalls == 0,
+          "v3.4 review #8: computeInsights clamps negative timing_ms and skips missing ts under sinceSeconds")
+
     // 2. RL-1: Direct tab id fast path + osacompile syntax verification
     let scriptsToCompile: [(String, String)] = [
         ("atomicJSScript", ChromeBridge.atomicJSScript()),
@@ -4111,6 +4135,31 @@ private func runV34TelemetryAndRLTests() async {
         let delClicksAfter = ctx.evaluateScript("delBtn.clicked")?.toInt32() ?? 0
         check((dlgApprovedObj["ok"] as? Bool) == true && delClicksAfter == 1,
               "v3.4 RL-3 clickIndexScript executes click when allowDestructive:true")
+
+        // RL-3 review regression #1: all 21 Policy destructive/commit/generic-confirm labels pause before clicking
+        let bypassLabels: [(String, String?)] = [
+            ("Empty trash", nil), ("Move to Trash", nil), ("Don't save", nil), ("Don\u{2019}t save", nil),
+            ("Deactivate", nil), ("Unsubscribe", nil), ("Unfriend", nil), ("Go live", nil),
+            ("Close my account", nil), ("Close your account", nil), ("Close the account", nil),
+            ("Repost", nil), ("Tweet", nil), ("Authorize", nil), ("Grant access", nil),
+            ("Sign agreement", nil), ("Block user", nil),
+            ("Okay", "Permanently delete this project?"), ("Allow", "Allow access to your account?"),
+            ("Always allow", "Allow access to your account?"), ("Proceed", "This action cannot be undone.")
+        ]
+        var bypassFailures = 0
+        for (idxOff, pair) in bypassLabels.enumerated() {
+            let lblEsc = pair.0.replacingOccurrences(of: "'", with: "\\'")
+            let dlgArg = pair.1.map { "{ dialogText: '\($0)' }" } ?? "{}"
+            ctx.evaluateScript("window.__agyDomRefs.items.push(makeEl('button', '\(lblEsc)', \(dlgArg)));")
+            let arrIdx = 6 + idxOff
+            let out = ctx.evaluateScript(ChromeBridge.clickIndexScript(index: arrIdx, allowDestructive: false))?.toString() ?? "{}"
+            let obj = JSONCodec.parseObject(Data(out.utf8)) ?? [:]
+            let clicked = ctx.evaluateScript("window.__agyDomRefs.items[\(arrIdx)].clicked")?.toInt32() ?? 0
+            if (obj["error"] as? String) != "DESTRUCTIVE_CONFIRM_CHECK" || clicked != 0 {
+                bypassFailures += 1
+            }
+        }
+        check(bypassFailures == 0, "v3.4 review #1: clickIndexScript intercepts all 21 Policy destructive/commit/dialog labels (bypasses=\(bypassFailures))")
 
         // RL-4 atomic abort when batch contains a secret field (f1 must stay unchanged!)
         let secretBatchJS = ChromeBridge.fillFieldsScript(fields: [

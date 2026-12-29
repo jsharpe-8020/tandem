@@ -256,7 +256,11 @@ struct TandemEntrypoint {
                     if tok == "--json" {
                         asJSON = true
                     } else if tok == "--since", idx + 1 < args.count {
-                        sinceSec = TelemetryStore.parseSinceSeconds(args[idx + 1])
+                        guard let parsedSince = TelemetryStore.parseSinceSeconds(args[idx + 1]) else {
+                            writeStderr("Invalid --since duration '\(args[idx + 1])'. Expected e.g. 90m, 24h, 7d, 30d.")
+                            exit(2)
+                        }
+                        sinceSec = parsedSince
                         idx += 1
                     } else if tok == "--events", idx + 1 < args.count {
                         eventsPath = (args[idx + 1] as NSString).expandingTildeInPath
