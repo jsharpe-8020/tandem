@@ -43,7 +43,7 @@ Verification status (2026-12-29 PT, commit `5e85a1b`):
 - `node benchmarks/bench_v3.mjs`: exit `0`; `16`/`4` tools (`23,705 B` → `3,408 B`, `85.6%` cut); `8/8` concurrent reads in `47.18 ms`; `daemon_ipc` `0.034 ms` p50; `journal_fold` `28.49 ms`; `chrome_tabs_osa` `inproc.ok: true` (`482.78 ms` vs `545.86 ms`, `1.13x`).
 - Live v3.4.0 Chrome probe (`win_idx=3, tab_idx=2`, worst-case last tab): `cu_chrome.eval` p50 **`232.7 ms`** internal (`[266.6, 232.7, 231.3, 237.7, 214.4] ms`, `modal_check 2.7–5.0 ms`, `osa_fallbacks: 0`) vs historical `436 ms` p50 (**~47% faster**); `cu_release` `6.05 ms`.
 - `tandem --cli dashboard --sync`: `3,072` calls (`147` native, `2,925` backfill), `60` sessions; privacy check passed (`0` raw URLs, `0` tokens); `visual-qa.mjs` `0 finding(s) across 1 page(s)`.
-- Backup zip: pending Step 5 (recorded immediately after commit).
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261229-1117-23a9126.zip` (`1917 KB`, `76 files`, `HEAD 23a9126`, `--no-drive`).
 
 ## Known limits
 
