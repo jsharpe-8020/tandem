@@ -145,6 +145,7 @@ struct TandemEntrypoint {
             let withDaemon = subArgs.contains("--with-daemon")
             let purge = subArgs.contains("--purge")
             let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
+            let homeOverride = flagValue(subArgs, name: "--home")
             let repoRoot: String? = {
                 let cwd = FileManager.default.currentDirectoryPath
                 if FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) {
@@ -152,7 +153,9 @@ struct TandemEntrypoint {
                 }
                 return nil
             }()
-            let installer = TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd)
+            let installer = homeOverride.map {
+                TandemInstaller(homeDir: $0, repoRoot: repoRoot, launchdAllowed: !noLaunchd)
+            } ?? TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd)
             let report = isUninstall
                 ? installer.uninstall(purge: purge, dryRun: dryRun)
                 : installer.install(withDaemon: withDaemon, dryRun: dryRun)
@@ -374,9 +377,13 @@ struct TandemEntrypoint {
                 let asJSON = subArgs.contains("--json")
                 let withDaemon = subArgs.contains("--with-daemon")
                 let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
+                let homeOverride = flagValue(subArgs, name: "--home")
                 let cwd = FileManager.default.currentDirectoryPath
                 let repoRoot = FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) ? cwd : nil
-                let report = TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd).install(withDaemon: withDaemon, dryRun: dryRun)
+                let installer = homeOverride.map {
+                    TandemInstaller(homeDir: $0, repoRoot: repoRoot, launchdAllowed: !noLaunchd)
+                } ?? TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd)
+                let report = installer.install(withDaemon: withDaemon, dryRun: dryRun)
                 stdoutWriter.writeLine(asJSON ? JSONCodec.stringify(report.toDict(), pretty: true) : report.formatText())
                 exit(report.ok ? 0 : 1)
             case "uninstall":
@@ -385,7 +392,11 @@ struct TandemEntrypoint {
                 let asJSON = subArgs.contains("--json")
                 let purge = subArgs.contains("--purge")
                 let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
-                let report = TandemInstaller(launchdAllowed: !noLaunchd).uninstall(purge: purge, dryRun: dryRun)
+                let homeOverride = flagValue(subArgs, name: "--home")
+                let installer = homeOverride.map {
+                    TandemInstaller(homeDir: $0, launchdAllowed: !noLaunchd)
+                } ?? TandemInstaller(launchdAllowed: !noLaunchd)
+                let report = installer.uninstall(purge: purge, dryRun: dryRun)
                 stdoutWriter.writeLine(asJSON ? JSONCodec.stringify(report.toDict(), pretty: true) : report.formatText())
                 exit(report.ok ? 0 : 1)
             default:

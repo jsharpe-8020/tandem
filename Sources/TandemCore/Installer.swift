@@ -78,7 +78,7 @@ public final class TandemInstaller {
     private var fm: FileManager { FileManager.default }
 
     public init(
-        homeDir: String = NSHomeDirectory(),
+        homeDir: String = ProcessInfo.processInfo.environment["TANDEM_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(),
         executablePath: String = CommandLine.arguments[0],
         repoRoot: String? = nil,
         launchdAllowed: Bool = (ProcessInfo.processInfo.environment["NO_LAUNCHD"] == nil),
@@ -724,16 +724,101 @@ public final class TandemInstaller {
 
     // MARK: - Codex TOML Marker Block
 
+    private static func normalizeNewlines(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    private static func stripTOMLComment(_ line: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var out = ""
+        for ch in line {
+            if escaped {
+                out.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && inDouble {
+                out.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                out.append(ch)
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                out.append(ch)
+                continue
+            }
+            if ch == "#" && !inSingle && !inDouble {
+                break
+            }
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// True if active (non-comment) TOML defines `[mcp_servers.computer-use]` (quoted or unquoted) or a dotted key.
+    public static func hasForeignCodexServer(_ text: String) -> Bool {
+        let normalized = normalizeNewlines(text)
+        let targetHeaders: Set<String> = [
+            "[mcp_servers.\(serverName)]",
+            "[mcp_servers.\"\(serverName)\"]",
+            "[mcp_servers.'\(serverName)']"
+        ]
+        let dottedPrefixes: [String] = [
+            "mcp_servers.\(serverName).",
+            "mcp_servers.\(serverName)=",
+            "mcp_servers.\(serverName) =",
+            "mcp_servers.\"\(serverName)\"",
+            "mcp_servers.'\(serverName)'"
+        ]
+        for rawLine in normalized.components(separatedBy: "\n") {
+            let trimmed = stripTOMLComment(rawLine).trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if targetHeaders.contains(trimmed) { return true }
+            for prefix in dottedPrefixes where trimmed.hasPrefix(prefix) {
+                return true
+            }
+            if trimmed.hasPrefix("[mcp_servers.\(serverName).")
+                || trimmed.hasPrefix("[mcp_servers.\"\(serverName)\".")
+                || trimmed.hasPrefix("[mcp_servers.'\(serverName)'.") {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func editCodexTOML(_ text: String, targetBin: String, on: Bool) -> String {
         func stripBlock(_ input: String, start: String, end: String) -> String {
             var lines = input.components(separatedBy: "\n")
-            while let sIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == start }),
-                  let eIdx = lines[sIdx...].firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == end }) {
-                lines.removeSubrange(sIdx...eIdx)
+            while let sIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == start }) {
+                if let eIdx = lines[sIdx...].firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == end }) {
+                    lines.removeSubrange(sIdx...eIdx)
+                } else {
+                    // Unclosed start marker: strip contiguous managed lines until blank line, unrelated [table], or EOF.
+                    var endIdx = sIdx
+                    var idx = sIdx + 1
+                    while idx < lines.count {
+                        let t = lines[idx].trimmingCharacters(in: .whitespaces)
+                        if t.isEmpty { break }
+                        if t.hasPrefix("[") && !t.hasPrefix("[mcp_servers.\(serverName)") && !t.hasPrefix("[mcp_servers.\(legacyServerName)") {
+                            break
+                        }
+                        endIdx = idx
+                        idx += 1
+                    }
+                    lines.removeSubrange(sIdx...endIdx)
+                }
             }
             return lines.joined(separator: "\n")
         }
-        var cleaned = stripBlock(text, start: legacyTomlStart, end: legacyTomlEnd)
+        let normalized = normalizeNewlines(text)
+        var cleaned = stripBlock(normalized, start: legacyTomlStart, end: legacyTomlEnd)
         cleaned = stripBlock(cleaned, start: tomlStart, end: tomlEnd)
         while cleaned.contains("\n\n\n") {
             cleaned = cleaned.replacingOccurrences(of: "\n\n\n", with: "\n\n")
@@ -763,9 +848,9 @@ public final class TandemInstaller {
         if !on && !existing.contains(Self.tomlStart) && !existing.contains(Self.legacyTomlStart) {
             return ["agent": "codex", "status": "absent", "detail": cfgPath]
         }
-        // Refuse foreign unmanaged [mcp_servers.computer-use] table outside our markers.
+        // Refuse foreign unmanaged [mcp_servers.computer-use] table or dotted key outside our markers (ignoring comments).
         let outsideMarkers = Self.editCodexTOML(existing, targetBin: targetBin, on: false)
-        if outsideMarkers.contains("[mcp_servers.\(Self.serverName)]") {
+        if Self.hasForeignCodexServer(outsideMarkers) {
             return ["agent": "codex", "status": "refused_foreign", "detail": "\(cfgPath) has an unmanaged [mcp_servers.\(Self.serverName)] block"]
         }
         let updated = Self.editCodexTOML(existing, targetBin: targetBin, on: on)
@@ -791,7 +876,8 @@ public final class TandemInstaller {
     }
 
     public static func editHermesYAML(_ text: String, targetBin: String, on: Bool) -> Result<String, YAMLEditError> {
-        let lines = text.isEmpty ? [] : text.components(separatedBy: "\n")
+        let normalized = normalizeNewlines(text)
+        let lines = normalized.isEmpty ? [] : normalized.components(separatedBy: "\n")
         let keyIndices = lines.indices.filter { lines[$0].hasPrefix("mcp_servers:") }
         if keyIndices.count > 1 {
             return .failure(YAMLEditError("multiple top-level mcp_servers keys"))
@@ -807,8 +893,8 @@ public final class TandemInstaller {
         let escapedCmd = targetBin.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 
         guard let keyIdx = keyIndices.first else {
-            guard on else { return .success(text) }
-            let trimmed = text.trimmingCharacters(in: .newlines)
+            guard on else { return .success(normalized) }
+            let trimmed = normalized.trimmingCharacters(in: .newlines)
             let block = "mcp_servers:\n  \(serverName):\n    command: \"\(escapedCmd)\"\n    args: []\n"
             return .success(trimmed.isEmpty ? block : trimmed + "\n\n" + block)
         }
@@ -824,35 +910,62 @@ public final class TandemInstaller {
         let indentStr = String(repeating: " ", count: indent)
         let innerStr = String(repeating: " ", count: indent * 2)
 
-        func span(for name: String) -> Range<Int>? {
-            let head = "\(indentStr)\(name):"
-            guard let start = (keyIdx + 1..<contentEnd).first(where: { lines[$0].hasPrefix(head) && !isContent(String(lines[$0].dropFirst(head.count))) }) else {
+        func keyMatch(_ line: String, name: String) -> String? {
+            for candidate in ["\(indentStr)\(name):", "\(indentStr)\"\(name)\":", "\(indentStr)'\(name)':"] {
+                if line.hasPrefix(candidate) {
+                    return String(line.dropFirst(candidate.count))
+                }
+            }
+            return nil
+        }
+
+        func span(for name: String, in arr: [String], endBound: Int) -> Range<Int>? {
+            let safeEnd = min(endBound, arr.count)
+            guard keyIdx + 1 < safeEnd else { return nil }
+            guard let start = (keyIdx + 1..<safeEnd).first(where: {
+                guard let rest = keyMatch(arr[$0], name: name) else { return false }
+                return !isContent(rest)
+            }) else {
                 return nil
             }
-            let next = (start + 1..<contentEnd).first(where: { isContent(lines[$0]) && indentOf(lines[$0]) <= indent }) ?? contentEnd
-            let last = (start..<next).reversed().first(where: { isContent(lines[$0]) }) ?? start
+            let next = (start + 1..<safeEnd).first(where: { isContent(arr[$0]) && indentOf(arr[$0]) <= indent }) ?? safeEnd
+            let last = (start..<next).reversed().first(where: { isContent(arr[$0]) }) ?? start
             return start..<(last + 1)
         }
 
-        // Check inline foreign entry (e.g., `  computer-use: {}`)
-        let head = "\(indentStr)\(serverName):"
-        if (keyIdx + 1..<contentEnd).contains(where: { lines[$0].hasPrefix(head) && isContent(String(lines[$0].dropFirst(head.count))) }) {
-            return .failure(YAMLEditError("inline \(serverName) entry"))
-        }
-
-        var out = lines
-        if let existingRange = span(for: serverName) {
-            let slice = out[existingRange]
-            let isOurs = slice.contains { l in
+        func sliceIsOurs(_ slice: ArraySlice<String>) -> Bool {
+            slice.contains { l in
                 let t = l.trimmingCharacters(in: .whitespaces)
                 guard t.hasPrefix("command:") else { return false }
                 let val = t.dropFirst("command:".count).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 return val == targetBin || val.contains("/computer-use/bin/tandem") || val.contains("/computer-use/bin/agy-cu")
             }
-            if !isOurs {
+        }
+
+        // Reject inline foreign entries (`computer-use: {}`, `"computer-use": {}`, `'computer-use': {}`).
+        if (keyIdx + 1..<contentEnd).contains(where: {
+            guard let rest = keyMatch(lines[$0], name: serverName) else { return false }
+            return isContent(rest)
+        }) {
+            return .failure(YAMLEditError("inline \(serverName) entry"))
+        }
+
+        var out = lines
+        var dynamicEnd = contentEnd
+
+        // Migrate/remove Tandem-owned legacy `agy-cu` entry while leaving any foreign `agy-cu` untouched.
+        if let legacyRange = span(for: legacyServerName, in: out, endBound: dynamicEnd),
+           sliceIsOurs(out[legacyRange]) {
+            out.removeSubrange(legacyRange)
+            dynamicEnd -= legacyRange.count
+        }
+
+        if let existingRange = span(for: serverName, in: out, endBound: dynamicEnd) {
+            if !sliceIsOurs(out[existingRange]) {
                 return .failure(YAMLEditError("foreign \(serverName) entry"))
             }
             out.removeSubrange(existingRange)
+            dynamicEnd -= existingRange.count
         }
 
         if on {
@@ -863,10 +976,21 @@ public final class TandemInstaller {
             ]
             let insertAt = min(keyIdx + 1, out.count)
             out.insert(contentsOf: entryLines, at: insertAt)
+        } else {
+            // If `mcp_servers:` now has zero remaining child entries, remove the bare header line so YAML is never `null`.
+            let newSectionEnd = (keyIdx + 1..<out.count).first(where: { isContent(out[$0]) && indentOf(out[$0]) == 0 && !out[$0].hasPrefix("-") }) ?? out.count
+            let hasRemaining = (keyIdx + 1..<newSectionEnd).contains(where: { isContent(out[$0]) })
+            if !hasRemaining {
+                out.remove(at: keyIdx)
+            }
         }
 
         var result = out.joined(separator: "\n")
-        if !result.isEmpty && !result.hasSuffix("\n") {
+        while result.contains("\n\n\n") {
+            result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        result = result.trimmingCharacters(in: .newlines)
+        if !result.isEmpty {
             result += "\n"
         }
         return .success(result)

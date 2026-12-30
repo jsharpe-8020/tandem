@@ -5174,6 +5174,71 @@ func runV35PondInsightsTests() throws {
         fp1.clientName == "local" && fp2.clientName == "local" && TandemSemver.isNewer("3.4.1+build", than: "3.4.0"),
         "v3.5 review #13: exact harness matching avoids substring false positives and semver strips +build"
     )
+
+    // #8: Codex TOML hardening (comments ignored, dotted foreign refused, CRLF idempotent, unclosed legacy stripped)
+    let codexCommented = "# Example: [mcp_servers.computer-use]\nmodel = \"o3\"\n"
+    let codexDottedForeign = "mcp_servers.computer-use.command = \"/usr/local/bin/other\"\n"
+    let codexCRLF = "# tandem:start\r\n[mcp_servers.computer-use]\r\ncommand = \"/bin/tandem\"\r\nargs = []\r\n# tandem:end\r\n"
+    let codexCRLFOut = TandemInstaller.editCodexTOML(codexCRLF, targetBin: "/bin/tandem", on: true)
+    let codexCRLTDup = codexCRLFOut.components(separatedBy: "[mcp_servers.computer-use]").count - 1
+    let codexUnclosed = "# agy-cu:start\n[mcp_servers.agy-cu]\ncommand = \"old\"\n\nmodel = \"o3\"\n"
+    let codexUnclosedOut = TandemInstaller.editCodexTOML(codexUnclosed, targetBin: "/bin/tandem", on: true)
+    check(
+        !TandemInstaller.hasForeignCodexServer(codexCommented)
+            && TandemInstaller.hasForeignCodexServer(codexDottedForeign)
+            && codexCRLTDup == 1
+            && !codexUnclosedOut.contains("# agy-cu:start")
+            && codexUnclosedOut.contains("model = \"o3\""),
+        "v3.5 review #8: editCodexTOML ignores comments, flags dotted foreign keys, handles CRLF & unclosed legacy markers"
+    )
+
+    // #9: Hermes YAML hardening (legacy agy-cu migrated, quoted foreign refused, bare header removed, CRLF ok)
+    let hermesLegacy = "mcp_servers:\n  agy-cu:\n    command: \"\(tmpBase)/.gemini/config/plugins/computer-use/bin/agy-cu\"\n    args: []\n"
+    let hermesLegacyOk: Bool = {
+        if case .success(let s) = TandemInstaller.editHermesYAML(hermesLegacy, targetBin: "\(tmpBase)/.gemini/config/plugins/computer-use/bin/tandem", on: true) {
+            return !s.contains("agy-cu:") && s.contains("computer-use:")
+        }
+        return false
+    }()
+    let hermesQuotedForeign = "mcp_servers:\n  \"computer-use\":\n    command: \"/usr/local/bin/other\"\n"
+    let hermesQuotedRefused: Bool = {
+        if case .failure = TandemInstaller.editHermesYAML(hermesQuotedForeign, targetBin: "/bin/tandem", on: true) { return true }
+        return false
+    }()
+    let hermesSole = "mcp_servers:\n  computer-use:\n    command: \"/usr/local/bin/tandem\"\n    args: []\n"
+    let hermesSoleOk: Bool = {
+        if case .success(let s) = TandemInstaller.editHermesYAML(hermesSole, targetBin: "/usr/local/bin/tandem", on: false) {
+            return s.isEmpty
+        }
+        return false
+    }()
+    let hermesCRLF = "mcp_servers:\r\n  other:\r\n    command: \"foo\"\r\n"
+    let hermesCRLFOk: Bool = {
+        if case .success(let s) = TandemInstaller.editHermesYAML(hermesCRLF, targetBin: "/bin/tandem", on: true) {
+            return s.contains("computer-use:") && s.contains("other:")
+        }
+        return false
+    }()
+    check(
+        hermesLegacyOk && hermesQuotedRefused && hermesSoleOk && hermesCRLFOk,
+        "v3.5 review #9: editHermesYAML migrates agy-cu, refuses quoted foreign, removes bare header, handles CRLF"
+    )
+
+    // #7b: net_seconds rounding matches rounded components (3.0 - 0.5 = 2.5, not 2.55 -> 2.6)
+    let tiePath = "\(tmpBase)/tie.jsonl"
+    let tTie0 = iso.string(from: now.addingTimeInterval(-5))
+    let tTie1 = iso.string(from: now.addingTimeInterval(-4.9))
+    let tieLines = [
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(tTie0)\",\"session_id\":\"t1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":50,\"response_bytes\":1,\"in_script\":true,\"gap_is_idle\":true}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(tTie1)\",\"session_id\":\"t1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_script\",\"tool_action\":\"cu_script\",\"ok\":true,\"timing_ms\":450,\"response_bytes\":1}}"
+    ]
+    try (tieLines.joined(separator: "\n") + "\n").write(toFile: tiePath, atomically: true, encoding: .utf8)
+    let tieNS = (TelemetryStore.computeNetSavings(fromPath: tiePath, now: now)["day"] as? [String: Any]) ?? [:]
+    let tieNet = (tieNS["net_seconds"] as? NSNumber)?.doubleValue ?? -1
+    check(
+        abs(tieNet - 2.5) < 0.001,
+        "v3.5 review #7b: net_seconds equals rounded components (got \(tieNet), want 2.5)"
+    )
 }
 
 @main

@@ -3,11 +3,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
-scratch = root / "scratch" / "repro07"
+_tmp_dir = tempfile.TemporaryDirectory(prefix="tdm-parity-")
+scratch = Path(_tmp_dir.name)
 bin_path = root / "scratch" / "build" / "debug" / "tandem"
 if not bin_path.exists():
     bin_path = root / ".build" / "release" / "tandem"

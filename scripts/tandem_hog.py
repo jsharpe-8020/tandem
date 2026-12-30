@@ -553,16 +553,20 @@ def compute_net_savings(
                     sec_saved += batch_share * batch_sec
                 if backend == "direct_ae":
                     sec_saved += direct_ae_sec
-        ts_i = int(round(tok_saved))
-        tp_i = int(round(tok_spent))
+        ts_i = int(math.floor(tok_saved + 0.5))
+        tp_i = int(math.floor(tok_spent + 0.5))
+        def _r1(x: float) -> float:
+            return math.copysign(math.floor(abs(x) * 10.0 + 0.5) / 10.0, x)
+        ss_r = _r1(sec_saved)
+        sp_r = _r1(sec_spent)
         out[name] = {
             "calls": calls,
             "tokens_saved": ts_i,
             "tokens_spent": tp_i,
             "net_tokens": ts_i - tp_i,
-            "seconds_saved": round(sec_saved, 1),
-            "seconds_spent": round(sec_spent, 1),
-            "net_seconds": round(sec_saved - sec_spent, 1),
+            "seconds_saved": ss_r,
+            "seconds_spent": sp_r,
+            "net_seconds": _r1(ss_r - sp_r),
         }
     return out
 

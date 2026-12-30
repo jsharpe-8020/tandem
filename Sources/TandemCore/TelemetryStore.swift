@@ -637,7 +637,7 @@ public final class TelemetryStore: @unchecked Sendable {
                 "net_tokens": tokSavedInt - tokSpentInt,
                 "seconds_saved": secSavedR,
                 "seconds_spent": secSpentR,
-                "net_seconds": ((secSaved - secSpent) * 10.0).rounded() / 10.0
+                "net_seconds": ((secSavedR - secSpentR) * 10.0).rounded() / 10.0
             ]
         }
         return out
