@@ -104,7 +104,18 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`tandem-tests`):** **652/652 native checks pass, 0 failed** (`make test`).
+- **Unit Test Suite (`tandem-tests`):** **727/727 native checks pass, 0 failed** (`make test`).
+
+### Structured Benchmark Ledger ([`benchmarks/ledger.json`](benchmarks/ledger.json))
+
+| Receipt | Delta | Methodology | Status |
+|---|---|---|---|
+| Signed-in Chrome tab list (`direct_ae`) | `969.98 ms → 100.05 ms` p50 (`9.7x`) | `n=5` vs `osa_worker` baseline | verified |
+| Signed-in Chrome JS eval (`direct_ae` v2) | `182.88 ms → 32.07 ms` p50 (`5.7x`) | `n=20` vs `osa_worker` baseline | verified |
+| Headless Chrome CDP eval (`cdp_cpp`) | `0.151 ms` p50 (`0.121 ms` min) | `n=20` live Craigslist (433 links) | verified |
+| Live-model D1 divergence (`cu_run`) | `3.33x` wall p50 · `-46.7%` out tokens | `n=6` (`6/6` vs `5/6`) | verified |
+| Held-out fault suite | `13/13` faults blocked | Locked SHA-256 spec | verified |
+| AppKit `NSButton` click | `137.92 ms` p50 (`N=200`) | Honest OS animation floor | OS floor |
 
 ### What's New in v3.4.0 (Local Telemetry, RL Playbook & Round-1 Chrome Speedups)
 

@@ -1,0 +1,111 @@
+{
+  "project": "tandem",
+  "version": "3.4.0",
+  "updated": "2026-12-30",
+  "machine": "Apple Silicon (arm64, macOS 27.2.0, 12 CPUs, Dell U4919DW 5120x1440, Swift 6.4.2 release)",
+  "note": "Paired before->after measurements and honest OS/hardware floors backed by raw JSON files in benchmarks/.",
+  "entries": [
+    {
+      "id": "chrome-tabs-direct-ae",
+      "category": "chrome_bridge",
+      "title": "Signed-in Chrome tab list via Mach-port Apple Events (direct_ae)",
+      "delta": "969.98 ms -> 100.05 ms p50 (9.7x / -89.7%)",
+      "methodology": "n=5 paired runs against osa_worker baseline (1,075.38 ms p90 -> 145.99 ms p90), Apple Silicon.",
+      "status": "verified",
+      "source": "benchmarks/gauntlet/round1_direct_ae.json",
+      "baseline": "benchmarks/gauntlet/round1_osa_worker.json",
+      "repro": "node benchmarks/gauntlet/round1_prime_direct_ae.mjs"
+    },
+    {
+      "id": "chrome-eval-direct-ae",
+      "category": "chrome_bridge",
+      "title": "Signed-in Chrome JS eval via Mach-port Apple Events (URL-only v2)",
+      "delta": "182.88 ms -> 32.07 ms p50 (5.7x / -82.5%)",
+      "methodology": "n=20 paired runs against osa_worker baseline (185.83 ms p90 -> 34.30 ms p90; min 29.91 ms).",
+      "status": "verified",
+      "source": "benchmarks/gauntlet/round1_direct_ae.json",
+      "baseline": "benchmarks/gauntlet/round1_osa_worker.json",
+      "repro": "node benchmarks/gauntlet/round1_prime_direct_ae.mjs"
+    },
+    {
+      "id": "cdp-cpp-replay",
+      "category": "headless_cdp",
+      "title": "Headless Chrome loopback C++17 TCP_NODELAY CDP eval (SPA replay)",
+      "delta": "0.186 ms p50 (0.261 ms p90, 0.087 ms min) vs 0.211 ms Node WS",
+      "methodology": "n=50 sequential evals over loopback WebSocket; ws_open 0.494 ms; lean DOM snapshot 0.199 ms p50 (6.2 KB).",
+      "status": "verified",
+      "source": "benchmarks/gauntlet/round2_3_cdp_report.json",
+      "repro": "node benchmarks/gauntlet/run_round2_3.mjs"
+    },
+    {
+      "id": "cdp-cpp-craigslist",
+      "category": "headless_cdp",
+      "title": "Headless Chrome live Craigslist eval & lean DOM snapshot (433 links)",
+      "delta": "0.151 ms eval p50 (1,211x vs AppleScript) · 0.342 ms DOM (5.0 KB)",
+      "methodology": "n=20 evals & snapshots on live page (0.211 ms p90, 0.121 ms min) vs Accessibility.getFullAXTree 74.55 ms (6.41 MB).",
+      "status": "verified",
+      "source": "benchmarks/gauntlet/round2_3_cdp_report.json",
+      "repro": "node benchmarks/gauntlet/run_round2_3.mjs"
+    },
+    {
+      "id": "live-d1-divergence",
+      "category": "agent_loop",
+      "title": "Unscripted live-model D1 divergence (50% mid-batch mutations)",
+      "delta": "16,039.5 ms -> 4,810.7 ms wall p50 (3.33x) · -46.7% output tokens",
+      "methodology": "n=6 live trials comparing v1 single-step (5/6 pass, 4.0 round-trips, 685 out tokens) vs v2 cu_run (6/6 pass, 1.5 round-trips, 365 out tokens).",
+      "status": "verified",
+      "source": "README.md",
+      "repro": "make bench"
+    },
+    {
+      "id": "heldout-faults",
+      "category": "safety",
+      "title": "Held-out adversarial safety & divergence fault suite",
+      "delta": "13/13 faults blocked (D1-D5, S1-S7)",
+      "methodology": "Locked spec SHA-256 79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8; secret fields, denied hosts, focus escape, clipboard restore, HID takeover.",
+      "status": "verified",
+      "source": "benchmarks/results.json",
+      "repro": "make bench-quick"
+    },
+    {
+      "id": "ax-snapshot-floor",
+      "category": "os_floor",
+      "title": "Direct AXUIElement tree snapshot",
+      "delta": "8.71 ms p50 (N=200) · 5.23 ms p50 (quick N=30)",
+      "methodology": "Native macOS accessibility IPC on Apple Silicon; full run p95 9.22 ms, p99 10.13 ms, mean 8.25 ms.",
+      "status": "os_floor",
+      "source": "benchmarks/results.json",
+      "repro": "make bench-quick"
+    },
+    {
+      "id": "hid-abort-floor",
+      "category": "os_floor",
+      "title": "Hardware HID human-takeover abort (CGEventTap callback to return)",
+      "delta": "19.64 ms p50 (N=50) · 17.74 ms p50 (quick N=15)",
+      "methodology": "Per-session 64-bit tagged synthetic events detect untagged mouse/keyboard/scroll takeover; quick run p95 20.63 ms.",
+      "status": "os_floor",
+      "source": "benchmarks/results.json",
+      "repro": "make bench-quick"
+    },
+    {
+      "id": "unit-test-suite",
+      "category": "verification",
+      "title": "Native Swift/C/C++ test suite (tandem-tests)",
+      "delta": "727/727 passed, 0 failed",
+      "methodology": "Release build via Swift CommandLineTools (make test); covers policy, TOML/YAML installer, direct_ae, cdp_cpp, ChromeBridge, and telemetry.",
+      "status": "verified",
+      "source": "Sources/tandem-tests/main.swift",
+      "repro": "make test"
+    },
+    {
+      "id": "nsbutton-click-floor",
+      "category": "os_floor",
+      "title": "Legacy AppKit NSButton highlight + performClick floor",
+      "delta": "137.92 ms p50 (N=200) · 131.02 ms p50 (quick N=30)",
+      "methodology": "Honest OS floor: AppKit button animation enforces ~131-138 ms per click; SwiftUI Calculator 9-op chain ran in 108.7 ms (quick) / 171 ms (full).",
+      "status": "os_floor",
+      "source": "benchmarks/results.json",
+      "repro": "make bench-quick"
+    }
+  ]
+}

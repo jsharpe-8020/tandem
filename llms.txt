@@ -24,14 +24,20 @@
 
 ## Benchmarks
 
+- Structured ledger: `benchmarks/ledger.json` (paired deltas, methodology, repro commands, and honest OS floors)
+- Signed-in Chrome tab list (`direct_ae`): `969.98 ms -> 100.05 ms` p50 (`9.7x`, `n=5`)
+- Signed-in Chrome JS eval (`direct_ae` v2): `182.88 ms -> 32.07 ms` p50 (`5.7x`, `n=20`)
+- Headless Chrome loopback CDP eval (`cdp_cpp`): `0.151 ms` p50 (`n=20`, live Craigslist 433 links)
 - AX tree snapshot: `8.71 ms` p50 (`N=200`)
 - Live unscripted D1 divergence: `3.33x` faster wall p50, `-46.7%` output tokens (`6/6` vs `5/6`)
 - Held-out safety faults: `13/13` passed
+- Unit test suite (`make test`): `727/727` passed, `0` failed
 - Energy & memory benchmark: `make bench-energy` (`benchmarks/bench_energy.py`)
 
 ## Links
 
 - [Repository](https://github.com/jsharpe-8020/tandem)
+- [Benchmark Ledger (JSON)](https://github.com/jsharpe-8020/tandem/blob/main/benchmarks/ledger.json)
 - [README](https://github.com/jsharpe-8020/tandem/blob/main/README.md)
 - [Auto-Routing Guide](https://github.com/jsharpe-8020/tandem/blob/main/docs/AUTO_ROUTING.md)
 - [Agent Plugin Manifest](https://github.com/jsharpe-8020/tandem/blob/main/plugin.json)
