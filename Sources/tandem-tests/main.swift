@@ -4568,6 +4568,129 @@ private func runCTandemFastTests() {
           "v3.4.2 CUSession emits cu_script hint after 3 consecutive evals, skips inScript, resets on navigate, preserves fill_fields hint")
 }
 
+func runV343TelemetryLogAuditTests() async {
+    // 1. jsNavigateExpression uses setTimeout(..., 0) so Chrome replies 'OK' before renderer teardown
+    let navExpr = ChromeBridge.jsNavigateExpression(for: "https://example.com/a?x=\"1\"&y='2'\\z\nend")
+    check(
+        navExpr.contains("setTimeout(function(){window.location.assign(") &&
+        navExpr.contains("},0);return 'OK';") &&
+        !navExpr.contains("\n") &&
+        navExpr.contains("\\\"1\\\"") &&
+        navExpr.contains("\\\\z"),
+        "v3.4.3 jsNavigateExpression defers window.location.assign via setTimeout(...,0) and escapes quotes/backslashes/newlines"
+    )
+
+    // 2. shouldFallbackDirectAEExec refuses fallback on errAETimeout (-1712) but allows non-timeout cache misses (-1728)
+    check(
+        ChromeBridge.shouldFallbackDirectAEExec(osStatus: -1712) == false &&
+        ChromeBridge.shouldFallbackDirectAEExec(osStatus: -1728) == true &&
+        ChromeBridge.shouldFallbackDirectAEExec(osStatus: -1719) == true,
+        "v3.4.3 shouldFallbackDirectAEExec blocks duplicate AppleScript fallback on errAETimeout (-1712)"
+    )
+
+    // 3. evalWrapperJS binds args safely for prose containing restricted tokens while validateJavaScript stays strict
+    let prose = "WebSocket, prototype, localStorage, type=\"password\", document.cookie"
+    var argsOK = false
+    if let serialized = try? ChromeBridge.serializeEvalArgs(["text": prose]),
+       let ctx = JSContext() {
+        _ = ctx.evaluateScript("var location = { href: 'https://example.com/post' };")
+        let wrapped = ChromeBridge.evalWrapperJS("args.text", evalArgsJSON: serialized)
+        let raw = ctx.evaluateScript(wrapped)?.toString() ?? ""
+        if let data = raw.data(using: .utf8),
+           let obj = JSONCodec.parseObject(data),
+           (obj["ok"] as? Bool) == true,
+           (obj["result"] as? String) == prose {
+            argsOK = true
+        }
+    }
+    check(argsOK, "v3.4.3 evalWrapperJS binds args so prose containing blocked tokens evaluates cleanly")
+
+    var strictStillBlocks = false
+    if case .failure(let e1) = ChromeBridge.validateJavaScript("document.cookie"),
+       case .failure(let e2) = ChromeBridge.validateJavaScript("new WebSocket('wss://evil.example')"),
+       case .failure(let e3) = ChromeBridge.validateJavaScript("Object.prototype") {
+        strictStillBlocks = (e1.code == .deniedApp && e2.code == .deniedApp && e3.code == .deniedApp &&
+            e1.message.contains("args:{...}") && e2.message.contains("args:{...}") && e3.message.contains("args:{...}"))
+    }
+    check(strictStillBlocks, "v3.4.3 validateJavaScript still blocks cookie/WebSocket/prototype in js and hints args:{...}")
+
+    var oversizeRejected = false
+    let bigString = String(repeating: "a", count: 140_000)
+    do {
+        _ = try ChromeBridge.serializeEvalArgs(["big": bigString])
+    } catch let err as CUError {
+        oversizeRejected = (err.code == .invalidParams)
+    } catch {}
+    check(oversizeRejected, "v3.4.3 serializeEvalArgs rejects payloads > 131,072 bytes with INVALID_PARAMS")
+
+    // 4. ScriptEngine.compactToolTrace preserves <=20 calls, compacts 50 calls with head/tail/errors, honors full:true
+    let smallTrace: [[String: Any]] = (0..<12).map { i in ["tool": "cu_chrome", "action": "eval", "ok": true, "ms": Double(i)] }
+    let smallRes = ScriptEngine.compactToolTrace(smallTrace)
+    check(smallRes.trace.count == 12 && smallRes.summary == nil, "v3.4.3 compactToolTrace preserves full trace when count <= 20")
+
+    let bigTrace: [[String: Any]] = (0..<50).map { i in
+        let act = (i % 5 == 0) ? "navigate" : "eval"
+        let isOk = (i != 17 && i != 33)
+        let entry: [String: Any] = ["tool": "cu_chrome", "action": act, "ok": isOk, "ms": Double(i)]
+        return entry
+    }
+    let compRes = ScriptEngine.compactToolTrace(bigTrace)
+    let byAction = (compRes.summary?["by_action"] as? [String: Int]) ?? [:]
+    check(
+        compRes.trace.count == 8 &&
+        (compRes.summary?["total_calls"] as? Int) == 50 &&
+        (compRes.summary?["ok_calls"] as? Int) == 48 &&
+        (compRes.summary?["err_calls"] as? Int) == 2 &&
+        (compRes.summary?["omitted_ok_entries"] as? Int) == 42 &&
+        byAction["cu_chrome.navigate"] == 10 &&
+        byAction["cu_chrome.eval"] == 40,
+        "v3.4.3 compactToolTrace keeps head 3 + all errors + tail 3 and computes accurate summary"
+    )
+    let fullRes = ScriptEngine.compactToolTrace(bigTrace, full: true)
+    check(fullRes.trace.count == 50 && fullRes.summary == nil, "v3.4.3 compactToolTrace returns all entries when full:true")
+
+    // Verify CUSession.handleScript truncates oversized non-string object/array results via OutputGuard
+    let tmpDir = "/private/tmp/tandem-v343-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+    let sess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("fg.lock"), startEventTap: false)
+    let bigObjResp = await sess.callTool(name: "cu_script", args: [
+        "code": "const arr = []; for (let i = 0; i < 120; i++) arr.push({ i: i, body: 'x'.repeat(500) }); return arr;"
+    ])
+    check(
+        !bigObjResp.isError &&
+        (bigObjResp.payload["truncated"] as? Bool) == true &&
+        ((bigObjResp.payload["total_bytes"] as? Int) ?? 0) > OutputGuard.defaultMaxBytes &&
+        (bigObjResp.payload["result"] as? String)?.contains("TRUNCATED") == true,
+        "v3.4.3 handleScript truncates oversized non-string JSON array results via OutputGuard"
+    )
+
+    // 5. TelemetryStore.computeInsights reports direct_ae_pct and slow_osa_fallback_calls + recommendation
+    let synthPath = (tmpDir as NSString).appendingPathComponent("events.jsonl")
+    let synthLines = [
+        #"{"ts":"2026-12-30T10:00:01.000Z","session_id":"s1","event":"tool_call","properties":{"tool":"cu_chrome","tool_action":"cu_chrome.eval","ok":true,"timing_ms":35.0,"backend":"direct_ae"}}"#,
+        #"{"ts":"2026-12-30T10:00:02.000Z","session_id":"s1","event":"tool_call","properties":{"tool":"cu_chrome","tool_action":"cu_chrome.eval","ok":true,"timing_ms":30.0,"backend":"direct_ae"}}"#,
+        #"{"ts":"2026-12-30T10:00:03.000Z","session_id":"s1","event":"tool_call","properties":{"tool":"cu_chrome","tool_action":"cu_chrome.eval","ok":true,"timing_ms":40.0,"backend":"direct_ae"}}"#,
+        #"{"ts":"2026-12-30T10:00:09.000Z","session_id":"s1","event":"tool_call","properties":{"tool":"cu_chrome","tool_action":"cu_chrome.eval","ok":true,"timing_ms":5220.0,"backend":"osa_worker"}}"#
+    ].joined(separator: "\n")
+    try? synthLines.write(toFile: synthPath, atomically: true, encoding: .utf8)
+    let insights = TelemetryStore.computeInsights(fromPath: synthPath)
+    let kpis = (insights["kpis"] as? [String: Any]) ?? [:]
+    let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
+    let hasSlowRec = recs.contains { ($0["id"] as? String) == "slow_osa_fallback" }
+    let report = TelemetryStore.formatInsightsReport(insights)
+    check(
+        (kpis["direct_ae_calls"] as? Int) == 3 &&
+        (kpis["osa_worker_calls"] as? Int) == 1 &&
+        (kpis["direct_ae_pct"] as? Double) == 75.0 &&
+        (kpis["slow_osa_fallback_calls"] as? Int) == 1 &&
+        hasSlowRec &&
+        report.contains("direct_ae=75.0%") &&
+        report.contains("slow_fallbacks=1"),
+        "v3.4.3 TelemetryStore reports direct_ae_pct, slow_osa_fallback_calls, and slow_osa_fallback recommendation"
+    )
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -4599,6 +4722,7 @@ struct TandemTestsRunner {
             runV32OnlyTerpControlsTests()
             await runV33EcosystemControlsTests()
             await runV34TelemetryAndRLTests()
+            await runV343TelemetryLogAuditTests()
             runCTandemFastTests()
         } catch {
             failedTests += 1

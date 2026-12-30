@@ -492,6 +492,9 @@ public final class TelemetryStore: @unchecked Sendable {
         var retryAttempts = 0
         var retrySuccesses = 0
         var osaSubprocessCalls = 0
+        var directAECalls = 0
+        var osaWorkerCalls = 0
+        var slowOsaFallbackCalls = 0
         var evalRunBySession: [String: Int] = [:]
         var maxConsecEval = 0
         var evalStreakCalls = 0
@@ -606,6 +609,13 @@ public final class TelemetryStore: @unchecked Sendable {
             if let b = ev.backend, !b.isEmpty {
                 agg.backends[b, default: 0] += 1
                 if b == "osascript" { osaSubprocessCalls += 1 }
+                if b == "direct_ae" { directAECalls += 1 }
+                if b == "osa_worker" {
+                    osaWorkerCalls += 1
+                    if ev.tool == "cu_chrome" && ev.timingMs >= 4500.0 {
+                        slowOsaFallbackCalls += 1
+                    }
+                }
             }
             if let ec = ev.errorCode, !ec.isEmpty {
                 agg.errorCodes[ec, default: 0] += 1
@@ -753,11 +763,24 @@ public final class TelemetryStore: @unchecked Sendable {
                 "suggested_fix": "Inspect worker stderr / compilation failures and keep TANDEM_OSA_MODE=inproc."
             ])
         }
+        if slowOsaFallbackCalls > 0 {
+            recs.append([
+                "id": "slow_osa_fallback",
+                "severity": "high",
+                "category": "backend",
+                "impact_score": slowOsaFallbackCalls * 25,
+                "title": "Investigate \(slowOsaFallbackCalls) slow osa_worker fallback calls (>=4.5s)",
+                "evidence": "\(slowOsaFallbackCalls) cu_chrome calls ran on osa_worker and took >=4500 ms",
+                "suggested_fix": "Check direct_ae cache misses or Apple Event timeout races before falling back to osa_worker."
+            ])
+        }
 
         recs.sort { (($0["impact_score"] as? Int) ?? 0) > (($1["impact_score"] as? Int) ?? 0) }
 
         let okRate = totalCalls > 0 ? round2(100.0 * Double(totalCalls - errCalls) / Double(totalCalls)) : 0.0
         let retryPct = retryAttempts > 0 ? round2(100.0 * Double(retrySuccesses) / Double(retryAttempts)) : 0.0
+        let directAETotal = directAECalls + osaWorkerCalls
+        let directAEPct = directAETotal > 0 ? round2(100.0 * Double(directAECalls) / Double(directAETotal)) : 0.0
 
         return [
             "ok": true,
@@ -776,6 +799,10 @@ public final class TelemetryStore: @unchecked Sendable {
                 "retry_attempts": retryAttempts,
                 "retry_recovery_pct": retryPct,
                 "osa_subprocess_calls": osaSubprocessCalls,
+                "direct_ae_calls": directAECalls,
+                "osa_worker_calls": osaWorkerCalls,
+                "direct_ae_pct": directAEPct,
+                "slow_osa_fallback_calls": slowOsaFallbackCalls,
                 "nested_script_calls": nestedScriptCalls
             ],
             "actions": actionsList,
@@ -795,7 +822,7 @@ public final class TelemetryStore: @unchecked Sendable {
         var lines: [String] = []
         lines.append("Tandem PostHog Insights (\(insights["source_path"] ?? ""))")
         lines.append("  calls=\(total) (nested_in_script=\(kpis["nested_script_calls"] ?? 0)) sessions=\(kpis["sessions"] ?? 0) ok=\(kpis["ok_rate_pct"] ?? 0)% p50=\(kpis["p50_ms"] ?? 0)ms p90=\(kpis["p90_ms"] ?? 0)ms exec=\(kpis["total_exec_s"] ?? 0)s queue=\(kpis["total_queue_wait_s"] ?? 0)s")
-        lines.append("  max_eval_streak=\(kpis["max_consec_eval"] ?? 0) streak_calls=\(kpis["eval_streak_calls"] ?? 0) retry_recovery=\(kpis["retry_recovery_pct"] ?? 0)% (\(kpis["retry_attempts"] ?? 0) attempts) osa_fallbacks=\(kpis["osa_subprocess_calls"] ?? 0)")
+        lines.append("  max_eval_streak=\(kpis["max_consec_eval"] ?? 0) streak_calls=\(kpis["eval_streak_calls"] ?? 0) retry_recovery=\(kpis["retry_recovery_pct"] ?? 0)% (\(kpis["retry_attempts"] ?? 0) attempts) osa_fallbacks=\(kpis["osa_subprocess_calls"] ?? 0) direct_ae=\(kpis["direct_ae_pct"] ?? 0)% slow_fallbacks=\(kpis["slow_osa_fallback_calls"] ?? 0)")
 
         if let actions = insights["actions"] as? [[String: Any]], !actions.isEmpty {
             lines.append("\nTop tool.actions:")

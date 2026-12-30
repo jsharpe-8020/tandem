@@ -319,6 +319,9 @@ public final class ScriptEngine {
                 "ok": !result.isError,
                 "ms": ((ms * 10.0).rounded() / 10.0)
             ]
+            if let act = parsedArgs["action"] as? String, !act.isEmpty {
+                trace["action"] = act
+            }
             if let ec = result.payload["error_code"] as? String {
                 trace["error_code"] = ec
             }
@@ -373,11 +376,58 @@ public final class ScriptEngine {
         return ctx
     }
 
+    public static func compactToolTrace(
+        _ trace: [[String: Any]],
+        full: Bool = false,
+        threshold: Int = 20
+    ) -> (trace: [[String: Any]], summary: [String: Any]?) {
+        if full || trace.count <= threshold {
+            return (trace, nil)
+        }
+        var keep = Set<Int>()
+        for i in 0..<min(3, trace.count) {
+            keep.insert(i)
+        }
+        for i in max(0, trace.count - 3)..<trace.count {
+            keep.insert(i)
+        }
+        var okCalls = 0
+        var errCalls = 0
+        var byAction: [String: Int] = [:]
+        for (i, entry) in trace.enumerated() {
+            let ok = (entry["ok"] as? Bool) ?? true
+            if ok {
+                okCalls += 1
+            } else {
+                errCalls += 1
+                keep.insert(i)
+            }
+            let tool = (entry["tool"] as? String) ?? "unknown"
+            if let act = entry["action"] as? String, !act.isEmpty {
+                byAction["\(tool).\(act)", default: 0] += 1
+            } else {
+                byAction[tool, default: 0] += 1
+            }
+        }
+        let sortedIndices = keep.sorted()
+        let compacted = sortedIndices.map { trace[$0] }
+        let omittedOk = max(0, trace.count - compacted.count)
+        let summary: [String: Any] = [
+            "total_calls": trace.count,
+            "ok_calls": okCalls,
+            "err_calls": errCalls,
+            "omitted_ok_entries": omittedOk,
+            "by_action": byAction
+        ]
+        return (compacted, summary)
+    }
+
     public func execute(
         code: String,
         timeoutMs: Int = 15_000,
         maxCalls: Int = 64,
-        resetBefore: Bool = false
+        resetBefore: Bool = false,
+        fullTrace: Bool = false
     ) throws -> [String: Any] {
         guard code.utf8.count <= ScriptEngine.maxCodeBytes else {
             throw CUError(.invalidParams, "cu_script code exceeds max size (\(ScriptEngine.maxCodeBytes) bytes).")
@@ -464,23 +514,32 @@ public final class ScriptEngine {
             let leakedCount = activeTimedOutWorkers
             lock.unlock()
             let snap = run.snapshot()
+            let compacted = ScriptEngine.compactToolTrace(snap.trace, full: fullTrace)
+            var timeoutDetails: [String: Any] = [
+                "calls_executed": snap.calls,
+                "tool_trace": compacted.trace,
+                "wall_ms": wallMs,
+                "leaked_worker_count": leakedCount
+            ]
+            if let summary = compacted.summary {
+                timeoutDetails["tool_trace_summary"] = summary
+            }
             throw CUError(
                 .scriptTimeout,
                 "cu_script timed out after \(clampedTimeout) ms. Context reset on next call.",
-                details: [
-                    "calls_executed": snap.calls,
-                    "tool_trace": snap.trace,
-                    "wall_ms": wallMs,
-                    "leaked_worker_count": leakedCount
-                ]
+                details: timeoutDetails
             )
         }
 
         let snap = run.snapshot()
+        let compacted = ScriptEngine.compactToolTrace(snap.trace, full: fullTrace)
         if let fatal = snap.fatal {
             var details = fatal.details
             details["calls_executed"] = snap.calls
-            details["tool_trace"] = snap.trace
+            details["tool_trace"] = compacted.trace
+            if let summary = compacted.summary {
+                details["tool_trace_summary"] = summary
+            }
             details["inspected"] = snap.inspected
             details["wall_ms"] = wallMs
             throw CUError(fatal.code, fatal.message, details: details)
@@ -488,25 +547,33 @@ public final class ScriptEngine {
 
         if let excMsg = capturedException {
             let code: CUErrorCode = excMsg.contains("SCRIPT_TIMEOUT") ? .scriptTimeout : .scriptError
+            var excDetails: [String: Any] = [
+                "calls_executed": snap.calls,
+                "tool_trace": compacted.trace,
+                "inspected": snap.inspected,
+                "wall_ms": wallMs
+            ]
+            if let summary = compacted.summary {
+                excDetails["tool_trace_summary"] = summary
+            }
             throw CUError(
                 code,
                 excMsg,
-                details: [
-                    "calls_executed": snap.calls,
-                    "tool_trace": snap.trace,
-                    "inspected": snap.inspected,
-                    "wall_ms": wallMs
-                ]
+                details: excDetails
             )
         }
 
-        return [
+        var response: [String: Any] = [
             "ok": true,
             "result": capturedValue,
             "inspected": snap.inspected,
             "calls_executed": snap.calls,
-            "tool_trace": snap.trace,
+            "tool_trace": compacted.trace,
             "wall_ms": wallMs
         ]
+        if let summary = compacted.summary {
+            response["tool_trace_summary"] = summary
+        }
+        return response
     }
 }

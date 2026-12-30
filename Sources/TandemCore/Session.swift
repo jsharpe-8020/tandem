@@ -2743,12 +2743,14 @@ public final class CUSession {
         let timeoutMs = (args["timeout_ms"] as? NSNumber)?.intValue ?? 15_000
         let maxCalls = (args["max_calls"] as? NSNumber)?.intValue ?? 64
         let resetBefore = (args["reset"] as? Bool) ?? false
+        let fullTrace = (args["full_trace"] as? Bool) ?? false
 
         var result = try scriptEngine.execute(
             code: code,
             timeoutMs: timeoutMs,
             maxCalls: maxCalls,
-            resetBefore: resetBefore
+            resetBefore: resetBefore,
+            fullTrace: fullTrace
         )
         if let retStr = result["result"] as? String {
             let tr = OutputGuard.truncateIfNeeded(retStr, label: "script-result")
@@ -2757,6 +2759,17 @@ public final class CUSession {
                 result["truncated"] = true
                 result["total_bytes"] = tr.totalBytes
                 if let fp = tr.fullPath { result["full_output_path"] = fp }
+            }
+        } else if let retVal = result["result"], !(retVal is NSNull) {
+            let serialized = JSONCodec.stringify(retVal)
+            if serialized.utf8.count > OutputGuard.defaultMaxBytes {
+                let tr = OutputGuard.truncateIfNeeded(serialized, label: "script-result")
+                if tr.truncated {
+                    result["result"] = tr.text
+                    result["truncated"] = true
+                    result["total_bytes"] = tr.totalBytes
+                    if let fp = tr.fullPath { result["full_output_path"] = fp }
+                }
             }
         }
         var scriptAuditExtra: [String: Any] = [:]
@@ -3940,7 +3953,8 @@ public final class CUSession {
             guard let js = args["js"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'eval') requires js.")
             }
-            out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash)
+            let evalArgs = args["args"]
+            out = try chromeBridge.evalJS(js, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, expectedDomHash: expectedDomHash, evalArgs: evalArgs)
             if let tid = out["tab_id"] as? Int, let finalURL = out["url"] as? String {
                 ownedResources.updateChromeTabURL(tabId: tid, url: finalURL)
                 journal.recordTabUpdated(tabId: tid, url: finalURL)

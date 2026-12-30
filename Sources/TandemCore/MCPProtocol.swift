@@ -29,7 +29,7 @@ public final class MCPServer: @unchecked Sendable {
         - Browser vs native routing: Chrome web pages -> cu_chrome (tabs/new_tab/new_window/extract_page/dom_snapshot/click_index/type_index/fill_fields/eval/webmcp_list/webmcp_call/audit_layout/upload_file/console_errors/network_errors). Native apps/sheets -> cu_observe/cu_scope (accepts `chrome_tab_id`).
         - Window IDs: cu_apps(list) -> CGWindowID (`window_id`). cu_chrome -> `chrome_window_id`/`tab_id` + `cg_window_id` on tabs/new_window/MODAL_SHEET_OPEN. Never pass `chrome_window_id` to cu_scope.
         - Isolation: use new_window(background:true) or `tab_id` (don't hijack active tab).
-        - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` blocked.
+        - cu_chrome(eval): single sync JS expression or invoked IIFE `(() => { ... })()` (uninvoked arrows serialize to nothing via JSON.stringify). Cookie/storage/network/`prototype` blocked; pass prose/data via `args`.
         - Fast paths: batch >=3 sequential Chrome reads/checks in one cu_script or IIFE; use `fill_fields` for multi-field forms; use `cu_chrome(expect:...)` instead of `cu_wait` on Chrome tabs.
         - Controls: `expected_state_hash`/`expected_dom_hash`, retained AX reads, `idempotency_key`+`dispatch_status`, `expect` receipts, `confirm_token` (`tandem --cli approve <id>`).
         - v3.2–3.4: `ax_reach`, `--grip-helper`, `outcome` diffs, `dirty_crops:true`, `dom_snapshot` `compact`/`delta`, `webmcp_*`, `audit_layout`, hidden-text scrubbing+taint, `som:true`, `zoom_ref`, `--cli doctor|insights|dashboard|export-trajectory`.
@@ -408,6 +408,7 @@ public final class MCPServer: @unchecked Sendable {
                         "trigger_selector": ["type": "string", "description": "Optional CSS selector for upload button/trigger to click while intercepting HTMLInputElement.prototype.click so Chrome never opens NSOpenPanel."],
                         "drop_selector": ["type": "string", "description": "Optional CSS selector for a drag-and-drop upload zone to receive synthetic dragenter/dragover/drop events with a File DataTransfer."],
                         "expected_dom_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if Chrome dom_hash changed before eval/upload_file."],
+                        "args": ["description": "Optional JSON data (object, array, string, number, bool; max 128 KB) bound as 'args' inside cu_chrome(action:'eval') without triggering JS token filters on prose/text."],
                         "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, timeout_ms)."],
                         "clean": ["type": "boolean", "description": "For extract_page: strip nav/header/footer/chat widgets and extract og_title/json_ld (default true)."],
                         "request_id": ["type": "string", "description": "CDP requestId for network_body."],
@@ -443,7 +444,8 @@ public final class MCPServer: @unchecked Sendable {
                         "code": ["type": "string", "description": "JavaScript body (top-level return supported; use globalThis.* to persist state across calls; call inspect(val) to capture outputs)."],
                         "timeout_ms": ["type": "integer", "minimum": 100, "maximum": 60000, "description": "Wall timeout in ms (default 15000, max 60000)."],
                         "max_calls": ["type": "integer", "minimum": 1, "maximum": 200, "description": "Max nested cu.* tool calls allowed inside one script (default 64, max 200)."],
-                        "reset": ["type": "boolean", "description": "Reset persistent JavaScriptCore context before running (default false)."]
+                        "reset": ["type": "boolean", "description": "Reset persistent JavaScriptCore context before running (default false)."],
+                        "full_trace": ["type": "boolean", "description": "Return every per-call entry in tool_trace even past 20 calls (default false; compact summary keeps head/tail and all errors)."]
                     ],
                     "required": ["code"]
                 ]

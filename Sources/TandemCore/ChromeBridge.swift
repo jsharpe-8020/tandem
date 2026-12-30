@@ -558,7 +558,7 @@ public final class ChromeBridge {
         for token in forbiddenJSTokens {
             let compactToken = token.replacingOccurrences(of: " ", with: "")
             if lower.contains(token) || compact.contains(compactToken) || rawCompact.contains(compactToken) {
-                return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval (security policy forbids cookie/storage/network/prototype access)."))
+                return .failure(CUError(.deniedApp, "Blocked restricted JavaScript token '\(token)' in cu_chrome eval (security policy forbids cookie/storage/network/prototype access). If '\(token)' is plain text/data, pass it via args:{...} and read args.* in js."))
             }
         }
         if lower.range(of: #"(?:\{|,)\s*cookie\s*(?::|=|\}|,)"#, options: .regularExpression) != nil ||
@@ -1135,7 +1135,28 @@ public final class ChromeBridge {
                 .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
             jsonLiteral = "\"\(escaped)\""
         }
-        return "(function(){window.location.assign(\(jsonLiteral));return 'OK';})()"
+        return "(function(){setTimeout(function(){window.location.assign(\(jsonLiteral));},0);return 'OK';})()"
+    }
+
+    public static func shouldFallbackDirectAEExec(osStatus: Int32) -> Bool {
+        return osStatus != -1712 // errAETimeout: JS was already delivered; never blindly re-run via AppleScript
+    }
+
+    public static func serializeEvalArgs(_ evalArgs: Any, maxBytes: Int = 131_072) throws -> String {
+        guard JSONSerialization.isValidJSONObject([evalArgs]) else {
+            throw CUError(.invalidParams, "cu_chrome(action:'eval') args must be valid JSON.")
+        }
+        let data = try JSONSerialization.data(withJSONObject: [evalArgs], options: [.fragmentsAllowed])
+        guard data.count <= maxBytes else {
+            throw CUError(.invalidParams, "cu_chrome(action:'eval') args exceeds \(maxBytes) byte limit.")
+        }
+        guard let arrStr = String(data: data, encoding: .utf8),
+              arrStr.hasPrefix("["), arrStr.hasSuffix("]") else {
+            throw CUError(.invalidParams, "Failed to serialize cu_chrome(action:'eval') args to JSON.")
+        }
+        return String(arrStr.dropFirst().dropLast())
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
     public static func newTabScript(background: Bool) -> String {
@@ -1791,7 +1812,7 @@ public final class ChromeBridge {
                     var outPtr: UnsafeMutablePointer<CChar>?
                     var execStatus: Int32 = 0
                     navRC = jsNav.withCString { jsPtr in
-                        tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 5000, &outPtr, &execStatus)
+                        tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 2000, &outPtr, &execStatus)
                     }
                     if let outPtr { tandem_fast_free(outPtr) }
                 }
@@ -3740,7 +3761,7 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public static func evalWrapperJS(_ userJS: String, expectedDomHash: String? = nil) -> String {
+    public static func evalWrapperJS(_ userJS: String, expectedDomHash: String? = nil, evalArgsJSON: String? = nil) -> String {
         let trimmed = userJS.trimmingCharacters(in: .whitespacesAndNewlines)
         let expected = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let preCheck: String = expected.isEmpty ? "" : """
@@ -3750,6 +3771,7 @@ public final class ChromeBridge {
               return JSON.stringify({ ok: false, error: 'DOM_HASH_MISMATCH', expected_dom_hash: __expectedDomHash, actual_dom_hash: __actualDomHash });
             }
         """
+        let argsBinding: String = evalArgsJSON.map { "    const args = \($0);\n" } ?? ""
         return """
         (() => {
           try {
@@ -3759,7 +3781,7 @@ public final class ChromeBridge {
             }
             \(ChromeBridge.domHashHelperJS)
         \(preCheck)
-            const __r = (() => { return (
+        \(argsBinding)    const __r = (() => { return (
         \(trimmed)
             ); })();
             if (__r && typeof __r.then === 'function') {
@@ -3781,14 +3803,16 @@ public final class ChromeBridge {
         tabIndex: Int? = nil,
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
-        expectedDomHash: String? = nil
+        expectedDomHash: String? = nil,
+        evalArgs: Any? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         if case .failure(let err) = ChromeBridge.validateJavaScript(js) {
             throw err
         }
 
-        let wrapped = ChromeBridge.evalWrapperJS(js, expectedDomHash: expectedDomHash)
+        let evalArgsJSON = try evalArgs.map { try ChromeBridge.serializeEvalArgs($0) }
+        let wrapped = ChromeBridge.evalWrapperJS(js, expectedDomHash: expectedDomHash, evalArgsJSON: evalArgsJSON)
         // Fast path: only use CDP shortcut when caller did not specify explicit tab/window identity
         // and needle uniquely matches a target URL outside query/fragment.
         if tabId == nil && windowIndex == nil && tabIndex == nil,
@@ -4223,6 +4247,14 @@ public final class ChromeBridge {
                     return (title, url, payload, winId, tId)
                 }
                 if let outPtr { tandem_fast_free(outPtr) }
+                if !ChromeBridge.shouldFallbackDirectAEExec(osStatus: execStatus) {
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(
+                        .actionFailed,
+                        "Chrome JS execution timed out after 5s (direct_ae errAETimeout -1712; side-effect status uncertain — not re-running via AppleScript to avoid duplicate side effects).",
+                        details: ["dispatch_status": "uncertain", "osstatus": Int(execStatus), "backend": "direct_ae"]
+                    )
+                }
                 invalidateTabWindow(tabId: tId)
             } else {
                 addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
@@ -4934,6 +4966,14 @@ public final class ChromeBridge {
                     return (title, url, payload, winId, tId)
                 }
                 if let outPtr { tandem_fast_free(outPtr) }
+                if !ChromeBridge.shouldFallbackDirectAEExec(osStatus: execStatus) {
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(
+                        .actionFailed,
+                        "Chrome JS execution timed out after 5s (direct_ae errAETimeout -1712; side-effect status uncertain — not re-running via AppleScript to avoid duplicate side effects).",
+                        details: ["dispatch_status": "uncertain", "osstatus": Int(execStatus), "backend": "direct_ae"]
+                    )
+                }
                 invalidateTabWindow(tabId: tId)
             } else {
                 addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
