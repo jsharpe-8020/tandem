@@ -338,13 +338,23 @@ public final class AXEngine {
     public static func liveFrontmostApp() -> NSRunningApplication? {
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
+            var firstFallback: NSRunningApplication? = nil
             for w in list {
                 if (w[kCGWindowLayer as String] as? Int ?? -1) == 0,
                    let pid = w[kCGWindowOwnerPID as String] as? Int, pid > 0,
                    let app = NSRunningApplication(processIdentifier: pid_t(pid)) {
-                    return app
+                    if firstFallback == nil { firstFallback = app }
+                    let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+                    let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+                    let width = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
+                    let height = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+                    let bid = (app.bundleIdentifier ?? "").lowercased()
+                    if alpha > 0.01 && width >= 50 && height >= 50 && !systemUIBundleIds.contains(bid) {
+                        return app
+                    }
                 }
             }
+            if let firstFallback { return firstFallback }
         }
         if let active = NSWorkspace.shared.runningApplications.first(where: { $0.isActive }) {
             return active
@@ -1681,5 +1691,163 @@ public final class AXEngine {
             newAlerts: newAlerts,
             urlWarning: urlWarning
         )
+    }
+
+    // MARK: - Window Z-Order / Send to Back
+
+    public struct VisibleWindowZEntry: Equatable, Sendable {
+        public let windowId: CGWindowID
+        public let pid: pid_t
+        public let bundleId: String
+        public let layer: Int
+        public let width: Double
+        public let height: Double
+
+        public init(windowId: CGWindowID, pid: pid_t, bundleId: String, layer: Int, width: Double, height: Double) {
+            self.windowId = windowId
+            self.pid = pid
+            self.bundleId = bundleId
+            self.layer = layer
+            self.width = width
+            self.height = height
+        }
+    }
+
+    public enum SendToBackPlan: Equatable, Sendable {
+        case alreadyBackground
+        case promoteSameAppWindow(pid: pid_t, windowId: CGWindowID, bundleId: String)
+        case promoteOtherApp(pid: pid_t, windowId: CGWindowID, bundleId: String)
+        case noOtherWindow
+    }
+
+    public static let systemUIBundleIds: Set<String> = [
+        "com.apple.dock",
+        "com.apple.windowmanager",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.spotlight",
+        "com.apple.systemuiserver",
+        "com.apple.loginwindow",
+        "com.apple.screencaptureui"
+    ]
+
+    public static func planSendToBack(
+        zOrderFrontToBack windows: [VisibleWindowZEntry],
+        targetPid: pid_t,
+        targetWindowId: CGWindowID?
+    ) -> SendToBackPlan {
+        let normal = windows.filter { w in
+            w.layer == 0 &&
+            w.width >= 50 &&
+            w.height >= 50 &&
+            !systemUIBundleIds.contains(w.bundleId.lowercased())
+        }
+        guard let first = normal.first else {
+            return .noOtherWindow
+        }
+        let isTargetFront: Bool = {
+            if let tw = targetWindowId {
+                return first.windowId == tw
+            }
+            return first.pid == targetPid
+        }()
+        if !isTargetFront {
+            return .alreadyBackground
+        }
+        let nextWindow = normal.dropFirst().first { w in
+            if let tw = targetWindowId {
+                return w.windowId != tw
+            }
+            return w.pid != targetPid
+        }
+        guard let next = nextWindow else {
+            return .noOtherWindow
+        }
+        if next.pid == targetPid {
+            return .promoteSameAppWindow(pid: next.pid, windowId: next.windowId, bundleId: next.bundleId)
+        }
+        return .promoteOtherApp(pid: next.pid, windowId: next.windowId, bundleId: next.bundleId)
+    }
+
+    public func visibleWindowsZOrder(excludingPid: pid_t? = nil) -> [VisibleWindowZEntry] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var bundleCache: [pid_t: String] = [:]
+        var out: [VisibleWindowZEntry] = []
+        for entry in list {
+            guard let widNum = entry[kCGWindowNumber as String] as? NSNumber,
+                  let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber,
+                  let layerNum = entry[kCGWindowLayer as String] as? NSNumber,
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any] else { continue }
+            let pid = pid_t(pidNum.intValue)
+            if let excl = excludingPid, pid == excl { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if alpha <= 0.01 { continue }
+            let w = (bounds["Width"] as? NSNumber)?.doubleValue ?? 0
+            let h = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
+            let bid: String
+            if let cached = bundleCache[pid] {
+                bid = cached
+            } else {
+                let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+                bundleCache[pid] = resolved
+                bid = resolved
+            }
+            out.append(VisibleWindowZEntry(
+                windowId: CGWindowID(widNum.uint32Value),
+                pid: pid,
+                bundleId: bid,
+                layer: layerNum.intValue,
+                width: w,
+                height: h
+            ))
+        }
+        return out
+    }
+
+    public func sendWindowToBack(targetPid: pid_t, targetWindowId: CGWindowID?, policy: SecurityPolicy) -> [String: Any] {
+        _ = policy
+        let plan = AXEngine.planSendToBack(
+            zOrderFrontToBack: visibleWindowsZOrder(),
+            targetPid: targetPid,
+            targetWindowId: targetWindowId
+        )
+        switch plan {
+        case .alreadyBackground:
+            return ["tucked": false, "already_background": true, "reason": "already_background"]
+        case .noOtherWindow:
+            return ["tucked": false, "already_background": false, "reason": "no_other_window"]
+        case .promoteSameAppWindow(let pid, let wid, let bid):
+            let appEl = AXUIElementCreateApplication(pid)
+            var raised = false
+            if let axWins = copyAttribute(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+                for axWin in axWins {
+                    var candidateId: CGWindowID = 0
+                    if agy_AXUIElementGetWindow(axWin, &candidateId) == .success, candidateId == wid {
+                        raised = (AXUIElementPerformAction(axWin, kAXRaiseAction as CFString) == .success)
+                        break
+                    }
+                }
+            }
+            return [
+                "tucked": raised,
+                "already_background": false,
+                "reason": raised ? "promoted_same_app_window" : "ax_raise_failed",
+                "promoted_pid": Int(pid),
+                "promoted_window_id": Int(wid),
+                "promoted_bundle_id": bid
+            ]
+        case .promoteOtherApp(let pid, let wid, let bid):
+            let ok = NSRunningApplication(processIdentifier: pid)?.activate() ?? false
+            return [
+                "tucked": ok,
+                "already_background": false,
+                "reason": ok ? "promoted_other_app" : "app_activate_failed",
+                "promoted_pid": Int(pid),
+                "promoted_window_id": Int(wid),
+                "promoted_bundle_id": bid
+            ]
+        }
     }
 }

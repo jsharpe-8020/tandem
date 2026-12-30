@@ -141,6 +141,7 @@ public final class MCPServer: @unchecked Sendable {
                         "bundle_id": ["type": "string", "description": "Fallback bundle_id to pick the frontmost/first window."],
                         "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
                         "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."],
+                        "send_to_back": ["type": "boolean", "description": "If target window is currently frontmost, tuck it behind the next visible window/app before scoping (implies background:true, focus:false)."],
                         "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."]
                     ]
                 ]
@@ -365,7 +366,7 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors", "network_responses", "network_body", "headless_scrape"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "send_to_back", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors", "network_responses", "network_body", "headless_scrape"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -373,6 +374,7 @@ public final class MCPServer: @unchecked Sendable {
                         "expected_url_contains": ["type": "string", "description": "Optional fail-closed guard asserting the resolved tab URL contains this substring before acting."],
                         "url_contains": ["type": "string", "description": "Case-insensitive substring matching accessible tab URL or title (for focus_tab)."],
                         "background": ["type": "boolean", "description": "When true on focus_tab, new_tab, or new_window, preserves active tab/window focus without raising Chrome."],
+                        "send_to_back": ["type": "boolean", "description": "Tuck the target Chrome window behind another window/app before executing the action (no-op if already in background)."],
                         "ephemeral": ["type": "boolean", "description": "For new_tab/new_window: auto-close when cu_release completes (default true; pass false to leave open for the human)."],
                         "keep_open": ["type": "boolean", "description": "Alias for ephemeral: false when set to true (keeps tab/window open past cu_release)."],
                         "close_after": ["type": "boolean", "description": "For navigate, dom_snapshot, extract_page, eval, or upload_file: immediately close an owned unpinned ephemeral tab once the action succeeds (default false)."],

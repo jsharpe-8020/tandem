@@ -4691,6 +4691,89 @@ func runV343TelemetryLogAuditTests() async {
     )
 }
 
+func runV344SendToBackTests() {
+    let wFront = AXEngine.VisibleWindowZEntry(windowId: 10, pid: 100, bundleId: "com.example.AppA", layer: 0, width: 800, height: 600)
+    let wSameApp = AXEngine.VisibleWindowZEntry(windowId: 11, pid: 100, bundleId: "com.example.AppA", layer: 0, width: 800, height: 600)
+    let wOtherApp = AXEngine.VisibleWindowZEntry(windowId: 20, pid: 200, bundleId: "com.example.AppB", layer: 0, width: 900, height: 700)
+    let wDock = AXEngine.VisibleWindowZEntry(windowId: 1, pid: 50, bundleId: "com.apple.dock", layer: 0, width: 1200, height: 80)
+    let wMenu = AXEngine.VisibleWindowZEntry(windowId: 2, pid: 51, bundleId: "com.apple.controlcenter", layer: 25, width: 400, height: 40)
+    let wTiny = AXEngine.VisibleWindowZEntry(windowId: 3, pid: 52, bundleId: "com.example.Tiny", layer: 0, width: 20, height: 20)
+
+    // 1. Already background (both by windowId and by pid)
+    check(
+        AXEngine.planSendToBack(zOrderFrontToBack: [wDock, wMenu, wTiny, wOtherApp, wFront], targetPid: 100, targetWindowId: 10) == .alreadyBackground &&
+        AXEngine.planSendToBack(zOrderFrontToBack: [wOtherApp, wFront], targetPid: 100, targetWindowId: nil) == .alreadyBackground,
+        "v3.4.4 planSendToBack returns .alreadyBackground when another normal window is in front"
+    )
+
+    // 2. Promote same-app window
+    check(
+        AXEngine.planSendToBack(zOrderFrontToBack: [wDock, wFront, wSameApp, wOtherApp], targetPid: 100, targetWindowId: 10) ==
+            .promoteSameAppWindow(pid: 100, windowId: 11, bundleId: "com.example.AppA"),
+        "v3.4.4 planSendToBack promotes next same-app window when target window is frontmost"
+    )
+
+    // 3. Promote other app (skipping dock/controlcenter/tiny windows)
+    check(
+        AXEngine.planSendToBack(zOrderFrontToBack: [wDock, wMenu, wTiny, wFront, wSameApp, wOtherApp], targetPid: 100, targetWindowId: nil) ==
+            .promoteOtherApp(pid: 200, windowId: 20, bundleId: "com.example.AppB") &&
+        AXEngine.planSendToBack(zOrderFrontToBack: [wDock, wFront, wTiny, wOtherApp], targetPid: 100, targetWindowId: 10) ==
+            .promoteOtherApp(pid: 200, windowId: 20, bundleId: "com.example.AppB"),
+        "v3.4.4 planSendToBack promotes next normal window from another app, skipping system UI and tiny windows"
+    )
+
+    // 4. No other window
+    check(
+        AXEngine.planSendToBack(zOrderFrontToBack: [wDock, wFront, wTiny], targetPid: 100, targetWindowId: 10) == .noOtherWindow &&
+        AXEngine.planSendToBack(zOrderFrontToBack: [], targetPid: 100, targetWindowId: 10) == .noOtherWindow,
+        "v3.4.4 planSendToBack returns .noOtherWindow when only target window exists"
+    )
+
+    // 5. ChromeBridge.sendWindowToBackScript compiles cleanly via osacompile and contains expected markers
+    let s2bScript = ChromeBridge.sendWindowToBackScript()
+    let tmpScpt = "/private/tmp/tandem-s2b-\(getpid()).scpt"
+    let tmpSrc = "/private/tmp/tandem-s2b-\(getpid()).applescript"
+    defer {
+        try? FileManager.default.removeItem(atPath: tmpScpt)
+        try? FileManager.default.removeItem(atPath: tmpSrc)
+    }
+    var compileOK = false
+    if let _ = try? s2bScript.write(toFile: tmpSrc, atomically: true, encoding: .utf8) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osacompile")
+        p.arguments = ["-o", tmpScpt, tmpSrc]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        compileOK = (p.terminationStatus == 0)
+    }
+    check(
+        compileOK &&
+        s2bScript.contains("ALREADY_BACKGROUND") &&
+        s2bScript.contains("TUCKED_BEHIND_CHROME_WINDOW") &&
+        s2bScript.contains("ONLY_CHROME_WINDOW") &&
+        s2bScript.contains("set index of window 2 to 1"),
+        "v3.4.4 sendWindowToBackScript compiles cleanly with osacompile and contains expected markers"
+    )
+
+    // 6. MCPProtocol schema exposes send_to_back on cu_scope and cu_chrome (property + action enum)
+    let allDefs = MCPServer.toolDefinitions(profile: .full)
+    let minDefs = MCPServer.toolDefinitions(profile: .minimal)
+    let scopeProps = ((allDefs.first { ($0["name"] as? String) == "cu_scope" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let chromeProps = ((allDefs.first { ($0["name"] as? String) == "cu_chrome" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    check(
+        allDefs.count == 16 &&
+        minDefs.count == 4 &&
+        scopeProps["send_to_back"] != nil &&
+        chromeProps["send_to_back"] != nil &&
+        chromeActions.contains("send_to_back") &&
+        MCPServer.serverInstructions.utf8.count < 2048,
+        "v3.4.4 MCP schema exposes send_to_back on cu_scope and cu_chrome while keeping 16/4 tools and <2KB instructions"
+    )
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -4723,6 +4806,7 @@ struct TandemTestsRunner {
             await runV33EcosystemControlsTests()
             await runV34TelemetryAndRLTests()
             await runV343TelemetryLogAuditTests()
+            runV344SendToBackTests()
             runCTandemFastTests()
         } catch {
             failedTests += 1

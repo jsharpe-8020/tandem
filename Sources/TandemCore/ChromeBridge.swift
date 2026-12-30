@@ -1352,6 +1352,176 @@ public final class ChromeBridge {
         """#
     }
 
+    public static func sendWindowToBackScript() -> String {
+        return #"""
+        on run argv
+            set chromeWinIdStr to item 1 of argv
+            set tabIdStr to item 2 of argv
+            set wIdx to (item 3 of argv) as integer
+            tell application "Google Chrome"
+                if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set targetWin to missing value
+                if chromeWinIdStr is not "" then
+                    repeat with w in windows
+                        if ((id of w) as text) = chromeWinIdStr then
+                            set targetWin to w
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+                if targetWin is missing value and tabIdStr is not "" then
+                    repeat with w in windows
+                        try
+                            set matchedTab to tab id tabIdStr of w
+                            set targetWin to w
+                            exit repeat
+                        end try
+                    end repeat
+                    if targetWin is missing value then
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                if ((id of t) as text) = tabIdStr then
+                                    set targetWin to w
+                                    exit repeat
+                                end if
+                            end repeat
+                            if targetWin is not missing value then exit repeat
+                        end repeat
+                    end if
+                end if
+                if targetWin is missing value then
+                    if wIdx > 0 then
+                        if wIdx > (count of windows) then error "NO_CHROME_WINDOW"
+                        set targetWin to window wIdx
+                    else
+                        set targetWin to front window
+                    end if
+                end if
+                set targetWinId to (id of targetWin) as text
+                set targetIdx to index of targetWin
+                set us to character id 31
+                if targetIdx > 1 then
+                    return "ALREADY_BACKGROUND" & us & targetWinId & us & (targetIdx as text)
+                end if
+                if (count of windows) >= 2 then
+                    set behindWin to window 2
+                    set promotedId to (id of behindWin) as text
+                    set index of window 2 to 1
+                    return "TUCKED_BEHIND_CHROME_WINDOW" & us & targetWinId & us & promotedId
+                end if
+                return "ONLY_CHROME_WINDOW" & us & targetWinId & us & "1"
+            end tell
+        end run
+        """#
+    }
+
+    private static func restoreFrontAppIfChromeStoleFocus(
+        _ prev: NSRunningApplication?,
+        pollMs: Int = 0
+    ) {
+        guard let prev, !prev.isTerminated, prev.bundleIdentifier != "com.google.Chrome" else { return }
+        if AXEngine.liveFrontmostApp()?.bundleIdentifier == "com.google.Chrome" {
+            _ = prev.activate()
+            return
+        }
+        guard pollMs > 0 else { return }
+        let deadline = Date().addingTimeInterval(Double(pollMs) / 1000.0)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.025)
+            if AXEngine.liveFrontmostApp()?.bundleIdentifier == "com.google.Chrome" {
+                _ = prev.activate()
+                return
+            }
+        }
+    }
+
+    public func sendWindowToBack(
+        chromeWindowId: Int? = nil,
+        tabId: Int? = nil,
+        windowIndex: Int? = nil,
+        fallbackPromoteApp: (() -> [String: Any])? = nil
+    ) throws -> [String: Any] {
+        try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: nil, tabId: tabId)
+        if let cw = chromeWindowId, cw < 1 {
+            throw CUError(.invalidParams, "chrome_window_id must be >= 1 (got \(cw)).")
+        }
+        let prevFrontApp = AXEngine.liveFrontmostApp()
+        defer {
+            ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 0)
+        }
+        let cwStr = chromeWindowId.map(String.init) ?? ""
+        let tidStr = tabId.map(String.init) ?? ""
+        let wIdxVal = windowIndex ?? 0
+        let res = try runAppleScript(
+            ChromeBridge.sendWindowToBackScript(),
+            args: [cwStr, tidStr, String(wIdxVal)],
+            timeoutSec: 4.0
+        )
+        if res.exitCode != 0 {
+            throw mapAppleScriptError(res.stderr)
+        }
+        let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+            .split(separator: Character(UnicodeScalar(31)), maxSplits: 2, omittingEmptySubsequences: false)
+            .map(String.init)
+        let status = parts.count > 0 ? parts[0] : ""
+        let winIdInt = parts.count > 1 ? ChromeBridge.parseAppleScriptInt(parts[1]) : nil
+        let thirdVal = parts.count > 2 ? parts[2] : ""
+
+        switch status {
+        case "ALREADY_BACKGROUND":
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "send_to_back",
+                "tucked": false,
+                "already_background": true,
+                "reason": "already_background"
+            ]
+            if let w = winIdInt { out["chrome_window_id"] = w }
+            return out
+        case "TUCKED_BEHIND_CHROME_WINDOW":
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "send_to_back",
+                "tucked": true,
+                "already_background": false,
+                "reason": "tucked_behind_chrome_window"
+            ]
+            if let w = winIdInt { out["chrome_window_id"] = w }
+            if let p = ChromeBridge.parseAppleScriptInt(thirdVal) { out["promoted_chrome_window_id"] = p }
+            return out
+        case "ONLY_CHROME_WINDOW":
+            if AXEngine.liveFrontmostApp()?.bundleIdentifier != "com.google.Chrome" {
+                var out: [String: Any] = [
+                    "ok": true,
+                    "action": "send_to_back",
+                    "tucked": false,
+                    "already_background": true,
+                    "reason": "already_behind_other_app"
+                ]
+                if let w = winIdInt { out["chrome_window_id"] = w }
+                return out
+            }
+            if let fallback = fallbackPromoteApp {
+                var merged = fallback()
+                merged["ok"] = true
+                merged["action"] = "send_to_back"
+                if let w = winIdInt { merged["chrome_window_id"] = w }
+                return merged
+            }
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "send_to_back",
+                "tucked": false,
+                "already_background": false,
+                "reason": "no_other_window"
+            ]
+            if let w = winIdInt { out["chrome_window_id"] = w }
+            return out
+        default:
+            throw CUError(.actionFailed, "Unexpected send_to_back response: \(status)")
+        }
+    }
+
     private func waitForTabReady(
         tabId: Int?,
         windowIndex: Int?,
@@ -1418,7 +1588,7 @@ public final class ChromeBridge {
     public func ensureChromeLaunched(background: Bool) {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter { !$0.isTerminated }
         guard running.isEmpty else { return }
-        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        let prevFrontApp: NSRunningApplication? = background ? AXEngine.liveFrontmostApp() : nil
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = background ? ["-g", "-b", "com.google.Chrome"] : ["-b", "com.google.Chrome"]
@@ -1434,9 +1604,8 @@ public final class ChromeBridge {
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
-           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
-            prev.activate()
+        if background {
+            ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 200)
         }
     }
 
@@ -1454,11 +1623,10 @@ public final class ChromeBridge {
         }
 
         ensureChromeLaunched(background: background)
-        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        let prevFrontApp: NSRunningApplication? = background ? AXEngine.liveFrontmostApp() : nil
         defer {
-            if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
-               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
-                prev.activate()
+            if background {
+                ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 0)
             }
         }
 
@@ -1472,6 +1640,9 @@ public final class ChromeBridge {
         )
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
+        }
+        if background {
+            ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 120)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
             .split(separator: Character(UnicodeScalar(31)), maxSplits: 6, omittingEmptySubsequences: false)
@@ -1551,11 +1722,10 @@ public final class ChromeBridge {
         }
 
         ensureChromeLaunched(background: background)
-        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        let prevFrontApp: NSRunningApplication? = background ? AXEngine.liveFrontmostApp() : nil
         defer {
-            if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
-               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
-                prev.activate()
+            if background {
+                ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 0)
             }
         }
 
@@ -1567,6 +1737,9 @@ public final class ChromeBridge {
         )
         if res.exitCode != 0 {
             throw mapAppleScriptError(res.stderr)
+        }
+        if background {
+            ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 250)
         }
         let parts = res.stdout.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
             .split(separator: Character(UnicodeScalar(31)), maxSplits: 5, omittingEmptySubsequences: false)

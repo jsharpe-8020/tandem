@@ -1202,7 +1202,7 @@ public final class CUSession {
                 preExistingWinIds.formUnion(ax.allWindowIds(forPid: running.processIdentifier))
             }
 
-            let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+            let prevFrontApp: NSRunningApplication? = background ? AXEngine.liveFrontmostApp() : nil
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = !background
             cfg.addsToRecentItems = !background
@@ -1210,7 +1210,7 @@ public final class CUSession {
             let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
 
             if background, let prev = prevFrontApp, prev.processIdentifier != launched.processIdentifier,
-               NSWorkspace.shared.frontmostApplication?.processIdentifier == launched.processIdentifier {
+               AXEngine.liveFrontmostApp()?.processIdentifier == launched.processIdentifier {
                 prev.activate()
             }
 
@@ -1227,7 +1227,7 @@ public final class CUSession {
             }
 
             if background, let prev = prevFrontApp, prev.processIdentifier != launched.processIdentifier,
-               NSWorkspace.shared.frontmostApplication?.processIdentifier == launched.processIdentifier {
+               AXEngine.liveFrontmostApp()?.processIdentifier == launched.processIdentifier {
                 prev.activate()
             }
 
@@ -1338,7 +1338,9 @@ public final class CUSession {
         let widNum = (args["window_id"] as? NSNumber)?.uint32Value
         var wid = widNum.map { CGWindowID($0) }
         let bid = args["bundle_id"] as? String
-        if wid == nil, let chromeTabId = try parseStrictInt(args["chrome_tab_id"]) {
+        let chromeTabId = try parseStrictInt(args["chrome_tab_id"])
+        var resolvedChromeWinId: Int? = nil
+        if wid == nil, let chromeTabId {
             guard chromeTabId >= 1 else {
                 throw CUError(.invalidParams, "cu_scope chrome_tab_id must be >= 1 (got \(chromeTabId)).")
             }
@@ -1348,6 +1350,7 @@ public final class CUSession {
                let winItems = tabsOut["windows"] as? [[String: Any]],
                let matchedTab = tabItems.first(where: { ($0["tab_id"] as? Int) == chromeTabId }),
                let targetChromeWinId = matchedTab["chrome_window_id"] as? Int {
+                resolvedChromeWinId = targetChromeWinId
                 let cgWins = ax.listWindows(policy: policy, filterPid: proc.pid).map { ($0.windowId, $0.frame) }
                 let chromeWins: [(chromeWindowId: Int, bounds: GlobalRect?)] = winItems.compactMap { entry in
                     guard let cwId = entry["chrome_window_id"] as? Int else { return nil }
@@ -1369,7 +1372,8 @@ public final class CUSession {
                 throw CUError(.outOfScope, "Chrome tab \(chromeTabId) could not be resolved to an open macOS Chrome window. Refresh cu_chrome(action:'tabs') and retry.")
             }
         }
-        let background = (args["background"] as? Bool) ?? false
+        let sendToBack = (args["send_to_back"] as? Bool) ?? false
+        let background = sendToBack ? true : ((args["background"] as? Bool) ?? false)
         let focus = background ? false : ((args["focus"] as? Bool) ?? true)
 
         let resolved = try ax.resolveWindow(windowId: wid, bundleId: bid, policy: policy)
@@ -1385,6 +1389,19 @@ public final class CUSession {
                 preview: "cu_scope -> \(desc.bundleId) (\(desc.windowId))",
                 extraDetails: ["injection_signals": taint.signals, "taint_origin": taint.origin ?? ""]
             )
+        }
+
+        var sendToBackResult: [String: Any]? = nil
+        if sendToBack && background {
+            if desc.bundleId.lowercased() == "com.google.chrome" {
+                sendToBackResult = (try? chromeBridge.sendWindowToBack(
+                    chromeWindowId: resolvedChromeWinId,
+                    tabId: chromeTabId,
+                    fallbackPromoteApp: { self.ax.sendWindowToBack(targetPid: desc.pid, targetWindowId: desc.windowId, policy: self.policy) }
+                )) ?? ax.sendWindowToBack(targetPid: desc.pid, targetWindowId: desc.windowId, policy: policy)
+            } else {
+                sendToBackResult = ax.sendWindowToBack(targetPid: desc.pid, targetWindowId: desc.windowId, policy: policy)
+            }
         }
 
         let prevWindowId = scopedWindowId
@@ -1478,6 +1495,9 @@ public final class CUSession {
             "ax_node_count": snap.nodes.count,
             "focus_ref": snap.focusRef as Any
         ]
+        if let sendToBackResult {
+            scopePayload["send_to_back"] = sendToBackResult
+        }
         if isBrowser {
             scopePayload["web_area_hydrated"] = webHydrated
         }
@@ -3637,8 +3657,8 @@ public final class CUSession {
             throw CUError(.invalidParams, "cu_chrome chrome_window_id must be >= 1 (got \(chromeWinIdParam)).")
         }
 
-        // Allow Chrome actions carrying tab_id (or tabs/close_tab/close_window/headless_scrape/network_*) even while scoped to another app so agents don't call cu_release mid-job.
-        let carriesExplicitTarget = explicitTabId != nil || chromeWinIdParam != nil || ["tabs", "close_tab", "close_window", "headless_scrape", "network_responses", "network_body"].contains(action)
+        // Allow Chrome actions carrying tab_id (or tabs/send_to_back/close_tab/close_window/headless_scrape/network_*) even while scoped to another app so agents don't call cu_release mid-job.
+        let carriesExplicitTarget = explicitTabId != nil || chromeWinIdParam != nil || ["tabs", "send_to_back", "close_tab", "close_window", "headless_scrape", "network_responses", "network_body"].contains(action)
         if !carriesExplicitTarget, let activeBundle = scopedBundleId, activeBundle.lowercased() != "com.google.chrome" {
             throw CUError(.outOfScope, "Session is scoped to '\(activeBundle)'. Pass tab_id explicitly or release scope before targeting default Chrome tabs.")
         }
@@ -3653,9 +3673,10 @@ public final class CUSession {
             return nil
         }()
 
+        let sendToBack = (args["send_to_back"] as? Bool) ?? false
         let bg: Bool = {
             if let b = args["background"] as? Bool { return b }
-            if action == "new_tab" || action == "new_window" { return true }
+            if action == "new_tab" || action == "new_window" || action == "send_to_back" { return true }
             if action == "focus_tab" { return scopedBackground }
             return false
         }()
@@ -3763,6 +3784,16 @@ public final class CUSession {
         }
 
         chromeBridge.resetOsaExecMs()
+        let preActionTuckActions: Set<String> = ["navigate", "eval", "dom_snapshot", "extract_page", "click_index", "type_index", "fill_fields", "upload_file", "focus_tab"]
+        var preActionTuckResult: [String: Any]? = nil
+        if sendToBack && preActionTuckActions.contains(action) && (action != "focus_tab" || bg) {
+            preActionTuckResult = try? chromeBridge.sendWindowToBack(
+                chromeWindowId: chromeWinIdParam,
+                tabId: tabId,
+                windowIndex: wIdx,
+                fallbackPromoteApp: chromeProc.map { proc in { self.ax.sendWindowToBack(targetPid: proc.pid, targetWindowId: nil, policy: self.policy) } }
+            )
+        }
         defer {
             let osaMs = chromeBridge.consumeOsaExecMs()
             if osaMs > 0 {
@@ -4201,8 +4232,18 @@ public final class CUSession {
                     recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
                 }
             }
+        case "send_to_back":
+            out = try chromeBridge.sendWindowToBack(
+                chromeWindowId: chromeWinIdParam,
+                tabId: tabId,
+                windowIndex: wIdx,
+                fallbackPromoteApp: chromeProc.map { proc in { self.ax.sendWindowToBack(targetPid: proc.pid, targetWindowId: nil, policy: self.policy) } }
+            )
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors|network_responses|network_body|headless_scrape.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|send_to_back|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors|network_responses|network_body|headless_scrape.")
+        }
+        if let preActionTuckResult {
+            out["send_to_back"] = preActionTuckResult
         }
 
         if let expectSpec, ["navigate", "eval", "upload_file", "click_index", "type_index", "fill_fields", "webmcp_call"].contains(action) {
