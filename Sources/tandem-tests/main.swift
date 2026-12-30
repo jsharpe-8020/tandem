@@ -4474,6 +4474,91 @@ private func runCTandemFastTests() {
           props["filter_url"] != nil &&
           props["capture_network"] != nil,
           "cu_chrome schema exposes network_responses, network_body, headless_scrape, and clean properties")
+
+    // 9. v3.4.2 uploadFileScript async-modal two-pass (trigger opens modal asynchronously; pass 2 uploads without re-clicking)
+    let upCtx = JSContext()!
+    upCtx.evaluateScript("""
+      var location = { href: 'https://www.linkedin.com/article/edit/123/' };
+      var window = {};
+      var triggerClicks = 0;
+      var modalMounted = false;
+      function atob(s) { return 'PNG'; }
+      function File(parts, name, opts) { this.parts = parts; this.name = name; this.type = opts && opts.type; }
+      function DataTransfer() { var arr = []; this.items = { add: function(f) { arr.push(f); } }; this.files = arr; }
+      function Event(type, opts) { this.type = type; }
+      function HTMLInputElement() {}
+      HTMLInputElement.prototype.click = function() {};
+      var trigBtn = {
+        tagName: 'BUTTON', id: 'open-modal', innerText: 'Upload from computer',
+        getAttribute: function(k) { return k === 'aria-label' ? 'Upload from computer' : null; },
+        click: function() { triggerClicks++; }
+      };
+      var lateFileInput = {
+        tagName: 'INPUT', type: 'file', accept: 'image/png', isConnected: true, files: [],
+        getAttribute: function() { return null; },
+        dispatchEvent: function() {}
+      };
+      var document = {
+        title: 'Edit article',
+        body: { tagName: 'BODY', children: [], appendChild: function() {}, removeChild: function() {} },
+        querySelectorAll: function(sel) {
+          if (sel === '#open-modal') return [trigBtn];
+          if (sel === 'input[type="file"]' || sel === '#late-file') return modalMounted ? [lateFileInput] : [];
+          return [];
+        }
+      };
+    """)
+    let pass1JS = ChromeBridge.uploadFileScript(
+        base64: "UE5H",
+        fileName: "cover.png",
+        mimeType: "image/png",
+        fileExt: "png",
+        selector: "#late-file",
+        triggerSelector: "#open-modal"
+    )
+    let pass1Raw = upCtx.evaluateScript(pass1JS)?.toString() ?? ""
+    let pass1Obj = pass1Raw.data(using: .utf8).flatMap { JSONCodec.parseObject($0) } ?? [:]
+    let pass1Clicks = upCtx.evaluateScript("triggerClicks")?.toInt32() ?? -1
+    upCtx.evaluateScript("modalMounted = true;")
+    let pass2JS = ChromeBridge.uploadFileScript(
+        base64: "UE5H",
+        fileName: "cover.png",
+        mimeType: "image/png",
+        fileExt: "png",
+        selector: "#late-file",
+        triggerSelector: ""
+    )
+    let pass2Raw = upCtx.evaluateScript(pass2JS)?.toString() ?? ""
+    let pass2Obj = pass2Raw.data(using: .utf8).flatMap { JSONCodec.parseObject($0) } ?? [:]
+    let pass2Clicks = upCtx.evaluateScript("triggerClicks")?.toInt32() ?? -1
+    check((pass1Obj["ok"] as? Bool) == false &&
+          (pass1Obj["error"] as? String) == "NO_FILE_INPUT" &&
+          (pass1Obj["used_trigger"] as? Bool) == true &&
+          pass1Clicks == 1 &&
+          (pass2Obj["ok"] as? Bool) == true &&
+          (pass2Obj["files_count"] as? NSNumber)?.intValue == 1 &&
+          pass2Clicks == 1,
+          "v3.4.2 uploadFileScript async-modal two-pass succeeds without re-clicking trigger")
+
+    // 10. v3.4.2 CUSession runtime eval-streak nudge (preserves type_index nudge and ignores nested inScript calls)
+    let streakSess = CUSession(startEventTap: false)
+    let e1 = streakSess.recordChromeOptimizationStreak(action: "eval", tabId: 10)
+    let e2 = streakSess.recordChromeOptimizationStreak(action: "eval", tabId: 10)
+    let eInScript = streakSess.recordChromeOptimizationStreak(action: "eval", tabId: 10, inScript: true)
+    let e3 = streakSess.recordChromeOptimizationStreak(action: "eval", tabId: 10)
+    let afterNav = streakSess.recordChromeOptimizationStreak(action: "navigate", tabId: 10)
+    let eReset = streakSess.recordChromeOptimizationStreak(action: "eval", tabId: 10)
+    let t1 = streakSess.recordChromeOptimizationStreak(action: "type_index", tabId: 10)
+    let t2 = streakSess.recordChromeOptimizationStreak(action: "type_index", tabId: 10)
+    check(e1 == nil &&
+          e2 == nil &&
+          eInScript == nil &&
+          (e3?.contains("cu_script") == true) &&
+          afterNav == nil &&
+          eReset == nil &&
+          t1 == nil &&
+          (t2?.contains("fill_fields") == true),
+          "v3.4.2 CUSession emits cu_script hint after 3 consecutive evals, skips inScript, resets on navigate, preserves fill_fields hint")
 }
 
 @main

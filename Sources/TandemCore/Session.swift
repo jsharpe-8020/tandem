@@ -159,6 +159,8 @@ public final class CUSession {
     private var lastSnapshotBounds: GlobalRect?
     private var lastTypeIndexTabId: Int?
     private var consecTypeIndexCount: Int = 0
+    private var lastEvalTabId: Int?
+    private var consecEvalCount: Int = 0
     private lazy var scriptEngine: ScriptEngine = {
         ScriptEngine(watchdog: input.watchdog) { [weak self] toolName, toolArgs in
             guard let self else {
@@ -818,7 +820,7 @@ public final class CUSession {
             case "cu_run":
                 resp = try handleRun(args, intermediateStateChanged: &internalStateChanged, timer: timer)
             case "cu_chrome":
-                resp = try handleChrome(args, timer: timer)
+                resp = try handleChrome(args, timer: timer, inScript: bypassGate)
             case "cu_file_pick":
                 resp = try handleFilePick(args)
             case "cu_script":
@@ -3545,7 +3547,49 @@ public final class CUSession {
         return nil
     }
 
-    private func handleChrome(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
+    /// Track consecutive unbatched `type_index`/`eval` calls on the same tab and return a runtime optimization hint when warranted.
+    public func recordChromeOptimizationStreak(action: String, tabId: Int?, inScript: Bool = false) -> String? {
+        if inScript {
+            return nil
+        }
+        return stateLock.withLock {
+            if action == "type_index" {
+                lastEvalTabId = nil
+                consecEvalCount = 0
+                if let tabId, lastTypeIndexTabId == tabId {
+                    consecTypeIndexCount += 1
+                } else {
+                    lastTypeIndexTabId = tabId
+                    consecTypeIndexCount = 1
+                }
+                if consecTypeIndexCount >= 2 {
+                    return "Batch multiple fields on the same tab with cu_chrome(action:'fill_fields', fields:[{index,text}]) to avoid repeated OSA roundtrips."
+                }
+                return nil
+            } else if action == "eval" {
+                lastTypeIndexTabId = nil
+                consecTypeIndexCount = 0
+                if let tabId, lastEvalTabId == tabId {
+                    consecEvalCount += 1
+                } else {
+                    lastEvalTabId = tabId
+                    consecEvalCount = 1
+                }
+                if consecEvalCount >= 3 {
+                    return "Detected \(consecEvalCount) consecutive cu_chrome.eval calls on this tab. Batch multi-step click -> wait -> inspect flows into one cu_script call (with cu.sleep or cu.chromeWait) to avoid ~5-8s/turn LLM waits."
+                }
+                return nil
+            } else {
+                lastTypeIndexTabId = nil
+                consecTypeIndexCount = 0
+                lastEvalTabId = nil
+                consecEvalCount = 0
+                return nil
+            }
+        }
+    }
+
+    private func handleChrome(_ args: [String: Any], timer: PhaseTimer? = nil, inScript: Bool = false) throws -> ToolResponse {
         try checkKillLatch(for: "cu_chrome")
         input.watchdog.armKillOnly()
 
@@ -4206,25 +4250,9 @@ public final class CUSession {
             }
         }
 
-        if action == "type_index" {
-            let effTabId = (out["tab_id"] as? Int) ?? tabId
-            let showHint: Bool = stateLock.withLock {
-                if let effTabId, lastTypeIndexTabId == effTabId {
-                    consecTypeIndexCount += 1
-                } else {
-                    lastTypeIndexTabId = effTabId
-                    consecTypeIndexCount = 1
-                }
-                return consecTypeIndexCount >= 2
-            }
-            if showHint {
-                out["optimization_hint"] = "Batch multiple fields on the same tab with cu_chrome(action:'fill_fields', fields:[{index,text}]) to avoid repeated OSA roundtrips."
-            }
-        } else {
-            stateLock.withLock {
-                lastTypeIndexTabId = nil
-                consecTypeIndexCount = 0
-            }
+        let effTabId = (out["tab_id"] as? Int) ?? tabId
+        if let hint = recordChromeOptimizationStreak(action: action, tabId: effTabId, inScript: inScript) {
+            out["optimization_hint"] = hint
         }
 
         let openOwnedCount = ownedResources.ephemeralUnpinnedChromeTabCount()

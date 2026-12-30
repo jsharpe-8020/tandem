@@ -4213,7 +4213,139 @@ public final class ChromeBridge {
             }
         }
 
-        let js = """
+        let js = ChromeBridge.uploadFileScript(
+            base64: b64,
+            fileName: fileName,
+            mimeType: mimeType,
+            fileExt: fileExt,
+            selector: trimmedSelector,
+            triggerSelector: trimmedTrigger,
+            dropSelector: trimmedDrop,
+            expectedDomHash: expectedDomHashTrimmed
+        )
+
+        var execResult = try executeAtomicJSFromFile(
+            js,
+            windowIndex: windowIndex,
+            tabIndex: tabIndex,
+            tabId: tabId,
+            expectedUrlContains: expectedUrlContains,
+            timeoutSec: 15.0
+        )
+        guard var data = execResult.payload.data(using: .utf8),
+              var parsed = JSONCodec.parseObject(data) else {
+            throw CUError(.actionFailed, "Unexpected upload_file response from Chrome.")
+        }
+
+        // Async-modal two-pass: if trigger_selector clicked a button that mounts <input type="file">
+        // asynchronously (e.g., LinkedIn "Upload from computer" or X "Media" modal), poll briefly
+        // WITHOUT re-clicking the trigger button.
+        let triggerClicked = (parsed["used_trigger"] as? Bool) == true
+        var triggerWaitMs: Double?
+        if (parsed["error"] as? String) == "NO_FILE_INPUT" && triggerClicked {
+            let pollJS = ChromeBridge.uploadFileScript(
+                base64: b64,
+                fileName: fileName,
+                mimeType: mimeType,
+                fileExt: fileExt,
+                selector: trimmedSelector,
+                triggerSelector: "",
+                dropSelector: "",
+                expectedDomHash: nil
+            )
+            let pollStart = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<8 {
+                Thread.sleep(forTimeInterval: 0.1)
+                execResult = try executeAtomicJSFromFile(
+                    pollJS,
+                    windowIndex: windowIndex,
+                    tabIndex: tabIndex,
+                    tabId: tabId,
+                    expectedUrlContains: expectedUrlContains,
+                    timeoutSec: 15.0
+                )
+                guard let nextData = execResult.payload.data(using: .utf8),
+                      let nextParsed = JSONCodec.parseObject(nextData) else {
+                    continue
+                }
+                data = nextData
+                parsed = nextParsed
+                parsed["used_trigger"] = true
+                if (parsed["ok"] as? Bool) == true {
+                    triggerWaitMs = ((CFAbsoluteTimeGetCurrent() - pollStart) * 1000.0).rounded()
+                    break
+                }
+                if (parsed["error"] as? String) != "NO_FILE_INPUT" {
+                    break
+                }
+            }
+            if triggerWaitMs == nil {
+                triggerWaitMs = ((CFAbsoluteTimeGetCurrent() - pollStart) * 1000.0).rounded()
+            }
+        }
+        if let errTag = parsed["error"] as? String {
+            if errTag == "BLOCKED_SCHEME" {
+                throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome upload_file.")
+            }
+            if errTag == "DOM_HASH_MISMATCH" {
+                let exp = parsed["expected_dom_hash"] as? String ?? ""
+                let act = parsed["actual_dom_hash"] as? String ?? ""
+                throw CUError(
+                    .stateMismatch,
+                    "Chrome DOM changed before upload_file (expected dom_hash '\(exp)', actual '\(act)'). Capture a fresh dom_snapshot before retrying.",
+                    details: ["expected_dom_hash": exp, "actual_dom_hash": act]
+                )
+            }
+            if errTag == "NO_FILE_INPUT" {
+                var details: [String: Any] = [:]
+                if let cands = parsed["candidates"] as? [[String: Any]], !cands.isEmpty {
+                    details["candidates"] = cands
+                }
+                if let hint = parsed["hint"] as? String, !hint.isEmpty {
+                    details["hint"] = hint
+                }
+                if triggerClicked {
+                    details["used_trigger"] = true
+                }
+                if let triggerWaitMs {
+                    details["trigger_wait_ms"] = triggerWaitMs
+                }
+                throw CUError(
+                    .actionFailed,
+                    "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Pass trigger_selector for an upload button, drop_selector for a dropzone, or cu_file_pick if an NSOpenPanel opened.",
+                    details: details
+                )
+            }
+            if errTag == "NO_DROP_TARGET" {
+                throw CUError(.actionFailed, "No element matched drop_selector '\(trimmedDrop)' in target Chrome tab.")
+            }
+            if errTag == "JS_EXCEPTION" {
+                let msg = parsed["message"] as? String ?? "JavaScript exception"
+                throw CUError(.actionFailed, "Chrome upload_file threw JS exception: \(msg)")
+            }
+            throw CUError(.actionFailed, "Chrome upload_file failed: \(errTag)")
+        }
+        parsed["action"] = "upload_file"
+        parsed["url"] = execResult.url
+        parsed["title"] = execResult.title
+        if let triggerWaitMs { parsed["trigger_wait_ms"] = triggerWaitMs }
+        if let tid = execResult.tabId { parsed["tab_id"] = tid }
+        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
+        return parsed
+    }
+
+    public static func uploadFileScript(
+        base64: String,
+        fileName: String,
+        mimeType: String,
+        fileExt: String,
+        selector: String = "",
+        triggerSelector: String = "",
+        dropSelector: String = "",
+        expectedDomHash: String? = nil
+    ) -> String {
+        let expectedDomHashTrimmed = expectedDomHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return """
         (() => {
           try {
             const href = (location.href || '').toLowerCase();
@@ -4252,13 +4384,13 @@ public final class ChromeBridge {
               return res;
             };
 
-            const selector = \(ChromeBridge.jsStringLiteral(trimmedSelector));
-            const triggerSelector = \(ChromeBridge.jsStringLiteral(trimmedTrigger));
-            const dropSelector = \(ChromeBridge.jsStringLiteral(trimmedDrop));
+            const selector = \(ChromeBridge.jsStringLiteral(selector));
+            const triggerSelector = \(ChromeBridge.jsStringLiteral(triggerSelector));
+            const dropSelector = \(ChromeBridge.jsStringLiteral(dropSelector));
             const fileName = \(ChromeBridge.jsStringLiteral(fileName));
             const mimeType = \(ChromeBridge.jsStringLiteral(mimeType));
             const fileExt = \(ChromeBridge.jsStringLiteral(fileExt));
-            const b64 = \(ChromeBridge.jsStringLiteral(b64));
+            const b64 = \(ChromeBridge.jsStringLiteral(base64));
 
             const bin = atob(b64);
             const bytes = new Uint8Array(bin.length);
@@ -4411,61 +4543,6 @@ public final class ChromeBridge {
           }
         })()
         """
-
-        let execResult = try executeAtomicJSFromFile(
-            js,
-            windowIndex: windowIndex,
-            tabIndex: tabIndex,
-            tabId: tabId,
-            expectedUrlContains: expectedUrlContains,
-            timeoutSec: 15.0
-        )
-        guard let data = execResult.payload.data(using: .utf8),
-              var parsed = JSONCodec.parseObject(data) else {
-            throw CUError(.actionFailed, "Unexpected upload_file response from Chrome.")
-        }
-        if let errTag = parsed["error"] as? String {
-            if errTag == "BLOCKED_SCHEME" {
-                throw CUError(.deniedApp, "Blocked restricted URL scheme inside cu_chrome upload_file.")
-            }
-            if errTag == "DOM_HASH_MISMATCH" {
-                let exp = parsed["expected_dom_hash"] as? String ?? ""
-                let act = parsed["actual_dom_hash"] as? String ?? ""
-                throw CUError(
-                    .stateMismatch,
-                    "Chrome DOM changed before upload_file (expected dom_hash '\(exp)', actual '\(act)'). Capture a fresh dom_snapshot before retrying.",
-                    details: ["expected_dom_hash": exp, "actual_dom_hash": act]
-                )
-            }
-            if errTag == "NO_FILE_INPUT" {
-                var details: [String: Any] = [:]
-                if let cands = parsed["candidates"] as? [[String: Any]], !cands.isEmpty {
-                    details["candidates"] = cands
-                }
-                if let hint = parsed["hint"] as? String, !hint.isEmpty {
-                    details["hint"] = hint
-                }
-                throw CUError(
-                    .actionFailed,
-                    "No <input type=\"file\"> found in target Chrome tab (including open Shadow DOM). Pass trigger_selector for an upload button, drop_selector for a dropzone, or cu_file_pick if an NSOpenPanel opened.",
-                    details: details
-                )
-            }
-            if errTag == "NO_DROP_TARGET" {
-                throw CUError(.actionFailed, "No element matched drop_selector '\(trimmedDrop)' in target Chrome tab.")
-            }
-            if errTag == "JS_EXCEPTION" {
-                let msg = parsed["message"] as? String ?? "JavaScript exception"
-                throw CUError(.actionFailed, "Chrome upload_file threw JS exception: \(msg)")
-            }
-            throw CUError(.actionFailed, "Chrome upload_file failed: \(errTag)")
-        }
-        parsed["action"] = "upload_file"
-        parsed["url"] = execResult.url
-        parsed["title"] = execResult.title
-        if let tid = execResult.tabId { parsed["tab_id"] = tid }
-        if let wid = execResult.chromeWindowId { parsed["chrome_window_id"] = wid }
-        return parsed
     }
 
     // MARK: - Internal Helpers
