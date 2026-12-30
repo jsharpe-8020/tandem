@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tandem",
+  "version": "3.4.0",
+  "description": "Native macOS computer use and zero-focus Google Chrome bridge over MCP. AX-first perception, Two-Player Mac background coexistence, exact-call approvals, and local PostHog telemetry.",
+  "author": {
+    "name": "John Sharpe (8020lab)"
+  },
+  "homepage": "https://github.com/jsharpe-8020/tandem",
+  "repository": "https://github.com/jsharpe-8020/tandem",
+  "license": "MIT",
+  "keywords": ["macos", "computer-use", "mcp", "chrome", "accessibility", "automation"]
+}

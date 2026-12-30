@@ -4840,6 +4840,238 @@ private func runV345DebriefReviewFixTests() {
     )
 }
 
+func runV35PondInsightsTests() throws {
+    // 1. ProcessAttribution.classify deterministic harness + host matching
+    let claudeGhostty = ProcessAttribution.classify(
+        chain: [
+            AncestorInfo(pid: 200, name: "claude", path: "/opt/homebrew/bin/claude"),
+            AncestorInfo(pid: 100, name: "Ghostty", path: "/Applications/Ghostty.app/Contents/MacOS/Ghostty")
+        ],
+        leafPid: 300,
+        bundleResolver: { $0 == 100 ? "com.mitchellh.ghostty" : nil }
+    )
+    check(
+        claudeGhostty.clientName == "claude"
+            && claudeGhostty.hostAppName == "Ghostty"
+            && claudeGhostty.hostBundleId == "com.mitchellh.ghostty"
+            && claudeGhostty.ownerLabel == "Claude Code (Ghostty, pid 100)",
+        "v3.5 ProcessAttribution classifies Claude Code in Ghostty (got \(claudeGhostty.ownerLabel))"
+    )
+
+    let agyRex = ProcessAttribution.classify(
+        chain: [
+            AncestorInfo(pid: 500, name: "agy", path: "/Users/me/.local/bin/agy"),
+            AncestorInfo(pid: 400, name: "Rex", path: "/Applications/Rex.app/Contents/MacOS/Rex")
+        ],
+        leafPid: 501
+    )
+    check(
+        agyRex.clientName == "antigravity"
+            && agyRex.hostAppName == "Rex"
+            && agyRex.ownerLabel == "Antigravity (Rex, pid 400)",
+        "v3.5 ProcessAttribution classifies Antigravity in Rex (got \(agyRex.ownerLabel))"
+    )
+
+    let cursorSelf = ProcessAttribution.classify(
+        chain: [AncestorInfo(pid: 700, name: "Cursor", path: "/Applications/Cursor.app/Contents/MacOS/Cursor")],
+        leafPid: 701
+    )
+    check(
+        cursorSelf.clientName == "cursor" && cursorSelf.ownerLabel == "Cursor (pid 700)",
+        "v3.5 ProcessAttribution classifies Cursor without duplicate host label (got \(cursorSelf.ownerLabel))"
+    )
+
+    let codexOnly = ProcessAttribution.classify(
+        chain: [AncestorInfo(pid: 800, name: "codex", path: "/usr/local/bin/codex")],
+        leafPid: 801
+    )
+    check(
+        codexOnly.clientName == "codex" && codexOnly.ownerLabel == "Codex (pid 800)",
+        "v3.5 ProcessAttribution classifies Codex CLI (got \(codexOnly.ownerLabel))"
+    )
+
+    let fallbackLocal = ProcessAttribution.classify(
+        chain: [AncestorInfo(pid: 900, name: "zsh", path: "/bin/zsh")],
+        leafPid: 901
+    )
+    check(
+        fallbackLocal.clientName == "local" && fallbackLocal.ownerLabel == "Local (pid 901)",
+        "v3.5 ProcessAttribution falls back cleanly to Local (got \(fallbackLocal.ownerLabel))"
+    )
+
+    let liveAttr = ProcessAttribution.current()
+    check(!liveAttr.ownerLabel.isEmpty, "v3.5 ProcessAttribution.current returns non-empty ownerLabel")
+
+    // 2. TandemSemver.isNewer
+    check(
+        TandemSemver.isNewer("3.5.0", than: "3.4.0")
+            && TandemSemver.isNewer("3.10.0", than: "3.9.9")
+            && TandemSemver.isNewer("v3.4.1", than: "3.4.0")
+            && !TandemSemver.isNewer("3.4.0", than: "3.4.0")
+            && !TandemSemver.isNewer("3.3.9", than: "3.4.0"),
+        "v3.5 TandemSemver.isNewer handles dotted versions and leading v"
+    )
+
+    // 3. ResourceLeaseTable owner labels & releaseAllClients
+    let leases = ResourceLeaseTable()
+    leases.registerClient("c1", label: "Claude Code (Ghostty)")
+    try leases.acquireWindow(42, clientId: "c1")
+    try leases.acquireTab(7, clientId: "c1")
+    var conflictMsg = ""
+    do {
+        try leases.acquireTab(7, clientId: "c2")
+    } catch let err as CUError {
+        conflictMsg = err.message
+    }
+    let snap = leases.snapshot()
+    let tabOwners = (snap["tab_owners"] as? [String: String]) ?? [:]
+    let released = leases.releaseAllClients()
+    let afterSnap = leases.snapshot()
+    check(
+        conflictMsg.contains("Claude Code (Ghostty)")
+            && tabOwners["7"] == "Claude Code (Ghostty)"
+            && released == 2
+            && ((afterSnap["windows"] as? [String: String]) ?? [:]).isEmpty
+            && ((afterSnap["tabs"] as? [String: String]) ?? [:]).isEmpty,
+        "v3.5 ResourceLeaseTable tracks owner labels and releases all clients"
+    )
+
+    // 4. ExactApprovalStore.deny blocks later approve/consume
+    let tmpBase = "/private/tmp/tdm-v35-\(getpid())"
+    let fm = FileManager.default
+    try? fm.removeItem(atPath: tmpBase)
+    try fm.createDirectory(atPath: tmpBase, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpBase) }
+
+    let aprStore = ExactApprovalStore(storePath: "\(tmpBase)/approvals.json")
+    let rec = try aprStore.issuePending(tool: "cu_chrome", args: ["action": "click_index", "index": 1], stateBinding: "sb1", reason: "destructive", preview: "Delete")
+    let denied = try aprStore.deny(id: rec.approvalId)
+    let approveAfterDenyFailed = (try? aprStore.approve(id: rec.approvalId)) == nil
+    let consumeAfterDenyFailed = (try? aprStore.consumeIfValid(token: rec.approvalId, tool: "cu_chrome", args: ["action": "click_index", "index": 1], stateBinding: "sb1")) == nil
+    check(
+        !denied.approved && denied.consumed && aprStore.listPending().isEmpty && approveAfterDenyFailed && consumeAfterDenyFailed,
+        "v3.5 ExactApprovalStore.deny marks consumed and blocks later approve/consume"
+    )
+
+    // 5. DaemonServer Unix-socket control seam
+    let sockPath = "\(tmpBase)/ctrl.sock"
+    try? fm.removeItem(atPath: sockPath)
+    let runtime = SharedRuntime()
+    runtime.leases.registerClient("demo-client", label: "Cursor (pid 123)")
+    try runtime.leases.acquireWindow(99, clientId: "demo-client")
+    let daemon = DaemonServer(socketPath: sockPath, profile: .full, runtime: runtime, startEventTapPerSession: false)
+    try daemon.start()
+    defer {
+        daemon.stop()
+        try? fm.removeItem(atPath: sockPath)
+    }
+    let statusReply = DaemonClient.sendControl(["tandem_control": "status"], socketPath: sockPath)
+    let releaseReply = DaemonClient.sendControl(["tandem_control": "release_all"], socketPath: sockPath)
+    let statusAfter = DaemonClient.sendControl(["tandem_control": "status"], socketPath: sockPath)
+    let winAfter = ((statusAfter?["leases"] as? [String: Any])?["windows"] as? [String: Any]) ?? [:]
+    check(
+        (statusReply?["ok"] as? Bool) == true
+            && (statusReply?["version"] as? String) == MCPServer.serverVersion
+            && (releaseReply?["released_count"] as? Int) == 1
+            && winAfter.isEmpty,
+        "v3.5 DaemonServer control seam handles status and release_all over AF_UNIX"
+    )
+
+    // 6. TandemInstaller against scratch HOME (idempotent, foreign-refusal, legacy cleanup, comments, Standard plist, uninstall --purge)
+    let scratchHome = "\(tmpBase)/home"
+    let fakeBin = "\(tmpBase)/fake-tandem"
+    try Data("#!/bin/sh\necho ok\n".utf8).write(to: URL(fileURLWithPath: fakeBin))
+    _ = Darwin.chmod(fakeBin, 0o755)
+    try fm.createDirectory(atPath: "\(scratchHome)/.claude", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(scratchHome)/.cursor", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(scratchHome)/.codex", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(scratchHome)/.hermes", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(scratchHome)/.gemini", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(scratchHome)/Library/Application Support/Code/User", withIntermediateDirectories: true)
+
+    // Seed foreign server in Cursor (must refuse) + legacy agy-cu in Claude (must remove) + comments in Codex & Hermes
+    try Data("{\"mcpServers\":{\"computer-use\":{\"command\":\"/usr/local/bin/other-cu\",\"args\":[]}}}\n".utf8)
+        .write(to: URL(fileURLWithPath: "\(scratchHome)/.cursor/mcp.json"))
+    try Data("{\"mcpServers\":{\"agy-cu\":{\"command\":\"\(scratchHome)/.gemini/config/plugins/computer-use/bin/agy-cu\",\"args\":[]}}}\n".utf8)
+        .write(to: URL(fileURLWithPath: "\(scratchHome)/.claude.json"))
+    try Data("# user codex comment\nmodel = \"o3\"\n\n# agy-cu:start\n[mcp_servers.agy-cu]\ncommand = \"old\"\n# agy-cu:end\n".utf8)
+        .write(to: URL(fileURLWithPath: "\(scratchHome)/.codex/config.toml"))
+    try Data("# user hermes comment\nmodel: test\nmcp_servers:\n  other:\n    command: \"foo\"\n".utf8)
+        .write(to: URL(fileURLWithPath: "\(scratchHome)/.hermes/config.yaml"))
+
+    let installer = TandemInstaller(homeDir: scratchHome, executablePath: fakeBin, repoRoot: nil, launchdAllowed: false)
+    let r1 = installer.install(withDaemon: true, dryRun: false)
+    let cursorAgent = r1.agents.first { $0["agent"] == "cursor" }
+    let claudeJson = (try? String(contentsOfFile: "\(scratchHome)/.claude.json", encoding: .utf8)) ?? ""
+    let codexToml = (try? String(contentsOfFile: "\(scratchHome)/.codex/config.toml", encoding: .utf8)) ?? ""
+    let hermesYaml = (try? String(contentsOfFile: "\(scratchHome)/.hermes/config.yaml", encoding: .utf8)) ?? ""
+    let plistText = (try? String(contentsOfFile: installer.launchAgentPlistPath, encoding: .utf8)) ?? ""
+
+    check(
+        r1.ok
+            && cursorAgent?["status"] == "refused_foreign"
+            && claudeJson.contains("\"computer-use\"") && !claudeJson.contains("\"agy-cu\"")
+            && codexToml.contains("# user codex comment") && codexToml.contains("# tandem:start") && !codexToml.contains("# agy-cu:start")
+            && hermesYaml.contains("# user hermes comment") && hermesYaml.contains("computer-use:") && hermesYaml.contains("other:")
+            && plistText.contains("<string>Standard</string>") && !plistText.contains("<string>Background</string>"),
+        "v3.5 TandemInstaller wires harnesses safely, preserves comments, migrates agy-cu, refuses foreign Cursor entry, uses ProcessType Standard"
+    )
+
+    // Idempotency check
+    let r2 = installer.install(withDaemon: true, dryRun: false)
+    let claudeAfter2 = r2.agents.first { $0["agent"] == "claude-code" }
+    check(claudeAfter2?["status"] == "already_installed", "v3.5 TandemInstaller second install is idempotent")
+
+    // Uninstall --purge cleans Tandem entries, plist, dataDir, and preserves foreign Cursor entry
+    let ru = installer.uninstall(purge: true, dryRun: false)
+    let cursorAfter = (try? String(contentsOfFile: "\(scratchHome)/.cursor/mcp.json", encoding: .utf8)) ?? ""
+    let codexAfter = (try? String(contentsOfFile: "\(scratchHome)/.codex/config.toml", encoding: .utf8)) ?? ""
+    check(
+        ru.ok
+            && cursorAfter.contains("/usr/local/bin/other-cu")
+            && !codexAfter.contains("# tandem:start") && codexAfter.contains("# user codex comment")
+            && !fm.fileExists(atPath: installer.launchAgentPlistPath)
+            && !fm.fileExists(atPath: installer.dataDir),
+        "v3.5 TandemInstaller uninstall --purge removes owned files and preserves foreign entries & comments"
+    )
+
+    // 7. TelemetryStore.computeNetSavings (120s outlier cap + honest negative net) & by_client insights
+    let evPath = "\(tmpBase)/events.jsonl"
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let now = Date()
+    let recentTS = iso.string(from: now.addingTimeInterval(-300))
+    let oldTS = iso.string(from: now.addingTimeInterval(-10 * 86_400))
+    let sampleLines = [
+        // Huge 500s outlier with big response -> capped at 120s, produces honest negative net_seconds and net_tokens
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(recentTS)\",\"session_id\":\"s1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":500000,\"response_bytes\":40000}}",
+        // Fast ok AX observe + nested script call in antigravity (10d ago -> only in month window)
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(oldTS)\",\"session_id\":\"s2\",\"distinct_id\":\"antigravity\",\"properties\":{\"tool\":\"cu_observe\",\"tool_action\":\"cu_observe.ax\",\"ok\":true,\"timing_ms\":10,\"response_bytes\":400,\"backend\":\"direct_ae\"}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(oldTS)\",\"session_id\":\"s2\",\"distinct_id\":\"antigravity\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":20,\"response_bytes\":100,\"in_script\":true}}"
+    ]
+    try (sampleLines.joined(separator: "\n") + "\n").write(toFile: evPath, atomically: true, encoding: .utf8)
+
+    let ns = TelemetryStore.computeNetSavings(fromPath: evPath, now: now)
+    let day = (ns["day"] as? [String: Any]) ?? [:]
+    let month = (ns["month"] as? [String: Any]) ?? [:]
+    let daySpent = (day["seconds_spent"] as? NSNumber)?.doubleValue ?? -1
+    let dayNetSec = (day["net_seconds"] as? NSNumber)?.doubleValue ?? 0
+    let dayNetTok = (day["net_tokens"] as? NSNumber)?.intValue ?? 0
+    let monthCalls = (month["calls"] as? Int) ?? 0
+    let insights = TelemetryStore.computeInsights(fromPath: evPath)
+    let clients = (insights["by_client"] as? [[String: Any]]) ?? []
+    let clientNames = Set(clients.compactMap { $0["client"] as? String })
+    check(
+        abs(daySpent - 120.0) < 0.01
+            && dayNetSec < 0
+            && dayNetTok < 0
+            && monthCalls == 2
+            && clientNames.contains("claude")
+            && clientNames.contains("antigravity"),
+        "v3.5 TelemetryStore net_savings caps outliers at 120s, allows honest negative net, and groups by_client"
+    )
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -4874,6 +5106,7 @@ struct TandemTestsRunner {
             await runV343TelemetryLogAuditTests()
             runV344SendToBackTests()
             runV345DebriefReviewFixTests()
+            try runV35PondInsightsTests()
             runCTandemFastTests()
         } catch {
             failedTests += 1

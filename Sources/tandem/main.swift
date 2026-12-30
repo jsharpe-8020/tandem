@@ -136,6 +136,34 @@ struct TandemEntrypoint {
             exit(0)
         }
 
+        // Top-level Pond-style shorthands (`tandem install` / `tandem uninstall`) before starting any event tap.
+        if args.count >= 2 && (args[1] == "install" || args[1] == "uninstall") {
+            let subArgs = Array(args.dropFirst(2))
+            let isUninstall = (args[1] == "uninstall")
+            let dryRun = subArgs.contains("--dry-run")
+            let asJSON = subArgs.contains("--json")
+            let withDaemon = subArgs.contains("--with-daemon")
+            let purge = subArgs.contains("--purge")
+            let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
+            let repoRoot: String? = {
+                let cwd = FileManager.default.currentDirectoryPath
+                if FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) {
+                    return cwd
+                }
+                return nil
+            }()
+            let installer = TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd)
+            let report = isUninstall
+                ? installer.uninstall(purge: purge, dryRun: dryRun)
+                : installer.install(withDaemon: withDaemon, dryRun: dryRun)
+            if asJSON {
+                stdoutWriter.writeLine(JSONCodec.stringify(report.toDict(), pretty: true))
+            } else {
+                stdoutWriter.writeLine(report.formatText())
+            }
+            exit(report.ok ? 0 : 1)
+        }
+
         let isCLI = args.count >= 2 && args[1] == "--cli"
         let session = CUSession(startEventTap: !isCLI)
         defer { session.shutdownCleanup(closeEphemeralTabs: false) }
@@ -170,6 +198,8 @@ struct TandemEntrypoint {
                 stdoutWriter.writeLine(JSONCodec.stringify(res.payload, pretty: true))
                 exit(res.isError ? 1 : 0)
             case "doctor":
+                let host = ProcessAttribution.current()
+                let hostDesc = host.hostAppName.map { "\($0) (pid \(host.hostPid ?? getppid()))" } ?? host.ownerLabel
                 let axReach = AXEngine.trustReach()
                 let axOk = AXIsProcessTrusted()
                 let screenOk = CGPreflightScreenCaptureAccess()
@@ -179,15 +209,15 @@ struct TandemEntrypoint {
                 let cdpReachable = ChromeCDPClient.isEnabled && ChromeCDPClient().isEndpointReachable(port: cdpPort)
                 var fixes: [String] = []
                 if !axOk {
-                    fixes.append("Enable Accessibility for your host app: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'")
+                    fixes.append("Enable Accessibility for \(hostDesc): open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'")
                 } else if axReach == .some {
                     fixes.append("Accessibility covers some apps only; grant target apps via 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'")
                 }
                 if !screenOk {
-                    fixes.append("Enable Screen Recording for your host app: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'")
+                    fixes.append("Enable Screen Recording for \(hostDesc): open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'")
                 }
                 if !inputMonOk {
-                    fixes.append("Enable Input Monitoring for the hardware HID abort watchdog: open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'")
+                    fixes.append("Enable Input Monitoring for \(hostDesc) (hardware HID abort watchdog): open 'x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'")
                 }
                 if !chromeRunning {
                     fixes.append("Launch Google Chrome before using cu_chrome.")
@@ -199,6 +229,7 @@ struct TandemEntrypoint {
                     "ok": true,
                     "version": MCPServer.serverVersion,
                     "overall_ready": axOk && screenOk,
+                    "host": host.toDict(),
                     "ax": axOk,
                     "ax_reach": axReach.rawValue,
                     "ax_settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
@@ -322,8 +353,44 @@ struct TandemEntrypoint {
                     stdoutWriter.writeLine(JSONCodec.stringify(["ok": false, "error_code": "APPROVAL_INVALID", "message": error.localizedDescription], pretty: true))
                     exit(1)
                 }
+            case "deny":
+                guard args.count >= 4 else {
+                    writeStderr("Usage: tandem --cli deny <approval_id>")
+                    exit(2)
+                }
+                do {
+                    let rec = try ExactApprovalStore().deny(id: args[3])
+                    stdoutWriter.writeLine(JSONCodec.stringify(["ok": true, "denied": rec.toDict()], pretty: true))
+                    exit(0)
+                } catch let err as CUError {
+                    stdoutWriter.writeLine(JSONCodec.stringify(err.toDictionary(), pretty: true))
+                    exit(1)
+                } catch {
+                    stdoutWriter.writeLine(JSONCodec.stringify(["ok": false, "error_code": "APPROVAL_INVALID", "message": error.localizedDescription], pretty: true))
+                    exit(1)
+                }
+            case "install":
+                let subArgs = Array(args.dropFirst(3))
+                let dryRun = subArgs.contains("--dry-run")
+                let asJSON = subArgs.contains("--json")
+                let withDaemon = subArgs.contains("--with-daemon")
+                let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
+                let cwd = FileManager.default.currentDirectoryPath
+                let repoRoot = FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) ? cwd : nil
+                let report = TandemInstaller(repoRoot: repoRoot, launchdAllowed: !noLaunchd).install(withDaemon: withDaemon, dryRun: dryRun)
+                stdoutWriter.writeLine(asJSON ? JSONCodec.stringify(report.toDict(), pretty: true) : report.formatText())
+                exit(report.ok ? 0 : 1)
+            case "uninstall":
+                let subArgs = Array(args.dropFirst(3))
+                let dryRun = subArgs.contains("--dry-run")
+                let asJSON = subArgs.contains("--json")
+                let purge = subArgs.contains("--purge")
+                let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
+                let report = TandemInstaller(launchdAllowed: !noLaunchd).uninstall(purge: purge, dryRun: dryRun)
+                stdoutWriter.writeLine(asJSON ? JSONCodec.stringify(report.toDict(), pretty: true) : report.formatText())
+                exit(report.ok ? 0 : 1)
             default:
-                writeStderr("Usage: tandem [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>]")
+                writeStderr("Usage: tandem [install [--dry-run] [--with-daemon] [--no-launchd] [--json]|uninstall [--purge] [--dry-run] [--no-launchd] [--json]] [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>|install|uninstall]")
                 exit(2)
             }
         }

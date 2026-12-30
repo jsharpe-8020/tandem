@@ -8,8 +8,28 @@ public final class ResourceLeaseTable: @unchecked Sendable {
     private let lock = NSLock()
     private var windowLeases: [CGWindowID: String] = [:]
     private var tabLeases: [Int: String] = [:]
+    private var clientLabels: [String: String] = [:]
 
     public init() {}
+
+    public func registerClient(_ clientId: String, label: String) {
+        lock.lock()
+        clientLabels[clientId] = label
+        lock.unlock()
+    }
+
+    public func unregisterClient(_ clientId: String) {
+        lock.lock()
+        clientLabels.removeValue(forKey: clientId)
+        lock.unlock()
+    }
+
+    private func ownerDescription(for clientId: String) -> String {
+        if let label = clientLabels[clientId], !label.isEmpty {
+            return "\(label) ('\(clientId)')"
+        }
+        return "'\(clientId)'"
+    }
 
     public func acquireWindow(_ windowId: CGWindowID, clientId: String) throws {
         lock.lock()
@@ -17,7 +37,7 @@ public final class ResourceLeaseTable: @unchecked Sendable {
         if let owner = windowLeases[windowId], owner != clientId {
             throw CUError(
                 .outOfScope,
-                "Window \(windowId) is currently leased by another daemon client ('\(owner)'). Target a different window or release it first."
+                "Window \(windowId) is currently leased by \(ownerDescription(for: owner)). Target a different window or release it first."
             )
         }
         windowLeases[windowId] = clientId
@@ -37,7 +57,7 @@ public final class ResourceLeaseTable: @unchecked Sendable {
         if let owner = tabLeases[tabId], owner != clientId {
             throw CUError(
                 .outOfScope,
-                "Chrome tab \(tabId) is currently leased by another daemon client ('\(owner)')."
+                "Chrome tab \(tabId) is currently leased by \(ownerDescription(for: owner))."
             )
         }
         tabLeases[tabId] = clientId
@@ -58,12 +78,27 @@ public final class ResourceLeaseTable: @unchecked Sendable {
         lock.unlock()
     }
 
+    @discardableResult
+    public func releaseAllClients() -> Int {
+        lock.lock()
+        let count = windowLeases.count + tabLeases.count
+        windowLeases.removeAll()
+        tabLeases.removeAll()
+        lock.unlock()
+        return count
+    }
+
     public func snapshot() -> [String: Any] {
         lock.lock()
         defer { lock.unlock() }
+        let windowOwners = Dictionary(uniqueKeysWithValues: windowLeases.map { (String($0.key), clientLabels[$0.value] ?? $0.value) })
+        let tabOwners = Dictionary(uniqueKeysWithValues: tabLeases.map { (String($0.key), clientLabels[$0.value] ?? $0.value) })
         return [
             "windows": Dictionary(uniqueKeysWithValues: windowLeases.map { (String($0.key), $0.value) }),
-            "tabs": Dictionary(uniqueKeysWithValues: tabLeases.map { (String($0.key), $0.value) })
+            "tabs": Dictionary(uniqueKeysWithValues: tabLeases.map { (String($0.key), $0.value) }),
+            "owners": clientLabels,
+            "window_owners": windowOwners,
+            "tab_owners": tabOwners
         ]
     }
 }
@@ -100,8 +135,12 @@ public final class SharedRuntime: @unchecked Sendable {
         self.drivers = DriverRegistry.makeDefault(osaCache: osaCache, cdpClient: cdpClient)
     }
 
-    public func makeSession(clientId: String = String(UUID().uuidString.prefix(8)), startEventTap: Bool = true) -> CUSession {
-        CUSession(sharedRuntime: self, clientId: clientId, startEventTap: startEventTap)
+    public func makeSession(
+        clientId: String = String(UUID().uuidString.prefix(8)),
+        hostAttribution: HostAttribution? = nil,
+        startEventTap: Bool = true
+    ) -> CUSession {
+        CUSession(sharedRuntime: self, clientId: clientId, hostAttribution: hostAttribution, startEventTap: startEventTap)
     }
 
     public func shutdown() {
@@ -127,6 +166,8 @@ public final class DaemonServer: @unchecked Sendable {
     private var listenFd: Int32 = -1
     private var running = false
     private var clientFds: Set<Int32> = []
+    private var connectedClientCount = 0
+    private var startedAt = Date()
     private var acceptThread: Thread?
     private let readySem = DispatchSemaphore(value: 0)
     private var startError: String?
@@ -226,6 +267,7 @@ public final class DaemonServer: @unchecked Sendable {
         stateLock.lock()
         self.listenFd = fd
         self.running = true
+        self.startedAt = Date()
         stateLock.unlock()
 
         let t = Thread { [weak self] in
@@ -311,18 +353,73 @@ public final class DaemonServer: @unchecked Sendable {
         }
     }
 
+    private func handleControlCommand(_ action: String, obj: [String: Any]) -> [String: Any] {
+        switch action {
+        case "status":
+            let (uptime, clients): (Double, Int) = stateLock.withLock {
+                (max(0, Date().timeIntervalSince(startedAt)), connectedClientCount)
+            }
+            return [
+                "ok": true,
+                "version": MCPServer.serverVersion,
+                "pid": Int(getpid()),
+                "uptime_s": (uptime * 100.0).rounded() / 100.0,
+                "connected_clients": clients,
+                "leases": runtime.leases.snapshot(),
+                "approvals": ExactApprovalStore().listPending().map { $0.toDict() },
+                "net_savings": TelemetryStore.computeNetSavings()
+            ]
+        case "approve":
+            guard let id = obj["approval_id"] as? String else {
+                return CUError(.invalidParams, "approval_id is required.").toDictionary()
+            }
+            do {
+                let rec = try ExactApprovalStore().approve(id: id)
+                return ["ok": true, "approved": rec.toDict()]
+            } catch let err as CUError {
+                return err.toDictionary()
+            } catch {
+                return ["ok": false, "error_code": "APPROVAL_INVALID", "message": error.localizedDescription]
+            }
+        case "deny":
+            guard let id = obj["approval_id"] as? String else {
+                return CUError(.invalidParams, "approval_id is required.").toDictionary()
+            }
+            do {
+                let rec = try ExactApprovalStore().deny(id: id)
+                return ["ok": true, "denied": rec.toDict()]
+            } catch let err as CUError {
+                return err.toDictionary()
+            } catch {
+                return ["ok": false, "error_code": "APPROVAL_INVALID", "message": error.localizedDescription]
+            }
+        case "release_all":
+            let released = runtime.leases.releaseAllClients()
+            return ["ok": true, "released_count": released]
+        default:
+            return CUError(.invalidParams, "Unknown tandem_control command '\(action)'.").toDictionary()
+        }
+    }
+
     private func serveClient(fd: Int32) {
+        let peerAttr = ProcessAttribution.forPeerSocket(fd: fd)
         let clientId = "cli-\(fd)-\(UUID().uuidString.prefix(6))"
-        let session = runtime.makeSession(clientId: clientId, startEventTap: startEventTapPerSession)
+        let ownerLabel = peerAttr?.ownerLabel ?? clientId
+        let session = runtime.makeSession(clientId: clientId, hostAttribution: peerAttr, startEventTap: startEventTapPerSession)
         let server = MCPServer(session: session, profile: profile)
         let writeLock = NSLock()
         let group = DispatchGroup()
+
+        runtime.leases.registerClient(clientId, label: ownerLabel)
+        stateLock.withLock { connectedClientCount += 1 }
 
         defer {
             group.wait()
             session.shutdownCleanup(closeEphemeralTabs: true)
             runtime.leases.releaseAll(clientId: clientId)
+            runtime.leases.unregisterClient(clientId)
             stateLock.lock()
+            connectedClientCount = max(0, connectedClientCount - 1)
             clientFds.remove(fd)
             stateLock.unlock()
             _ = Darwin.close(fd)
@@ -358,6 +455,13 @@ public final class DaemonServer: @unchecked Sendable {
                 if str.hasSuffix("\r") { str.removeLast() }
                 let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty { continue }
+
+                if let parsed = JSONCodec.parseObject(Data(trimmed.utf8)),
+                   let ctrl = parsed["tandem_control"] as? String {
+                    let reply = handleControlCommand(ctrl, obj: parsed)
+                    writeLine(JSONCodec.stringify(reply))
+                    continue
+                }
 
                 group.enter()
                 Task.detached(priority: .userInitiated) {
@@ -411,6 +515,54 @@ public final class DaemonServer: @unchecked Sendable {
 
 /// Thin stdio <-> Unix-socket relay client for `tandem --connect` (supports `--autostart`).
 public enum DaemonClient {
+    public static func sendControl(
+        _ payload: [String: Any],
+        socketPath: String = DaemonServer.defaultSocketPath,
+        timeoutSec: Double = 2.0
+    ) -> [String: Any]? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        let whole = Int(timeoutSec)
+        let frac = Int((timeoutSec - Double(whole)) * 1_000_000.0)
+        var tv = timeval(tv_sec: max(0, whole), tv_usec: Int32(max(0, frac)))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        guard let rc = try? DaemonServer.connectSocket(fd: fd, socketPath: socketPath), rc == 0 else {
+            return nil
+        }
+        guard let reqData = (JSONCodec.stringify(payload) + "\n").data(using: .utf8) else {
+            return nil
+        }
+        let sentOK: Bool = reqData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n <= 0 { return false }
+                written += n
+            }
+            return true
+        }
+        guard sentOK else { return nil }
+
+        var buf = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let maxBytes = 2 * 1024 * 1024
+        while buf.count < maxBytes {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            buf.append(contentsOf: chunk[0..<n])
+            if let nl = buf.firstIndex(of: 0x0A) {
+                let lineData = buf[buf.startIndex..<nl]
+                return JSONCodec.parseObject(Data(lineData))
+            }
+        }
+        return JSONCodec.parseObject(buf)
+    }
+
     public static func ensureDaemonRunning(
         socketPath: String = DaemonServer.defaultSocketPath,
         profile: MCPToolProfile = .full,

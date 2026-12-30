@@ -1,0 +1,14 @@
+{
+  "name": "tandem",
+  "description": "Tandem: native macOS computer use and zero-focus Chrome bridge over MCP.",
+  "owner": {
+    "name": "John Sharpe (8020lab)"
+  },
+  "plugins": [
+    {
+      "name": "tandem",
+      "source": "./",
+      "description": "Native macOS AX-first computer use and zero-focus Chrome MCP server."
+    }
+  ]
+}

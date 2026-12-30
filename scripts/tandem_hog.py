@@ -479,6 +479,86 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
     return loaded
 
 
+def compute_net_savings(events: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
+    """Conservative net-savings accounting mirroring TelemetryStore.computeNetSavings()."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    max_call_ms = 120_000.0
+    obs_share, obs_tok, obs_sec = 0.50, 1200.0, 2.2
+    batch_share, batch_tok, batch_sec = 0.60, 350.0, 5.0
+    direct_ae_sec = 0.20
+    chars_per_token = 4.0
+
+    model = {
+        "max_call_ms": max_call_ms,
+        "chars_per_token": chars_per_token,
+        "obs_ax_credit_share": obs_share,
+        "obs_ax_tokens": obs_tok,
+        "obs_ax_seconds": obs_sec,
+        "batch_credit_share": batch_share,
+        "batch_tokens": batch_tok,
+        "batch_seconds": batch_sec,
+        "direct_ae_seconds": direct_ae_sec,
+    }
+    parsed: list[tuple[datetime, dict[str, Any]]] = []
+    for ev in events:
+        dt = parse_ts(str(ev.get("ts") or ""))
+        if dt is not None:
+            parsed.append((dt, ev))
+
+    out: dict[str, Any] = {"model": model}
+    now_ts = now.timestamp()
+    for name, secs in (("day", 86_400.0), ("week", 7 * 86_400.0), ("month", 30 * 86_400.0)):
+        cutoff_ts = now_ts - secs
+        calls = 0
+        tok_saved = 0.0
+        tok_spent = 0.0
+        sec_saved = 0.0
+        sec_spent = 0.0
+        for dt, ev in parsed:
+            t = dt.timestamp()
+            if t < cutoff_ts or t > now_ts:
+                continue
+            p = ev["properties"]
+            ta = str(p.get("tool_action") or p.get("tool") or "unknown")
+            ok = bool(p.get("ok", True))
+            t_ms = max(0.0, float(p.get("timing_ms") or 0.0))
+            rbytes = max(0, int(p.get("response_bytes") or 0))
+            backend = p.get("backend")
+            if p.get("in_script"):
+                tok_saved += batch_share * batch_tok
+                sec_saved += batch_share * batch_sec
+                continue
+            calls += 1
+            tok_spent += rbytes / chars_per_token
+            sec_spent += min(t_ms, max_call_ms) / 1000.0
+            if ok:
+                if (
+                    ta == "cu_observe"
+                    or ta.startswith("cu_observe.ax")
+                    or ta in ("cu_observe.search", "cu_observe.expand_ref", "cu_observe.inspect_ref", "cu_observe.read_text_ref")
+                ):
+                    tok_saved += obs_share * obs_tok
+                    sec_saved += obs_share * obs_sec
+                if ta in ("cu_chrome.fill_fields", "cu_run"):
+                    tok_saved += batch_share * batch_tok
+                    sec_saved += batch_share * batch_sec
+                if backend == "direct_ae":
+                    sec_saved += direct_ae_sec
+        ts_i = int(round(tok_saved))
+        tp_i = int(round(tok_spent))
+        out[name] = {
+            "calls": calls,
+            "tokens_saved": ts_i,
+            "tokens_spent": tp_i,
+            "net_tokens": ts_i - tp_i,
+            "seconds_saved": round(sec_saved, 1),
+            "seconds_spent": round(sec_spent, 1),
+            "net_seconds": round(sec_saved - sec_spent, 1),
+        }
+    return out
+
+
 def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     # Pre-pass: flag nested cu_script inner calls (explicit in_script=true or legacy timestamp overlap)
     # so top-level totals, eval streaks, n-grams, and LLM think-time are never double-counted.
@@ -548,6 +628,9 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     ngrams: Counter[str] = Counter()
     err_funnel: Counter[tuple[str, str]] = Counter()
     domains_cnt: Counter[str] = Counter()
+    by_client: dict[str, dict[str, Any]] = defaultdict(lambda: {
+        "calls": 0, "err_count": 0, "timings": [], "eval_runs": defaultdict(int), "eval_streak_calls": 0
+    })
     retry_attempts = 0
     retry_successes = 0
     osa_fallbacks = 0
@@ -664,6 +747,21 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(ms_gap, (int, float)) and 0 <= ms_gap <= 120_000:
             idle_gap = float(ms_gap) if (gap_is_idle or src != "native_telemetry") else max(0.0, float(ms_gap) - t_ms)
             total_think_ms += idle_gap
+
+        cid = str(ev.get("distinct_id") or "").strip() or "local"
+        cb = by_client[cid]
+        cb["calls"] += 1
+        if not ok:
+            cb["err_count"] += 1
+        if has_int and (t_ms > 0 or src == "native_telemetry"):
+            cb["timings"].append(t_ms)
+        if ta == "cu_chrome.eval":
+            cb["eval_runs"][sid] += 1
+        else:
+            crun = cb["eval_runs"][sid]
+            if crun >= 3:
+                cb["eval_streak_calls"] += crun
+            cb["eval_runs"][sid] = 0
 
     # Eval streak distribution per session (top-level calls only)
     session_summaries: list[dict[str, Any]] = []
@@ -893,6 +991,22 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         })
     recs.sort(key=lambda r: r["impact_score"], reverse=True)
 
+    by_client_list: list[dict[str, Any]] = []
+    for cid, cb in sorted(by_client.items(), key=lambda kv: kv[1]["calls"], reverse=True):
+        streak_total = cb["eval_streak_calls"]
+        for crun in cb["eval_runs"].values():
+            if crun >= 3:
+                streak_total += crun
+        cc = cb["calls"]
+        by_client_list.append({
+            "client": cid,
+            "calls": cc,
+            "ok_rate_pct": round(100.0 * (cc - cb["err_count"]) / cc, 1) if cc else 0.0,
+            "p50_ms": pct(cb["timings"], 50),
+            "eval_streak_calls": streak_total,
+        })
+    net_savings = compute_net_savings(events)
+
     return {
         "schema": "tandem-rl-digest-v1",
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -923,6 +1037,8 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         "streak_dist": [{"length": k, "count": v} for k, v in sorted(streak_dist.items())],
         "top_domains": [{"domain": d, "count": c} for d, c in domains_cnt.most_common(20)],
         "recommendations": recs,
+        "by_client": by_client_list,
+        "net_savings": net_savings,
         "sessions": session_summaries[:80],
     }
 
@@ -957,6 +1073,22 @@ def write_playbook(digest: dict[str, Any]) -> None:
     lines.extend(["", "## Top RL Backlog Actions"])
     for r in digest["recommendations"][:8]:
         lines.append(f"- **[{r['severity'].upper()} · score {r['impact_score']}]** {r['title']} — {r['suggested_fix']}")
+    ns = digest.get("net_savings") or {}
+    if ns:
+        lines.extend(["", "## Net Savings (Conservative)"])
+        for label, key in (("24h", "day"), ("7d", "week"), ("30d", "month")):
+            w = ns.get(key) or {}
+            lines.append(
+                f"- **{label}:** net `{w.get('net_seconds', 0)}s` (saved `{w.get('seconds_saved', 0)}s` − spent `{w.get('seconds_spent', 0)}s`), "
+                f"net `{w.get('net_tokens', 0)}` tok (`n={w.get('calls', 0)}`)"
+            )
+    clients = digest.get("by_client") or []
+    if clients:
+        lines.extend(["", "## By Agent Client"])
+        for c in clients[:8]:
+            lines.append(
+                f"- `{c['client']}` — `n={c['calls']}`, ok `{c['ok_rate_pct']}%`, p50 **`{c['p50_ms']}` ms**, streak calls `{c['eval_streak_calls']}`"
+            )
     lines.extend([
         "",
         "## Operational Rules",
@@ -1082,6 +1214,16 @@ input,select,textarea{background:var(--card);color:var(--ink);border:1px solid v
       <div class="card">
         <h2>Top Domains (Hostname Only)</h2>
         <div id="domain-chart"></div>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h2>Net Savings (Conservative · 120s outlier cap)</h2>
+        <div id="net-savings-box"></div>
+      </div>
+      <div class="card">
+        <h2>By Agent Client</h2>
+        <div id="client-box"></div>
       </div>
     </div>
   </section>
@@ -1241,6 +1383,28 @@ function renderHBars(elId, rows, labelKey, valKey, unit, colorVar){
 }
 
 // Era chart (grouped eval p50 vs all p50)
+const nsEl = document.getElementById('net-savings-box');
+if (nsEl && D.net_savings) {
+  const fmtS = s => Math.abs(s) >= 60 ? `${s>=0?'+':''}${(s/60).toFixed(1)}m` : `${s>=0?'+':''}${Number(s).toFixed(1)}s`;
+  const fmtT = t => Math.abs(t) >= 1000 ? `${t>=0?'+':''}${(t/1000).toFixed(1)}k` : `${t>=0?'+':''}${t}`;
+  nsEl.innerHTML = [['24h','day'],['7d','week'],['30d','month']].map(([lbl,k]) => {
+    const w = D.net_savings[k] || {calls:0,net_seconds:0,net_tokens:0,seconds_saved:0,seconds_spent:0};
+    return `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12.5px">
+      <strong>${lbl}</strong>
+      <span class="mono">${fmtS(w.net_seconds)} · ${fmtT(w.net_tokens)} tok <span class="muted">(n=${w.calls})</span></span>
+    </div>`;
+  }).join('');
+}
+const cliEl = document.getElementById('client-box');
+if (cliEl) {
+  const clients = D.by_client || [];
+  cliEl.innerHTML = clients.length ? clients.map(c =>
+    `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px dashed var(--line);font-size:12.5px">
+      <span class="mono"><strong>${esc(c.client)}</strong></span>
+      <span class="mono muted">n=${c.calls} · ok ${c.ok_rate_pct}% · p50 ${c.p50_ms}ms</span>
+    </div>`
+  ).join('') : '<div class="muted">No client attribution yet.</div>';
+}
 const eraEl = document.getElementById('era-chart');
 if (!D.eras.length) {
   eraEl.innerHTML = '<div class="muted">No era data yet.</div>';

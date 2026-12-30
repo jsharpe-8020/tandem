@@ -300,6 +300,30 @@ public final class ExactApprovalStore: @unchecked Sendable {
         }
     }
 
+    public func deny(id: String) throws -> ApprovalRecord {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CUError(.approvalInvalid, "Approval ID cannot be empty.")
+        }
+        return try withFileLock {
+            var records = try loadRecordsLocked()
+            guard let idx = records.firstIndex(where: { $0.approvalId == trimmed }) else {
+                throw CUError(.approvalInvalid, "Unknown approval_id '\(trimmed)'.")
+            }
+            if records[idx].consumed {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' was already consumed.")
+            }
+            let now = Date().timeIntervalSince1970
+            if now > records[idx].expiresAt {
+                throw CUError(.approvalInvalid, "Approval '\(trimmed)' has expired.")
+            }
+            records[idx].approved = false
+            records[idx].consumed = true
+            try saveRecordsLocked(records)
+            return records[idx]
+        }
+    }
+
     public func listPending() -> [ApprovalRecord] {
         let now = Date().timeIntervalSince1970
         let records = (try? withFileLock { try loadRecordsLocked() }) ?? []

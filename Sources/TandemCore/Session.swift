@@ -146,6 +146,7 @@ public final class CUSession {
     public let idempotencyLedger: IdempotencyLedger
     public let retainedSnapshots = RetainedAXStore()
     public let clientId: String
+    public let hostAttribution: HostAttribution
     private let runner: ActionRunner
     private let chromeBridge: ChromeBridge
     private let foregroundLock: ForegroundLock
@@ -228,10 +229,12 @@ public final class CUSession {
         approvalStore: ExactApprovalStore? = nil,
         idempotencyLedger: IdempotencyLedger = IdempotencyLedger(),
         clientId: String = "local",
+        hostAttribution: HostAttribution? = nil,
         foregroundLockPath: String = ForegroundLock.defaultLockPath,
         startEventTap: Bool = true
     ) {
         let resolvedInput = input ?? InputEngine(enableGripHelper: startEventTap)
+        let resolvedAttribution = hostAttribution ?? ProcessAttribution.current()
         self.policy = policy
         self.ax = ax
         self.capture = capture
@@ -246,13 +249,17 @@ public final class CUSession {
         self.approvalStore = approvalStore ?? ExactApprovalStore(storePath: startEventTap ? ExactApprovalStore.defaultStorePath : nil)
         self.idempotencyLedger = idempotencyLedger
         self.clientId = clientId
+        self.hostAttribution = resolvedAttribution
         let resolvedJournal = journal ?? SessionJournal(writeStartEvent: startEventTap)
         self.stuckDetector = stuckDetector ?? StuckDetector(deadEndStorePath: startEventTap ? StuckDetector.defaultDeadEndPath : nil)
         self.journal = resolvedJournal
+        let telemetryDistinctId = (clientId == "local" || clientId == "daemon-client")
+            ? resolvedAttribution.clientName
+            : clientId
         self.telemetry = telemetry ?? TelemetryStore(
             storePath: startEventTap ? TelemetryStore.defaultEventsPath : nil,
             sessionId: resolvedJournal.sessionId,
-            distinctId: clientId,
+            distinctId: telemetryDistinctId,
             respectEnv: true
         )
         self.foregroundLock = ForegroundLock(path: foregroundLockPath)
@@ -290,7 +297,12 @@ public final class CUSession {
         }
     }
 
-    public convenience init(sharedRuntime: SharedRuntime, clientId: String = "daemon-client", startEventTap: Bool = true) {
+    public convenience init(
+        sharedRuntime: SharedRuntime,
+        clientId: String = "daemon-client",
+        hostAttribution: HostAttribution? = nil,
+        startEventTap: Bool = true
+    ) {
         let bridge = ChromeBridge(osaCache: sharedRuntime.osaCache, cdpClient: sharedRuntime.cdpClient)
         self.init(
             capture: sharedRuntime.captureEngine,
@@ -300,6 +312,7 @@ public final class CUSession {
             chromeBridge: bridge,
             leaseTable: sharedRuntime.leases,
             clientId: clientId,
+            hostAttribution: hostAttribution,
             startEventTap: startEventTap
         )
     }
@@ -1098,7 +1111,8 @@ public final class CUSession {
             "custom_policy_loaded": customPolicyLoaded,
             "policy_mode": customPolicyLoaded ? "builtin+custom" : "builtin_defaults",
             "drivers": drivers.statusSummary(),
-            "recipes_count": recipeStore.list().count
+            "recipes_count": recipeStore.list().count,
+            "host": hostAttribution.toDict()
         ]
         if let lt = leaseTable {
             payload["leases"] = lt.snapshot()

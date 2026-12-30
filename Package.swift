@@ -11,7 +11,8 @@ let package = Package(
         .executable(name: "tandem", targets: ["tandem"]),
         .executable(name: "tandem-tests", targets: ["tandem-tests"]),
         .executable(name: "tandem-fixture", targets: ["tandem-fixture"]),
-        .executable(name: "tandem-hid-probe", targets: ["tandem-hid-probe"])
+        .executable(name: "tandem-hid-probe", targets: ["tandem-hid-probe"]),
+        .executable(name: "tandem-menubar", targets: ["tandem-menubar"])
     ],
     targets: [
         .target(
@@ -73,6 +74,15 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("Carbon")
+            ]
+        ),
+        .executableTarget(
+            name: "tandem-menubar",
+            dependencies: ["TandemCore"],
+            path: "Sources/TandemMenuBar",
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            linkerSettings: [
+                .linkedFramework("AppKit")
             ]
         )
     ]

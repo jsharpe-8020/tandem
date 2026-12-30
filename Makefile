@@ -1,4 +1,4 @@
-.PHONY: build test bench-quick bench install clean
+.PHONY: build test bench-quick bench bench-energy install app dmg clean
 
 build:
 	swift build -c release
@@ -12,9 +12,18 @@ bench-quick: build
 bench: build
 	node benchmarks/run_benchmarks.mjs
 
+bench-energy: build
+	python3 benchmarks/bench_energy.py --daemon-idle --seconds 10 --interval 2
+
 install:
 	bash scripts/install.sh
 
+app:
+	bash mac/build.sh
+
+dmg:
+	bash mac/release.sh --dry-run
+
 clean:
 	swift package clean
-	rm -rf .build
+	rm -rf .build mac/build

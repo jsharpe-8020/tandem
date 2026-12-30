@@ -1,0 +1,19 @@
+{
+  "name": "tandem",
+  "version": "3.4.0",
+  "description": "Tandem — native macOS computer use & zero-focus Chrome bridge for Claude Code (16 full / 4 minimal MCP tools, AX-first perception, Two-Player Mac coexistence, exact-call approvals).",
+  "author": {
+    "name": "John Sharpe (8020lab)"
+  },
+  "homepage": "https://github.com/jsharpe-8020/tandem",
+  "repository": "https://github.com/jsharpe-8020/tandem",
+  "license": "MIT",
+  "keywords": ["macos", "computer-use", "mcp", "chrome", "accessibility"],
+  "skills": "./plugin/skills/",
+  "mcpServers": {
+    "computer-use": {
+      "command": "${HOME}/.local/bin/tandem",
+      "args": []
+    }
+  }
+}

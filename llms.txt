@@ -1,0 +1,37 @@
+# Tandem (v3.4.0)
+
+> Native macOS computer use engine and zero-focus Google Chrome bridge over MCP. Zero external dependencies. MIT licensed. Formerly `agy-cu`.
+
+## Key Capabilities
+
+- **AX-first perception (`cu_observe`)**: direct `AXUIElement` tree snapshots (~8.7 ms p50), retained progressive reads (`search`, `expand_ref`, `inspect_ref`, `read_text_ref`), Set-of-Marks (`som: true`), `zoom_ref`, and ScreenCaptureKit dirty-rect crops.
+- **Zero-focus Chrome bridge (`cu_chrome`)**: direct Mach-port Apple Events (`direct_ae`), optional loopback CDP WebSocket, persistent `tab_id` targeting, `upload_file` via `DataTransfer` (no `NSOpenPanel`), atomic `fill_fields`, `dom_snapshot`, `click_index`, `type_index`, `audit_layout`, and `expect` postconditions.
+- **Two-Player Mac coexistence (`cu_scope`)**: background mode (`AXPress`/`AXSetValue`/`postToPid`), cross-process foreground lock, `send_to_back`, occlusion fail-closed (`WINDOW_OCCLUDED`), and sub-20 ms hardware `Esc-Esc` hard kill.
+- **Transactional batching (`cu_run`, `cu_script`)**: collapses sequential UI steps into one turn with postcondition predicates and `PlanCache`.
+- **Safety & controls**: state-bound single-use `confirm_token` approvals (`approve`/`deny`), `idempotency_key` + tri-state `dispatch_status`, prompt-injection scrubbing and taint escalation, per-app TCC reach checks, and out-of-process stuck-key crash reaper (`--grip-helper`).
+- **Multi-agent & local analytics**: `ResourceLeaseTable` with `proc_pidinfo` owner attribution, Unix-socket daemon (`--daemon` / `--connect`), sanitized hostname-only telemetry (`~/.local/share/tandem/telemetry/events.jsonl`), conservative net-savings accounting, and Warm Paper dashboard (`tandem --cli dashboard`).
+
+## Install
+
+- From source: `git clone https://github.com/jsharpe-8020/tandem && cd tandem && make install`
+- Multi-agent auto-wire (Antigravity, Claude Code, Cursor, Codex, Gemini CLI, VS Code, Windsurf, Hermes): `tandem install [--dry-run] [--with-daemon]`
+- Uninstall cleanly: `tandem uninstall [--purge]`
+- macOS menu bar app + DMG: `make app` / `make dmg`
+
+## CLI
+
+`tandem install`, `tandem uninstall`, `tandem --profile full|minimal`, `tandem --daemon`, `tandem --connect [--autostart]`, `tandem --cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>`
+
+## Benchmarks
+
+- AX tree snapshot: `8.71 ms` p50 (`N=200`)
+- Live unscripted D1 divergence: `3.33x` faster wall p50, `-46.7%` output tokens (`6/6` vs `5/6`)
+- Held-out safety faults: `13/13` passed
+- Energy & memory benchmark: `make bench-energy` (`benchmarks/bench_energy.py`)
+
+## Links
+
+- [Repository](https://github.com/jsharpe-8020/tandem)
+- [README](https://github.com/jsharpe-8020/tandem/blob/main/README.md)
+- [Auto-Routing Guide](https://github.com/jsharpe-8020/tandem/blob/main/docs/AUTO_ROUTING.md)
+- [Agent Plugin Manifest](https://github.com/jsharpe-8020/tandem/blob/main/plugin.json)

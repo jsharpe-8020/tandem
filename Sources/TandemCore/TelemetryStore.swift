@@ -439,6 +439,169 @@ public final class TelemetryStore: @unchecked Sendable {
         var errorCodes: [String: Int] = [:]
     }
 
+    private struct ClientAgg {
+        var calls = 0
+        var errCount = 0
+        var timings: [Double] = []
+        var evalRunBySession: [String: Int] = [:]
+        var evalStreakCalls = 0
+    }
+
+    /// Conservative, transparent net-savings calculation over rolling 24h / 7d / 30d windows.
+    /// Caps individual call durations at `120s` so bad/hung outliers never distort time spent.
+    public static func computeNetSavings(
+        fromPath path: String = TelemetryStore.defaultEventsPath,
+        now: Date = Date()
+    ) -> [String: Any] {
+        let maxCallMs = 120_000.0
+        let obsCreditShare = 0.50
+        let obsTokensSaved = 1200.0
+        let obsSecondsSaved = 2.2
+        let batchCreditShare = 0.60
+        let batchTokensSaved = 350.0
+        let batchSecondsSaved = 5.0
+        let directAESecondsSaved = 0.20
+        let charsPerToken = 4.0
+
+        let modelMeta: [String: Any] = [
+            "max_call_ms": maxCallMs,
+            "chars_per_token": charsPerToken,
+            "obs_ax_credit_share": obsCreditShare,
+            "obs_ax_tokens": obsTokensSaved,
+            "obs_ax_seconds": obsSecondsSaved,
+            "batch_credit_share": batchCreditShare,
+            "batch_tokens": batchTokensSaved,
+            "batch_seconds": batchSecondsSaved,
+            "direct_ae_seconds": directAESecondsSaved
+        ]
+
+        let emptyWindow: [String: Any] = [
+            "calls": 0,
+            "tokens_saved": 0,
+            "tokens_spent": 0,
+            "net_tokens": 0,
+            "seconds_saved": 0.0,
+            "seconds_spent": 0.0,
+            "net_seconds": 0.0
+        ]
+
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size <= 128 * 1024 * 1024,
+              let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return [
+                "day": emptyWindow,
+                "week": emptyWindow,
+                "month": emptyWindow,
+                "model": modelMeta
+            ]
+        }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+
+        struct SavRow {
+            let ts: Date
+            let toolAction: String
+            let ok: Bool
+            let timingMs: Double
+            let respBytes: Int
+            let backend: String?
+            let inScript: Bool
+        }
+
+        var rows: [SavRow] = []
+        for line in raw.split(whereSeparator: \.isNewline) {
+            guard let data = line.data(using: .utf8),
+                  let obj = JSONCodec.parseObject(data),
+                  (obj["event"] as? String) == "tool_call",
+                  let props = obj["properties"] as? [String: Any],
+                  let tsRaw = obj["ts"] as? String,
+                  let dt = isoFrac.date(from: tsRaw) ?? isoPlain.date(from: tsRaw) else { continue }
+            let ta = (props["tool_action"] as? String) ?? (props["tool"] as? String) ?? "unknown"
+            let ok = (props["ok"] as? Bool) ?? true
+            let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+            let timingMs = rawTiming.isFinite ? max(0, rawTiming) : 0
+            let respBytes = max(0, (props["response_bytes"] as? NSNumber)?.intValue ?? 0)
+            let backend = props["backend"] as? String
+            let inScript = (props["in_script"] as? Bool) == true
+            rows.append(SavRow(
+                ts: dt,
+                toolAction: ta,
+                ok: ok,
+                timingMs: timingMs,
+                respBytes: respBytes,
+                backend: backend,
+                inScript: inScript
+            ))
+        }
+
+        let windows: [(String, TimeInterval)] = [
+            ("day", 86_400.0),
+            ("week", 7.0 * 86_400.0),
+            ("month", 30.0 * 86_400.0)
+        ]
+
+        var out: [String: Any] = ["model": modelMeta]
+        for (name, secs) in windows {
+            let cutoff = now.addingTimeInterval(-secs)
+            var calls = 0
+            var tokSaved = 0.0
+            var tokSpent = 0.0
+            var secSaved = 0.0
+            var secSpent = 0.0
+
+            for r in rows where r.ts >= cutoff && r.ts <= now {
+                if r.inScript {
+                    // Each nested script call represents one avoided LLM round-trip turn.
+                    tokSaved += batchCreditShare * batchTokensSaved
+                    secSaved += batchCreditShare * batchSecondsSaved
+                    continue
+                }
+                calls += 1
+                tokSpent += Double(r.respBytes) / charsPerToken
+                secSpent += min(r.timingMs, maxCallMs) / 1000.0
+
+                if r.ok {
+                    if r.toolAction == "cu_observe"
+                        || r.toolAction.hasPrefix("cu_observe.ax")
+                        || r.toolAction == "cu_observe.search"
+                        || r.toolAction == "cu_observe.expand_ref"
+                        || r.toolAction == "cu_observe.inspect_ref"
+                        || r.toolAction == "cu_observe.read_text_ref" {
+                        tokSaved += obsCreditShare * obsTokensSaved
+                        secSaved += obsCreditShare * obsSecondsSaved
+                    }
+                    if r.toolAction == "cu_chrome.fill_fields" || r.toolAction == "cu_run" {
+                        tokSaved += batchCreditShare * batchTokensSaved
+                        secSaved += batchCreditShare * batchSecondsSaved
+                    }
+                    if r.backend == "direct_ae" {
+                        secSaved += directAESecondsSaved
+                    }
+                }
+            }
+
+            let tokSavedInt = Int(tokSaved.rounded())
+            let tokSpentInt = Int(tokSpent.rounded())
+            let secSavedR = (secSaved * 10.0).rounded() / 10.0
+            let secSpentR = (secSpent * 10.0).rounded() / 10.0
+            out[name] = [
+                "calls": calls,
+                "tokens_saved": tokSavedInt,
+                "tokens_spent": tokSpentInt,
+                "net_tokens": tokSavedInt - tokSpentInt,
+                "seconds_saved": secSavedR,
+                "seconds_spent": secSpentR,
+                "net_seconds": ((secSaved - secSpent) * 10.0).rounded() / 10.0
+            ]
+        }
+        return out
+    }
+
     /// Aggregate `events.jsonl` into PostHog-style KPIs, per-action percentiles, N-grams,
     /// error retry recovery, and ranked deterministic RL recommendations.
     public static func computeInsights(
@@ -470,7 +633,9 @@ public final class TelemetryStore: @unchecked Sendable {
                 "actions": [] as [[String: Any]],
                 "ngrams": [] as [[String: Any]],
                 "error_codes": [] as [[String: Any]],
-                "recommendations": [] as [[String: Any]]
+                "recommendations": [] as [[String: Any]],
+                "by_client": [] as [[String: Any]],
+                "net_savings": computeNetSavings(fromPath: path)
             ]
         }
 
@@ -487,6 +652,7 @@ public final class TelemetryStore: @unchecked Sendable {
         var totalCalls = 0
         var errCalls = 0
         var byAction: [String: ActionAgg] = [:]
+        var byClient: [String: ClientAgg] = [:]
         var ngrams: [String: Int] = [:]
         var errCodes: [String: Int] = [:]
         var retryAttempts = 0
@@ -502,6 +668,7 @@ public final class TelemetryStore: @unchecked Sendable {
 
         struct ParsedEvent {
             let sid: String
+            let distinctId: String
             let ts: Date?
             let tool: String
             let toolAction: String
@@ -531,6 +698,7 @@ public final class TelemetryStore: @unchecked Sendable {
                 guard let dt = tsDate, dt >= cutoff else { continue }
             }
             let sid = (obj["session_id"] as? String) ?? "unknown"
+            let distinctId = (obj["distinct_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "local"
             let tool = (props["tool"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? tool
             let ok = (props["ok"] as? Bool) ?? true
@@ -549,6 +717,7 @@ public final class TelemetryStore: @unchecked Sendable {
             let idx = parsedEvents.count
             parsedEvents.append(ParsedEvent(
                 sid: sid,
+                distinctId: distinctId,
                 ts: tsDate,
                 tool: tool,
                 toolAction: ta,
@@ -651,9 +820,28 @@ public final class TelemetryStore: @unchecked Sendable {
                 if run >= 3 { evalStreakCalls += run }
                 evalRunBySession[ev.sid] = 0
             }
+
+            var cagg = byClient[ev.distinctId] ?? ClientAgg()
+            cagg.calls += 1
+            if !ev.ok { cagg.errCount += 1 }
+            cagg.timings.append(ev.timingMs)
+            if ev.toolAction == "cu_chrome.eval" {
+                cagg.evalRunBySession[ev.sid] = (cagg.evalRunBySession[ev.sid] ?? 0) + 1
+            } else {
+                let crun = cagg.evalRunBySession[ev.sid] ?? 0
+                if crun >= 3 { cagg.evalStreakCalls += crun }
+                cagg.evalRunBySession[ev.sid] = 0
+            }
+            byClient[ev.distinctId] = cagg
         }
         for (_, run) in evalRunBySession where run >= 3 {
             evalStreakCalls += run
+        }
+        for (cid, var cagg) in byClient {
+            for (_, crun) in cagg.evalRunBySession where crun >= 3 {
+                cagg.evalStreakCalls += crun
+            }
+            byClient[cid] = cagg
         }
 
         let actionsList: [[String: Any]] = byAction
@@ -782,6 +970,21 @@ public final class TelemetryStore: @unchecked Sendable {
         let directAETotal = directAECalls + osaWorkerCalls + osaSubprocessCalls
         let directAEPct = directAETotal > 0 ? round2(100.0 * Double(directAECalls) / Double(directAETotal)) : 0.0
 
+        let clientList: [[String: Any]] = byClient
+            .sorted { $0.value.calls > $1.value.calls }
+            .map { (cid, c) in
+                let okR = c.calls > 0 ? round2(100.0 * Double(c.calls - c.errCount) / Double(c.calls)) : 0.0
+                return [
+                    "client": cid,
+                    "calls": c.calls,
+                    "ok_rate_pct": okR,
+                    "p50_ms": round2(percentile(c.timings, 50)),
+                    "eval_streak_calls": c.evalStreakCalls
+                ]
+            }
+
+        let netSavings = computeNetSavings(fromPath: path)
+
         return [
             "ok": true,
             "source_path": path,
@@ -808,7 +1011,9 @@ public final class TelemetryStore: @unchecked Sendable {
             "actions": actionsList,
             "ngrams": ngramList,
             "error_codes": errCodeList,
-            "recommendations": recs
+            "recommendations": recs,
+            "by_client": clientList,
+            "net_savings": netSavings
         ]
     }
 
@@ -848,6 +1053,30 @@ public final class TelemetryStore: @unchecked Sendable {
             for r in recs.prefix(8) {
                 let sev = String(describing: r["severity"] ?? "").uppercased()
                 lines.append("  [\(sev) score=\(r["impact_score"] ?? 0)] \(r["title"] ?? "") — \(r["suggested_fix"] ?? "")")
+            }
+        }
+        if let ns = insights["net_savings"] as? [String: Any] {
+            var parts: [String] = []
+            for (label, key) in [("24h", "day"), ("7d", "week"), ("30d", "month")] {
+                if let w = ns[key] as? [String: Any] {
+                    let netSec = (w["net_seconds"] as? NSNumber)?.doubleValue ?? 0
+                    let netTok = (w["net_tokens"] as? NSNumber)?.intValue ?? 0
+                    let secSign = netSec >= 0 ? "+" : ""
+                    let tokSign = netTok >= 0 ? "+" : ""
+                    let secStr = abs(netSec) >= 60 ? String(format: "%@%.1fm", secSign, netSec / 60.0) : String(format: "%@%.1fs", secSign, netSec)
+                    let tokStr = abs(netTok) >= 1000 ? String(format: "%@%.1fk", tokSign, Double(netTok) / 1000.0) : "\(tokSign)\(netTok)"
+                    parts.append("\(label): \(secStr), \(tokStr) tok")
+                }
+            }
+            if !parts.isEmpty {
+                lines.append("\nNet savings (conservative): " + parts.joined(separator: " · "))
+            }
+        }
+        if let clients = insights["by_client"] as? [[String: Any]], !clients.isEmpty {
+            lines.append("\nBy client:")
+            for c in clients.prefix(8) {
+                let name = String(describing: c["client"] ?? "local").padding(toLength: 16, withPad: " ", startingAt: 0)
+                lines.append("  \(name) n=\(c["calls"] ?? 0) ok=\(c["ok_rate_pct"] ?? 0)% p50=\(c["p50_ms"] ?? 0)ms streak_calls=\(c["eval_streak_calls"] ?? 0)")
             }
         }
         return lines.joined(separator: "\n")
