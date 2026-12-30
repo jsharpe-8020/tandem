@@ -43,7 +43,7 @@ tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 - `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored).
 - `scripts/install.sh`: installed binary to `~/.gemini/config/plugins/computer-use/bin/tandem`; `cu_status` reported `"host": {"client_name": "antigravity", "owner_label": "Antigravity (pid 58542)"}`.
 - `visual-qa` on `dashboard.html` (pre-Step-2 `55cac37`, HTML template unchanged in `f65084e`): `0 finding(s) across 1 page(s)`.
-- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1528-eda00e9-dirty.zip` (`2210 KB`, `111 files`, `HEAD eda00e9`, `--no-drive`).
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1528-57a250b.zip` (`2260 KB`, `110 files`, `HEAD 57a250b`, `--no-drive`).
 
 ## Known limits
 
