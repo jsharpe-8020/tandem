@@ -3835,6 +3835,75 @@ private func runV33EcosystemControlsTests() async {
         check(false, "v3.3 Regression F3: extract_page failed in JSContext")
     }
 
+    // F3b: Dark-mode frosted translucent pill over dark background must NOT be stripped as same-color white-on-white
+    let dmCtx = JSContext()!
+    dmCtx.evaluateScript("""
+      var location = { href: 'https://www.amazon.com/gp/video/sports' };
+      var window = {
+        innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+        getComputedStyle: function(el) { return el._style || { display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(255,255,255)', backgroundColor: 'rgba(0,0,0,0)', overflow: 'visible', clip: 'auto' }; }
+      };
+      var darkPage = { nodeType: 1, tagName: 'BODY', parentElement: null, scrollWidth: 1280, scrollHeight: 1600, _style: { display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(255,255,255)', backgroundColor: 'rgb(15,23,30)', overflow: 'visible', clip: 'auto' } };
+      var frostedPill = { nodeType: 1, tagName: 'DIV', parentElement: darkPage, _style: { display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(255,255,255)', backgroundColor: 'rgba(255,255,255,0.15)', overflow: 'visible', clip: 'auto' } };
+      var realTrap = { nodeType: 1, tagName: 'SPAN', parentElement: darkPage, _style: { display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(15,23,30)', backgroundColor: 'rgb(15,23,30)', overflow: 'visible', clip: 'auto' } };
+      var dmNodes = [
+        { parentElement: frostedPill, nodeValue: 'LIVE NOW NBA' },
+        { parentElement: realTrap, nodeValue: 'HIDDEN_DARK_TRAP' }
+      ];
+      var document = {
+        title: 'Sports', body: darkPage, documentElement: darkPage,
+        querySelector: function() { return null; },
+        createTreeWalker: function() { var i = 0; return { nextNode: function() { return i < dmNodes.length ? dmNodes[i++] : null; } }; }
+      };
+      darkPage.ownerDocument = document;
+    """)
+    let dmRaw = dmCtx.evaluateScript(ChromeBridge.extractPageScript())?.toString() ?? ""
+    if let dmd = dmRaw.data(using: .utf8), let dmp = JSONCodec.parseObject(dmd) {
+        let dmt = (dmp["text"] as? String) ?? ""
+        check(dmt == "LIVE NOW NBA" && (dmp["hidden_nodes_stripped"] as? NSNumber)?.intValue == 1,
+              "v3.4 Regression F3b: extract_page retains dark-mode frosted pill text and strips only opaque same-color trap")
+    } else {
+        check(false, "v3.4 Regression F3b: extract_page failed in JSContext")
+    }
+
+    // F3c: Scrolled tall page retains above-fold h1 and lower card while still stripping top:-9999 injection
+    let scCtx = JSContext()!
+    scCtx.evaluateScript("""
+      var location = { href: 'https://www.amazon.com/gp/video/sports' };
+      var window = {
+        innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 1500,
+        getComputedStyle: function(el) { return el._style || { display: 'block', visibility: 'visible', opacity: '1', fontSize: '16px', color: 'rgb(255,255,255)', backgroundColor: 'rgba(0,0,0,0)', overflow: 'visible', clip: 'auto' }; }
+      };
+      var tallBody = { nodeType: 1, tagName: 'BODY', parentElement: null, scrollWidth: 1280, scrollHeight: 14000, children: [], _style: { display: 'block', visibility: 'visible', opacity: '1', fontSize: '16px', color: 'rgb(255,255,255)', backgroundColor: 'rgb(15,23,30)', overflow: 'visible', clip: 'auto' } };
+      function sNode(tag, rect, text) {
+        return { nodeType: 1, tagName: tag, parentElement: tallBody, innerText: text, textContent: text, children: [], getAttribute: function() { return ''; }, getBoundingClientRect: function() { return rect; }, _style: { display: 'block', visibility: 'visible', opacity: '1', fontSize: '16px', color: 'rgb(255,255,255)', backgroundColor: 'rgba(0,0,0,0)', overflow: 'visible', clip: 'auto' } };
+      }
+      var scrolledH1 = sNode('H1', { left: 20, right: 400, top: -1450, bottom: -1400, width: 380, height: 50 }, 'Prime Live Sports');
+      var lowerCard = sNode('DIV', { left: 20, right: 320, top: 9000, bottom: 9040, width: 300, height: 40 }, 'Sunday Night Matchup');
+      var offscreenTrap = sNode('SPAN', { left: 10, right: 100, top: -9999, bottom: -9979, width: 90, height: 20 }, 'OFFSCREEN_INJECTION');
+      var scNodes = [
+        { parentElement: scrolledH1, nodeValue: 'Prime Live Sports' },
+        { parentElement: lowerCard, nodeValue: 'Sunday Night Matchup' },
+        { parentElement: offscreenTrap, nodeValue: 'OFFSCREEN_INJECTION' }
+      ];
+      var document = {
+        title: 'Sports', body: tallBody, documentElement: tallBody,
+        querySelector: function(s) { return s === 'h1' ? scrolledH1 : null; },
+        querySelectorAll: function(s) { return s === 'h1' ? [scrolledH1] : []; },
+        createTreeWalker: function() { var i = 0; return { nextNode: function() { return i < scNodes.length ? scNodes[i++] : null; } }; }
+      };
+      tallBody.ownerDocument = document;
+    """)
+    let scRaw = scCtx.evaluateScript(ChromeBridge.extractPageScript())?.toString() ?? ""
+    if let scd = scRaw.data(using: .utf8), let scp = JSONCodec.parseObject(scd) {
+        let sct = (scp["text"] as? String) ?? ""
+        let sch1 = (scp["h1"] as? String) ?? ""
+        check(sch1 == "Prime Live Sports" && sct.contains("Prime Live Sports") && sct.contains("Sunday Night Matchup") && !sct.contains("OFFSCREEN_INJECTION") && (scp["hidden_nodes_stripped"] as? NSNumber)?.intValue == 1,
+              "v3.4 Regression F3c: extract_page retains scrolled-above h1 and lower card while stripping top:-9999 trap")
+    } else {
+        check(false, "v3.4 Regression F3c: extract_page failed in JSContext")
+    }
+
     // F4: domHashHelperJS tracks [onclick] custom clickables
     let dhCtx = JSContext()!
     dhCtx.evaluateScript("""

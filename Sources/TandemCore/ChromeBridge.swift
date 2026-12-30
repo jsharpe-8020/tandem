@@ -3355,7 +3355,7 @@ public final class ChromeBridge {
                 const cs = window.getComputedStyle(cur);
                 if (cs && cs.backgroundImage && cs.backgroundImage !== 'none') return null;
                 const bg = cs ? parseRGBA(cs.backgroundColor) : null;
-                if (bg && bg[3] > 0.1) return bg;
+                if (bg && bg[3] >= 0.85) return bg;
               }
               cur = cur.parentElement;
               hops++;
@@ -3389,7 +3389,15 @@ public final class ChromeBridge {
                   if (s.overflow === 'hidden' && (r.width <= 1 || r.height <= 1)) return true;
                   const vh = window.innerHeight || 900;
                   const vw = window.innerWidth || 1280;
-                  if (r.width > 0 && r.height > 0 && (r.right < -50 || r.left > vw + 5000 || r.bottom < -50 || r.top > vh + 5000)) return true;
+                  const sx = window.scrollX || 0;
+                  const sy = window.scrollY || 0;
+                  const docLeft = r.left + sx;
+                  const docRight = r.right + sx;
+                  const docTop = r.top + sy;
+                  const docBottom = r.bottom + sy;
+                  const docW = Math.max(vw, (document.documentElement && document.documentElement.scrollWidth) || 0, (document.body && document.body.scrollWidth) || 0);
+                  const docH = Math.max(vh, (document.documentElement && document.documentElement.scrollHeight) || 0, (document.body && document.body.scrollHeight) || 0);
+                  if (r.width > 0 && r.height > 0 && (docRight < -2000 || docLeft > docW + 5000 || docBottom < -2000 || docTop > docH + 5000)) return true;
                 }
               }
             }
