@@ -1119,6 +1119,25 @@ public final class ChromeBridge {
         return out
     }
 
+    public static func jsNavigateExpression(for url: String) -> String {
+        let jsonLiteral: String
+        if let data = try? JSONSerialization.data(withJSONObject: [url], options: [.fragmentsAllowed]),
+           let arrStr = String(data: data, encoding: .utf8),
+           arrStr.hasPrefix("["), arrStr.hasSuffix("]") {
+            jsonLiteral = String(arrStr.dropFirst().dropLast())
+        } else {
+            let escaped = url
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+                .replacingOccurrences(of: "\r", with: "\\r")
+                .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+                .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+            jsonLiteral = "\"\(escaped)\""
+        }
+        return "(function(){window.location.assign(\(jsonLiteral));return 'OK';})()"
+    }
+
     public static func newTabScript(background: Bool) -> String {
         if background {
             return #"""
@@ -1130,6 +1149,10 @@ public final class ChromeBridge {
                 set prefWinId to ""
                 if (count of argv) >= 4 then set prefWinId to item 4 of argv
                 tell application "Google Chrome"
+                    set prevWinId to ""
+                    if (count of windows) >= 1 then
+                        set prevWinId to (id of front window) as text
+                    end if
                     set createdWin to false
                     if (count of windows) = 0 then
                         set targetWin to make new window
@@ -1166,9 +1189,25 @@ public final class ChromeBridge {
                         set newIdx to count of tabs of targetWin
                         set active tab index of targetWin to origTabIdx
                     end if
-                    set actualWinIdx to index of targetWin
                     set winId to (id of targetWin) as text
                     set tabId to (id of newTab) as text
+                    if prevWinId is not "" and winId is not prevWinId then
+                        repeat with w in windows
+                            if ((id of w) as text) = prevWinId then
+                                try
+                                    set index of w to 1
+                                end try
+                                exit repeat
+                            end if
+                        end repeat
+                    end if
+                    set actualWinIdx to index of targetWin
+                    repeat with w in windows
+                        if ((id of w) as text) = winId then
+                            set actualWinIdx to index of w
+                            exit repeat
+                        end if
+                    end repeat
                     set us to character id 31
                     if not skipDelay then delay 0.08
                     return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId & us & (createdWin as text)
@@ -1236,18 +1275,33 @@ public final class ChromeBridge {
                 if (count of argv) >= 2 and (item 2 of argv) is "1" then set skipDelay to true
                 tell application "Google Chrome"
                     set wCountBefore to count of windows
+                    set prevWinId to ""
+                    if wCountBefore >= 1 then
+                        set prevWinId to (id of front window) as text
+                    end if
                     set newWin to make new window
                     set newTab to active tab of newWin
                     set URL of newTab to targetUrl
-                    if wCountBefore >= 1 then
-                        try
-                            set index of newWin to (count of windows)
-                        end try
-                    end if
-                    set actualWinIdx to index of newWin
-                    set newIdx to active tab index of newWin
                     set winId to (id of newWin) as text
                     set tabId to (id of newTab) as text
+                    if prevWinId is not "" then
+                        repeat with w in windows
+                            if ((id of w) as text) = prevWinId then
+                                try
+                                    set index of w to 1
+                                end try
+                                exit repeat
+                            end if
+                        end repeat
+                    end if
+                    set actualWinIdx to index of newWin
+                    repeat with w in windows
+                        if ((id of w) as text) = winId then
+                            set actualWinIdx to index of w
+                            exit repeat
+                        end if
+                    end repeat
+                    set newIdx to active tab index of newWin
                     set us to character id 31
                     if not skipDelay then delay 0.08
                     return (actualWinIdx as text) & us & (newIdx as text) & us & (title of newTab) & us & (URL of newTab) & us & winId & us & tabId
@@ -1525,8 +1579,11 @@ public final class ChromeBridge {
             set expNeedle to item 5 of argv
             set skipDelay to false
             if (count of argv) >= 6 and (item 6 of argv) is "1" then set skipDelay to true
+            set jsNavExpr to ""
+            if (count of argv) >= 7 then set jsNavExpr to item 7 of argv
             tell application "Google Chrome"
                 if (count of windows) = 0 then error "NO_CHROME_WINDOW"
+                set prevFrontWinId to (id of front window) as text
                 set targetWin to front window
                 set targetTab to active tab of targetWin
                 if tIdStr is not "" and tIdStr is not "0" then
@@ -1573,7 +1630,31 @@ public final class ChromeBridge {
                     end ignoring
                 end if
                 set us to character id 31
-                set URL of targetTab to targetUrl
+                set jsNavigated to false
+                if jsNavExpr is not "" then
+                    ignoring case
+                        set isHttpPre to (preUrl starts with "http://") or (preUrl starts with "https://")
+                    end ignoring
+                    if isHttpPre then
+                        try
+                            execute targetTab javascript jsNavExpr
+                            set jsNavigated to true
+                        end try
+                    end if
+                end if
+                if not jsNavigated then
+                    set URL of targetTab to targetUrl
+                    if prevFrontWinId is not "" and matchedWinId is not prevFrontWinId then
+                        repeat with w in windows
+                            if ((id of w) as text) = prevFrontWinId then
+                                try
+                                    set index of w to 1
+                                end try
+                                exit repeat
+                            end if
+                        end repeat
+                    end if
+                end if
                 if not skipDelay then delay 0.08
                 set outTitle to ""
                 set outUrl to targetUrl
@@ -1660,9 +1741,22 @@ public final class ChromeBridge {
                     setLastAppleScriptBackend("direct_ae")
                     throw CUError(.outOfScope, "Resolved Chrome tab URL '\(curURL)' did not match expected_url_contains '\(expNeedle)'.")
                 }
-                var navStatus: Int32 = 0
-                let navRC = url.withCString { uPtr in
-                    tandem_ae_chrome_set_url(pid, Int64(winId), Int64(tId), uPtr, 5000, &navStatus)
+                var navRC: Int32 = -1
+                let lowerCurURL = curURL.lowercased()
+                if lowerCurURL.hasPrefix("http://") || lowerCurURL.hasPrefix("https://") {
+                    let jsNav = ChromeBridge.jsNavigateExpression(for: url)
+                    var outPtr: UnsafeMutablePointer<CChar>?
+                    var execStatus: Int32 = 0
+                    navRC = jsNav.withCString { jsPtr in
+                        tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 5000, &outPtr, &execStatus)
+                    }
+                    if let outPtr { tandem_fast_free(outPtr) }
+                }
+                if navRC != 0 {
+                    var navStatus: Int32 = 0
+                    navRC = url.withCString { uPtr in
+                        tandem_ae_chrome_set_url(pid, Int64(winId), Int64(tId), uPtr, 5000, &navStatus)
+                    }
                 }
                 addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                 if navRC == 0 {
@@ -1683,7 +1777,8 @@ public final class ChromeBridge {
         }
 
         if !navigatedDirect {
-            let res = try runAppleScript(ChromeBridge.navigateScript(), args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr], timeoutSec: 6.0)
+            let jsNav = ChromeBridge.jsNavigateExpression(for: url)
+            let res = try runAppleScript(ChromeBridge.navigateScript(), args: [url, String(wIdx), String(tIdx), String(tId), expNeedle, skipDelayStr, jsNav], timeoutSec: 6.0)
             if res.exitCode != 0 {
                 throw mapAppleScriptError(res.stderr)
             }
