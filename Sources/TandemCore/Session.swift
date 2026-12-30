@@ -1137,7 +1137,7 @@ public final class CUSession {
             input.watchdog.armKillOnly()
             let bundleId = (args["bundle_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let appName = (args["app_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let background = (args["background"] as? Bool) ?? false
+            let background = (args["background"] as? Bool) ?? true
             let ephemeral = (args["ephemeral"] as? Bool) ?? false
 
             var appURL: URL?
@@ -1202,10 +1202,17 @@ public final class CUSession {
                 preExistingWinIds.formUnion(ax.allWindowIds(forPid: running.processIdentifier))
             }
 
+            let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = !background
             cfg.addsToRecentItems = !background
+            cfg.hides = false
             let launched = try await NSWorkspace.shared.openApplication(at: resolvedURL, configuration: cfg)
+
+            if background, let prev = prevFrontApp, prev.processIdentifier != launched.processIdentifier,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == launched.processIdentifier {
+                prev.activate()
+            }
 
             var matchedWindows: [WindowDescriptor] = []
             let maxPollSec: TimeInterval = (launched.activationPolicy == .regular) ? 4.0 : 0.6
@@ -1217,6 +1224,11 @@ public final class CUSession {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+
+            if background, let prev = prevFrontApp, prev.processIdentifier != launched.processIdentifier,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == launched.processIdentifier {
+                prev.activate()
             }
 
             var postLaunchIds = ax.allWindowIds(forPid: launched.processIdentifier)

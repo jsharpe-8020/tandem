@@ -122,7 +122,7 @@ public final class MCPServer: @unchecked Sendable {
                         "app_name": ["type": "string", "description": "Application display name for open."],
                         "pid": ["type": "integer", "description": "Target PID for close."],
                         "window_id": ["type": "integer", "description": "Target CGWindowID for close."],
-                        "background": ["type": "boolean", "description": "For open: launch without activating or stealing foreground focus (default false)."],
+                        "background": ["type": "boolean", "description": "For open: launch without activating or stealing foreground focus (default true)."],
                         "ephemeral": ["type": "boolean", "description": "For open: mark app/windows opened strictly for this job so cu_release closes them automatically if clean (default false)."],
                         "scope": ["type": "string", "enum": ["auto", "window", "app"], "description": "For close: 'auto' closes owned windows if app was pre-existing or has user windows, else quits clean fresh launch."],
                         "allow_unowned": ["type": "boolean", "description": "For close: permit closing an app/window not opened by this session (default false; fail-closed)."]

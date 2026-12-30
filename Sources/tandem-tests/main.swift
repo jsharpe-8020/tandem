@@ -422,6 +422,9 @@ private func runMCPProtocolTest() async {
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeProps = ((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
         let chromeActionEnum = (chromeProps["action"] as? [String: Any])?["enum"] as? [String] ?? []
+        let appsProps = ((tools.first(where: { ($0["name"] as? String) == "cu_apps" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+        let appsBgDesc = (appsProps["background"] as? [String: Any])?["description"] as? String ?? ""
+        check(appsBgDesc.contains("default true"), "cu_apps schema documents background launch default true")
         check(scopeSchema?["background"] != nil && chromeActionEnum.contains("extract_page") && chromeActionEnum.contains("new_tab") && chromeActionEnum.contains("upload_file") && chromeProps["drop_selector"] != nil && chromeProps["tab_id"] != nil && chromeProps["expected_url_contains"] != nil, "MCP schemas include background coexist, extract_page, new_tab, upload_file, drop_selector, tab_id, and expected_url_contains")
     } else {
         check(false, "MCP tools/list returns valid JSON tool array")
@@ -728,7 +731,7 @@ private func runV23AuditFixTests() async {
     let ownerLock = ForegroundLock(path: sharedLockPath)
     let ownerAcquired = (try? ownerLock.acquire()) ?? false
     let session2 = CUSession(foregroundLockPath: sharedLockPath, startEventTap: false)
-    let respAppsOpen = await session2.callTool(name: "cu_apps", args: ["action": "open", "bundle_id": "com.apple.TextEdit"])
+    let respAppsOpen = await session2.callTool(name: "cu_apps", args: ["action": "open", "bundle_id": "com.apple.TextEdit", "background": false])
     let respChromeFg = await session2.callTool(name: "cu_chrome", args: ["action": "focus_tab", "window_index": 1, "tab_index": 1, "background": false])
     var scopeLockedBlocked = true
     if let allowedWin = session2.ax.listWindows(policy: session2.policy).first(where: { $0.allowed }) {
@@ -744,7 +747,7 @@ private func runV23AuditFixTests() async {
     }
     let appsOpenErr = respAppsOpen.payload["error_code"] as? String
     let fgChromeErr = respChromeFg.payload["error_code"] as? String
-    check(ownerAcquired && respAppsOpen.isError && appsOpenErr == "ACTION_FAILED" && scopeLockedBlocked, "CUSession blocks cu_apps(open) and cu_scope(background: false) when ForegroundLock is held by another owner")
+    check(ownerAcquired && respAppsOpen.isError && appsOpenErr == "ACTION_FAILED" && scopeLockedBlocked, "CUSession blocks cu_apps(open, background: false) and cu_scope(background: false) when ForegroundLock is held by another owner")
     check(respChromeFg.isError && fgChromeErr == "ACTION_FAILED", "CUSession enforces ForegroundLock on foreground cu_chrome(focus_tab, background: false)")
     let respBadWinIdx = await session2.callTool(name: "cu_chrome", args: ["action": "dom_snapshot", "window_index": 0])
     let respBadTabIdx = await session2.callTool(name: "cu_chrome", args: ["action": "dom_snapshot", "tab_index": 0])

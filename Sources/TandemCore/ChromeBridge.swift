@@ -1394,6 +1394,31 @@ public final class ChromeBridge {
         return (false, finalTitle, finalURL)
     }
 
+    public func ensureChromeLaunched(background: Bool) {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter { !$0.isTerminated }
+        guard running.isEmpty else { return }
+        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = background ? ["-g", "-b", "com.google.Chrome"] : ["-b", "com.google.Chrome"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter { !$0.isTerminated }
+            if let app = apps.first, app.isFinishedLaunching {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
+           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
+            prev.activate()
+        }
+    }
+
     public func newTab(
         url: String,
         windowIndex: Int? = nil,
@@ -1405,6 +1430,15 @@ public final class ChromeBridge {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: nil, tabId: nil)
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
             throw err
+        }
+
+        ensureChromeLaunched(background: background)
+        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        defer {
+            if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
+                prev.activate()
+            }
         }
 
         let wIdx = windowIndex ?? 0
@@ -1493,6 +1527,15 @@ public final class ChromeBridge {
     ) throws -> [String: Any] {
         if case .failure(let err) = ChromeBridge.validateNavigationURL(url) {
             throw err
+        }
+
+        ensureChromeLaunched(background: background)
+        let prevFrontApp: NSRunningApplication? = background ? NSWorkspace.shared.frontmostApplication : nil
+        defer {
+            if background, let prev = prevFrontApp, prev.bundleIdentifier != "com.google.Chrome",
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.google.Chrome" {
+                prev.activate()
+            }
         }
 
         let skipDelayStr = waitReady ? "1" : "0"
