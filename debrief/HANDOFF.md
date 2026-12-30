@@ -41,7 +41,7 @@ tandem --cli dashboard --sync --open       # Rebuild and open Warm Paper dashboa
 - Live stdio smoke test: `new_window(url: "https://example.com", background: true, wait_ready: true)` -> `navigate(url: "https://example.org", wait_ready: true)` returned `url: "https://example.org/"`, `title: "Example Domain"`, `stb_reason: "already_background"`, `close_ok: true`, `release_ok: true`, frontmost app unchanged (`com.google.Chrome`).
 - Prior `a7ef3a7` live checks: `7/7` (Chrome frontmost) and `3/3` (`Rex` frontmost: `send_to_back` tucked Chrome behind `win1` without stealing focus from `com.superlogical.rex`).
 - `tandem --cli insights --since 1d`: `calls=1034 (nested_in_script=2090)`, `sessions=36`, `ok=96.62%`, `p50=258.46ms`, `direct_ae=77.34%`, `slow_fallbacks=28` (pre-`299dc27` denominator; new events include `osascript`).
-- Backup zip: pending Step 5.
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1320-cab9350.zip` (`2108 KB`, `92 files`, `HEAD cab9350`, `--no-drive`).
 
 ## Known limits
 
