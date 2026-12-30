@@ -402,12 +402,74 @@ public final class DaemonServer: @unchecked Sendable {
     }
 
     private func serveClient(fd: Int32) {
+        let writeLock = NSLock()
+        func writeLine(_ line: String) {
+            guard let data = (line + "\n").data(using: .utf8) else { return }
+            writeLock.lock()
+            defer { writeLock.unlock() }
+            data.withUnsafeBytes { buf in
+                var written = 0
+                while written < buf.count {
+                    let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
+                    if n <= 0 { break }
+                    written += n
+                }
+            }
+        }
+
+        // Read first newline-delimited frame BEFORE creating CUSession so control-only
+        // connections (menu bar 60s poll, approve/deny, energy ping) never spawn event taps,
+        // --grip-helper, journals, or increment connectedClientCount.
+        var buffer = Data()
+        let maxBufferBytes = 4 * 1024 * 1024
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var firstLine: String?
+        while firstLine == nil {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 {
+                stateLock.lock()
+                clientFds.remove(fd)
+                stateLock.unlock()
+                _ = Darwin.close(fd)
+                return
+            }
+            if buffer.count + n > maxBufferBytes {
+                stateLock.lock()
+                clientFds.remove(fd)
+                stateLock.unlock()
+                _ = Darwin.close(fd)
+                return
+            }
+            buffer.append(contentsOf: chunk[0..<n])
+            if let nlIndex = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer[buffer.startIndex..<nlIndex]
+                buffer.removeSubrange(buffer.startIndex...nlIndex)
+                var str = String(decoding: lineData, as: UTF8.self)
+                if str.hasSuffix("\r") { str.removeLast() }
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    firstLine = trimmed
+                }
+            }
+        }
+
+        if let fl = firstLine,
+           let parsed = JSONCodec.parseObject(Data(fl.utf8)),
+           let ctrl = parsed["tandem_control"] as? String {
+            let reply = handleControlCommand(ctrl, obj: parsed)
+            writeLine(JSONCodec.stringify(reply))
+            stateLock.lock()
+            clientFds.remove(fd)
+            stateLock.unlock()
+            _ = Darwin.close(fd)
+            return
+        }
+
         let peerAttr = ProcessAttribution.forPeerSocket(fd: fd)
         let clientId = "cli-\(fd)-\(UUID().uuidString.prefix(6))"
         let ownerLabel = peerAttr?.ownerLabel ?? clientId
         let session = runtime.makeSession(clientId: clientId, hostAttribution: peerAttr, startEventTap: startEventTapPerSession)
         let server = MCPServer(session: session, profile: profile)
-        let writeLock = NSLock()
         let group = DispatchGroup()
 
         runtime.leases.registerClient(clientId, label: ownerLabel)
@@ -425,29 +487,17 @@ public final class DaemonServer: @unchecked Sendable {
             _ = Darwin.close(fd)
         }
 
-        func writeLine(_ line: String) {
-            guard let data = (line + "\n").data(using: .utf8) else { return }
-            writeLock.lock()
-            defer { writeLock.unlock() }
-            data.withUnsafeBytes { buf in
-                var written = 0
-                while written < buf.count {
-                    let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
-                    if n <= 0 { break }
-                    written += n
+        if let fl = firstLine {
+            group.enter()
+            Task.detached(priority: .userInitiated) {
+                defer { group.leave() }
+                if let resp = await server.handleJSONLine(fl) {
+                    writeLine(resp)
                 }
             }
         }
 
-        var buffer = Data()
-        let maxBufferBytes = 4 * 1024 * 1024
-        var chunk = [UInt8](repeating: 0, count: 16_384)
         while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
-            if buffer.count + n > maxBufferBytes { break }
-            buffer.append(contentsOf: chunk[0..<n])
-
             while let nlIndex = buffer.firstIndex(of: 0x0A) {
                 let lineData = buffer[buffer.startIndex..<nlIndex]
                 buffer.removeSubrange(buffer.startIndex...nlIndex)
@@ -471,6 +521,11 @@ public final class DaemonServer: @unchecked Sendable {
                     }
                 }
             }
+
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            if buffer.count + n > maxBufferBytes { break }
+            buffer.append(contentsOf: chunk[0..<n])
         }
     }
 

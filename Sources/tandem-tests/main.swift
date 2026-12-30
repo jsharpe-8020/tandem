@@ -5070,6 +5070,110 @@ func runV35PondInsightsTests() throws {
             && clientNames.contains("antigravity"),
         "v3.5 TelemetryStore net_savings caps outliers at 120s, allows honest negative net, and groups by_client"
     )
+
+    // --- Step-2 Review Regression Guards (v3.5.1) ---
+    // #2: Control-only status ping keeps connected_clients == 0
+    let zeroClientStatus = DaemonClient.sendControl(["tandem_control": "status"], socketPath: sockPath)
+    check(
+        (zeroClientStatus?["connected_clients"] as? Int) == 0,
+        "v3.5 review #2: tandem_control status does not create a CUSession or increment connected_clients"
+    )
+
+    // #3: Daemon-assigned cli-* clientId uses hostAttribution.clientName for telemetry.distinctId
+    let daemonAttr = HostAttribution(clientName: "claude", clientDisplay: "Claude Code", hostAppName: "Ghostty", hostBundleId: nil, hostPid: 100, ownerLabel: "Claude Code (Ghostty, pid 100)")
+    let daemonSess = CUSession(clientId: "cli-7-A1B2C3", hostAttribution: daemonAttr, foregroundLockPath: "\(tmpBase)/fg.lock", startEventTap: false)
+    check(
+        daemonSess.telemetry.distinctId == "claude",
+        "v3.5 review #3: daemon cli-* session attributes telemetry.distinctId to hostAttribution.clientName (got \(daemonSess.telemetry.distinctId))"
+    )
+
+    // #4: Backup filename hashing avoids collisions between Cursor/VS Code mcp.json and Gemini/Windsurf mcp_config.json
+    let bakHome = "\(tmpBase)/bak-home"
+    try fm.createDirectory(atPath: "\(bakHome)/.cursor", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(bakHome)/Library/Application Support/Code/User", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(bakHome)/.gemini/config", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(bakHome)/.codeium/windsurf", withIntermediateDirectories: true)
+    try Data("{\"mcpServers\":{\"m\":{\"command\":\"CURSOR_ORIG\"}}}\n".utf8).write(to: URL(fileURLWithPath: "\(bakHome)/.cursor/mcp.json"))
+    try Data("{\"servers\":{\"m\":{\"command\":\"VSCODE_ORIG\"}}}\n".utf8).write(to: URL(fileURLWithPath: "\(bakHome)/Library/Application Support/Code/User/mcp.json"))
+    try Data("{\"mcpServers\":{\"computer-use\":{\"command\":\"\(bakHome)/.gemini/config/plugins/computer-use/bin/tandem\",\"args\":[]},\"m\":{\"command\":\"GEMINI_ORIG\"}}}\n".utf8).write(to: URL(fileURLWithPath: "\(bakHome)/.gemini/config/mcp_config.json"))
+    try Data("{\"mcpServers\":{\"m\":{\"command\":\"WINDSURF_ORIG\"}}}\n".utf8).write(to: URL(fileURLWithPath: "\(bakHome)/.codeium/windsurf/mcp_config.json"))
+    let bakInst = TandemInstaller(homeDir: bakHome, executablePath: fakeBin, repoRoot: nil, launchdAllowed: false)
+    _ = bakInst.install(withDaemon: false, dryRun: false)
+    let bakFiles = (try? fm.contentsOfDirectory(atPath: bakInst.backupsDir)) ?? []
+    check(
+        bakFiles.count == 4,
+        "v3.5 review #4: distinct path hashes prevent backup filename collisions (got \(bakFiles.count), want 4)"
+    )
+
+    // #5: DMG layout copies Contents/Resources/plugin/* when repoRoot is nil
+    let dmgBase = "\(tmpBase)/Tandem.app/Contents"
+    try fm.createDirectory(atPath: "\(dmgBase)/Helpers", withIntermediateDirectories: true)
+    try fm.createDirectory(atPath: "\(dmgBase)/Resources/plugin/skills/computer-use", withIntermediateDirectories: true)
+    let dmgBin = "\(dmgBase)/Helpers/tandem"
+    try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: dmgBin))
+    _ = Darwin.chmod(dmgBin, 0o755)
+    try Data("{\"name\":\"computer-use\"}\n".utf8).write(to: URL(fileURLWithPath: "\(dmgBase)/Resources/plugin/plugin.json"))
+    try Data("# skill\n".utf8).write(to: URL(fileURLWithPath: "\(dmgBase)/Resources/plugin/skills/computer-use/SKILL.md"))
+    let dmgHome = "\(tmpBase)/dmg-home"
+    let dmgInst = TandemInstaller(homeDir: dmgHome, executablePath: dmgBin, repoRoot: nil, launchdAllowed: false)
+    _ = dmgInst.install(withDaemon: false, dryRun: false)
+    check(
+        fm.fileExists(atPath: "\(dmgInst.pluginDir)/plugin.json") && fm.fileExists(atPath: "\(dmgInst.pluginDir)/skills/computer-use/SKILL.md"),
+        "v3.5 review #5: DMG layout installs bundled plugin.json and SKILL.md"
+    )
+
+    // #6: computeNetSavings skips legacy overlap nested calls and gives 0 credit to ok:false in_script calls
+    let parityPath = "\(tmpBase)/parity.jsonl"
+    let t0 = iso.string(from: now.addingTimeInterval(-10))
+    let t1 = iso.string(from: now.addingTimeInterval(-9.9))
+    let t2 = iso.string(from: now.addingTimeInterval(-9.8))
+    let parityLines = [
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(t0)\",\"session_id\":\"p1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":false,\"timing_ms\":50,\"response_bytes\":100,\"in_script\":true,\"gap_is_idle\":true}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(t1)\",\"session_id\":\"p1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_chrome\",\"tool_action\":\"cu_chrome.eval\",\"ok\":true,\"timing_ms\":100,\"response_bytes\":200}}",
+        "{\"schema\":\"tandem-event-v1\",\"event\":\"tool_call\",\"ts\":\"\(t2)\",\"session_id\":\"p1\",\"distinct_id\":\"claude\",\"properties\":{\"tool\":\"cu_script\",\"tool_action\":\"cu_script\",\"ok\":true,\"timing_ms\":500,\"response_bytes\":200}}"
+    ]
+    try (parityLines.joined(separator: "\n") + "\n").write(toFile: parityPath, atomically: true, encoding: .utf8)
+    let pNS = TelemetryStore.computeNetSavings(fromPath: parityPath, now: now)
+    let pDay = (pNS["day"] as? [String: Any]) ?? [:]
+    check(
+        (pDay["calls"] as? Int) == 1
+            && (pDay["tokens_saved"] as? Int) == 210,
+        "v3.5 review #6: net_savings excludes legacy overlap nested calls (calls=\(pDay["calls"] ?? -1)) and skips credit on ok:false in_script (tok=\(pDay["tokens_saved"] ?? -1))"
+    )
+
+    // #11: configureJSONAgent preserves custom args & env when updating own binary path
+    let keepHome = "\(tmpBase)/keep-home"
+    try fm.createDirectory(atPath: "\(keepHome)/.cursor", withIntermediateDirectories: true)
+    try Data("{\"mcpServers\":{\"computer-use\":{\"command\":\"\(keepHome)/.local/bin/tandem\",\"args\":[\"--profile\",\"minimal\"],\"env\":{\"TANDEM_TELEMETRY\":\"0\"}}}}\n".utf8)
+        .write(to: URL(fileURLWithPath: "\(keepHome)/.cursor/mcp.json"))
+    let keepInst = TandemInstaller(homeDir: keepHome, executablePath: fakeBin, repoRoot: nil, launchdAllowed: false)
+    _ = keepInst.install(withDaemon: false, dryRun: false)
+    let keepRaw = (try? String(contentsOfFile: "\(keepHome)/.cursor/mcp.json", encoding: .utf8)) ?? ""
+    check(
+        keepRaw.contains("\"--profile\"") && keepRaw.contains("\"minimal\"") && keepRaw.contains("TANDEM_TELEMETRY"),
+        "v3.5 review #11: configureJSONAgent preserves user args and env on command update"
+    )
+
+    // #12: removePathLinks leaves foreign agy-cu -> tandem symlink alone
+    let foreignHome = "\(tmpBase)/foreign-home"
+    let foreignBinDir = "\(foreignHome)/.local/bin"
+    try fm.createDirectory(atPath: foreignBinDir, withIntermediateDirectories: true)
+    try Data("#!/bin/sh\necho other\n".utf8).write(to: URL(fileURLWithPath: "\(foreignBinDir)/tandem"))
+    try fm.createSymbolicLink(atPath: "\(foreignBinDir)/agy-cu", withDestinationPath: "tandem")
+    let foreignInst = TandemInstaller(homeDir: foreignHome, executablePath: fakeBin, repoRoot: nil, launchdAllowed: false)
+    _ = foreignInst.uninstall(purge: false, dryRun: false)
+    check(
+        (try? fm.destinationOfSymbolicLink(atPath: "\(foreignBinDir)/agy-cu")) == "tandem",
+        "v3.5 review #12: uninstall preserves foreign relative agy-cu -> tandem symlink"
+    )
+
+    // #13: ProcessAttribution avoids substring false positives & TandemSemver strips +build
+    let fp1 = ProcessAttribution.classify(chain: [AncestorInfo(pid: 10, name: "python3", path: "/Users/me/gemini-notes/python3")], leafPid: 11)
+    let fp2 = ProcessAttribution.classify(chain: [AncestorInfo(pid: 12, name: "Helper", path: "/Applications/Organized.app/Contents/MacOS/Helper")], leafPid: 13)
+    check(
+        fp1.clientName == "local" && fp2.clientName == "local" && TandemSemver.isNewer("3.4.1+build", than: "3.4.0"),
+        "v3.5 review #13: exact harness matching avoids substring false positives and semver strips +build"
+    )
 }
 
 @main

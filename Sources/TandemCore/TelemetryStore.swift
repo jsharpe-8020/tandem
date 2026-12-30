@@ -504,16 +504,20 @@ public final class TelemetryStore: @unchecked Sendable {
         isoPlain.formatOptions = [.withInternetDateTime]
 
         struct SavRow {
+            let sid: String
             let ts: Date
             let toolAction: String
             let ok: Bool
             let timingMs: Double
             let respBytes: Int
             let backend: String?
-            let inScript: Bool
+            let explicitInScript: Bool
+            let hasGapIsIdle: Bool
+            var isNested: Bool
         }
 
         var rows: [SavRow] = []
+        var indicesBySession: [String: [Int]] = [:]
         for line in raw.split(whereSeparator: \.isNewline) {
             guard let data = line.data(using: .utf8),
                   let obj = JSONCodec.parseObject(data),
@@ -521,6 +525,7 @@ public final class TelemetryStore: @unchecked Sendable {
                   let props = obj["properties"] as? [String: Any],
                   let tsRaw = obj["ts"] as? String,
                   let dt = isoFrac.date(from: tsRaw) ?? isoPlain.date(from: tsRaw) else { continue }
+            let sid = (obj["session_id"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? (props["tool"] as? String) ?? "unknown"
             let ok = (props["ok"] as? Bool) ?? true
             let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
@@ -528,15 +533,49 @@ public final class TelemetryStore: @unchecked Sendable {
             let respBytes = max(0, (props["response_bytes"] as? NSNumber)?.intValue ?? 0)
             let backend = props["backend"] as? String
             let inScript = (props["in_script"] as? Bool) == true
+            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
+            let idx = rows.count
             rows.append(SavRow(
+                sid: sid,
                 ts: dt,
                 toolAction: ta,
                 ok: ok,
                 timingMs: timingMs,
                 respBytes: respBytes,
                 backend: backend,
-                inScript: inScript
+                explicitInScript: inScript,
+                hasGapIsIdle: hasGapIsIdle,
+                isNested: inScript
             ))
+            indicesBySession[sid, default: []].append(idx)
+        }
+
+        // Exclude legacy v3.4.0 nested calls inside cu_script runs via timestamp overlap.
+        for (_, idxs) in indicesBySession {
+            for pos in 0..<idxs.count {
+                let se = rows[idxs[pos]]
+                guard se.toolAction == "cu_script" else { continue }
+                var back = pos - 1
+                while back >= 0 {
+                    let j = idxs[back]
+                    let je = rows[j]
+                    if je.hasGapIsIdle {
+                        if je.explicitInScript {
+                            back -= 1
+                            continue
+                        } else {
+                            break
+                        }
+                    }
+                    let dtMs = se.ts.timeIntervalSince(je.ts) * 1000.0
+                    if dtMs >= 0 && dtMs <= se.timingMs + 50.0 {
+                        rows[j].isNested = true
+                        back -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
         }
 
         let windows: [(String, TimeInterval)] = [
@@ -555,10 +594,12 @@ public final class TelemetryStore: @unchecked Sendable {
             var secSpent = 0.0
 
             for r in rows where r.ts >= cutoff && r.ts <= now {
-                if r.inScript {
-                    // Each nested script call represents one avoided LLM round-trip turn.
-                    tokSaved += batchCreditShare * batchTokensSaved
-                    secSaved += batchCreditShare * batchSecondsSaved
+                if r.isNested {
+                    // Credit only successful nested script calls as avoided LLM round-trips.
+                    if r.ok {
+                        tokSaved += batchCreditShare * batchTokensSaved
+                        secSaved += batchCreditShare * batchSecondsSaved
+                    }
                     continue
                 }
                 calls += 1

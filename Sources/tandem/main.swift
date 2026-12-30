@@ -310,11 +310,10 @@ struct TandemEntrypoint {
                 let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().path
                 let candidates = [
                     (exeDir as NSString).appendingPathComponent("tandem_hog.py"),
-                    (TelemetryStore.defaultRootDir as NSString).appendingPathComponent("tandem_hog.py"),
-                    "/Users/johnsharpe/Work/tandem/scripts/tandem_hog.py"
+                    (TelemetryStore.defaultRootDir as NSString).appendingPathComponent("tandem_hog.py")
                 ]
                 guard let scriptPath = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0) }) else {
-                    writeStderr("tandem_hog.py not found. Run `make install` in ~/Work/tandem.")
+                    writeStderr("tandem_hog.py not found. Re-run `tandem install` or `make install` from the Tandem repository.")
                     exit(1)
                 }
                 let fwdArgs = Array(args.dropFirst(3))

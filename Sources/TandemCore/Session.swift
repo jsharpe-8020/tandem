@@ -253,7 +253,7 @@ public final class CUSession {
         let resolvedJournal = journal ?? SessionJournal(writeStartEvent: startEventTap)
         self.stuckDetector = stuckDetector ?? StuckDetector(deadEndStorePath: startEventTap ? StuckDetector.defaultDeadEndPath : nil)
         self.journal = resolvedJournal
-        let telemetryDistinctId = (clientId == "local" || clientId == "daemon-client")
+        let telemetryDistinctId = (clientId == "local" || clientId == "daemon-client" || clientId.hasPrefix("cli-"))
             ? resolvedAttribution.clientName
             : clientId
         self.telemetry = telemetry ?? TelemetryStore(

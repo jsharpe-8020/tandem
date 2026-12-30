@@ -60,7 +60,7 @@ public enum ProcessAttribution {
     private static let localPeerPidOption: Int32 = 0x002 // LOCAL_PEERPID on Darwin
 
     private static let harnessMatchers: [(needles: [String], slug: String, display: String)] = [
-        (["antigravity", "/agy", "agy-cli"], "antigravity", "Antigravity"),
+        (["antigravity", "agy", "agy-cli"], "antigravity", "Antigravity"),
         (["claude"], "claude", "Claude Code"),
         (["cursor"], "cursor", "Cursor"),
         (["codex"], "codex", "Codex"),
@@ -71,7 +71,7 @@ public enum ProcessAttribution {
         (["copilot"], "copilot", "GitHub Copilot CLI"),
         (["hermes"], "hermes", "Hermes Agent"),
         (["cline"], "cline", "Cline"),
-        (["visual studio code", "/code.app/", "code helper"], "vscode", "VS Code")
+        (["visual studio code", "code helper", "vscode", "code"], "vscode", "VS Code")
     ]
 
     private static let knownHostApps: [String] = [
@@ -138,20 +138,18 @@ public enum ProcessAttribution {
                 continue
             }
             var hit = false
+            let appBundleLower = extractAppBundleName(fromPath: entry.path)?.lowercased()
+            let pathComponents = lowerPath.split(separator: "/").map(String.init)
             for rule in harnessMatchers {
                 if rule.needles.contains(where: { needle in
-                    if needle.hasPrefix("/") {
-                        return lowerPath.contains(needle) || lowerPath.hasSuffix(needle)
+                    if lowerName == needle { return true }
+                    if let app = appBundleLower, app == needle { return true }
+                    if needle.contains(" ") {
+                        return lowerName.contains(needle) || (appBundleLower?.contains(needle) == true)
                     }
-                    return lowerName == needle || lowerName.contains(needle) || lowerPath.contains("/\(needle)") || lowerPath.contains("/\(needle).app/")
+                    // Match only exact path segments or "<needle>.app", never substrings like "gemini-notes" or "organized.app".
+                    return pathComponents.contains("\(needle).app")
                 }) {
-                    matchedSlug = rule.slug
-                    matchedDisplay = rule.display
-                    matchedPid = entry.pid
-                    hit = true
-                    break
-                }
-                if rule.slug == "vscode" && (lowerName == "code" || lowerName == "vscode") {
                     matchedSlug = rule.slug
                     matchedDisplay = rule.display
                     matchedPid = entry.pid
@@ -292,6 +290,9 @@ public enum TandemSemver {
             }
             if let dash = s.firstIndex(of: "-") {
                 s = String(s[..<dash])
+            }
+            if let plus = s.firstIndex(of: "+") {
+                s = String(s[..<plus])
             }
             return s.split(separator: ".").map { Int($0) ?? 0 }
         }

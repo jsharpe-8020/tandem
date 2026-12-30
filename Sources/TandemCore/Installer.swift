@@ -60,6 +60,7 @@ public struct InstallReport: Sendable {
 /// - Optional LaunchAgent uses `ProcessType: Standard` (never `Background`)
 public final class TandemInstaller {
     public static let serverName = "computer-use"
+    public static let claudeServerName = "tandem"
     public static let legacyServerName = "agy-cu"
     public static let launchAgentLabel = "com.8020lab.tandem"
     public static let backupsKept = 5
@@ -194,6 +195,13 @@ public final class TandemInstaller {
             daemonStatus = configureLaunchAgent(targetBin: targetBin, on: true, dryRun: dryRun, warnings: &warnings)
         } else {
             daemonStatus = fm.fileExists(atPath: launchAgentPlistPath) ? "kept_existing" : "not_requested"
+        }
+
+        // Any agent returning status=="error" must fail closed (ok=false + warning).
+        for a in agents where a["status"] == "error" {
+            let name = a["agent"] ?? "unknown"
+            let detail = a["detail"] ?? "failed"
+            warnings.append("\(name): \(detail)")
         }
 
         return InstallReport(
@@ -413,11 +421,19 @@ public final class TandemInstaller {
 
     private func removePathLinks(targetBin: String, dryRun: Bool) -> [String] {
         var removed: [String] = []
+        let targetStd = (targetBin as NSString).standardizingPath
         for dir in preferredCommandDirs() {
             for linkName in ["tandem", "agy-cu"] {
                 let linkPath = (dir as NSString).appendingPathComponent(linkName)
-                guard let dest = try? fm.destinationOfSymbolicLink(atPath: linkPath),
-                      dest == targetBin || dest == "tandem" else { continue }
+                guard let dest = try? fm.destinationOfSymbolicLink(atPath: linkPath) else { continue }
+                let resolvedDest: String
+                if dest.hasPrefix("/") {
+                    resolvedDest = (dest as NSString).standardizingPath
+                } else {
+                    resolvedDest = ((dir as NSString).appendingPathComponent(dest) as NSString).standardizingPath
+                }
+                let finalTarget = URL(fileURLWithPath: resolvedDest).resolvingSymlinksInPath().path
+                guard resolvedDest == targetStd || finalTarget == targetStd else { continue }
                 if !dryRun {
                     try? fm.removeItem(atPath: linkPath)
                 }
@@ -429,19 +445,30 @@ public final class TandemInstaller {
 
     // MARK: - Rolling Backups & Atomic Writes
 
+    private static func shortPathHash(_ raw: String) -> String {
+        var hash: UInt32 = 2166136261
+        for b in raw.utf8 {
+            hash ^= UInt32(b)
+            hash &*= 16777619
+        }
+        return String(format: "%08x", hash)
+    }
+
     private func backupFileIfExists(_ path: String) {
         guard fm.fileExists(atPath: path), let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
         try? fm.createDirectory(atPath: backupsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         _ = Darwin.chmod(backupsDir, 0o700)
 
-        let safeBase = (path as NSString).lastPathComponent.replacingOccurrences(of: " ", with: "_")
+        let stdPath = (path as NSString).standardizingPath
+        let safeBase = (stdPath as NSString).lastPathComponent.replacingOccurrences(of: " ", with: "_")
+        let prefix = "\(safeBase).\(Self.shortPathHash(stdPath))"
         let stamp = String(Int(Date().timeIntervalSince1970 * 1000))
-        let bakPath = (backupsDir as NSString).appendingPathComponent("\(safeBase).\(stamp).bak")
+        let bakPath = (backupsDir as NSString).appendingPathComponent("\(prefix).\(stamp).bak")
         let _ = try? atomicWrite(data: data, to: bakPath, mode: 0o600)
 
-        // Retain newest `backupsKept` backups per basename.
+        // Retain newest `backupsKept` backups per unique config path hash.
         guard let entries = try? fm.contentsOfDirectory(atPath: backupsDir) else { return }
-        let matching = entries.filter { $0.hasPrefix("\(safeBase).") && $0.hasSuffix(".bak") }.sorted()
+        let matching = entries.filter { $0.hasPrefix("\(prefix).") && $0.hasSuffix(".bak") }.sorted()
         if matching.count > Self.backupsKept {
             for old in matching.prefix(matching.count - Self.backupsKept) {
                 try? fm.removeItem(atPath: (backupsDir as NSString).appendingPathComponent(old))
@@ -523,9 +550,18 @@ public final class TandemInstaller {
             if let data = (JSONCodec.stringify(mcpObj, pretty: true) + "\n").data(using: .utf8) {
                 try? atomicWrite(data: data, to: mcpCfgPath, mode: 0o600)
             }
-            if let root = repoRoot {
-                let pSrc = (root as NSString).appendingPathComponent("plugin/plugin.json")
-                let sSrc = (root as NSString).appendingPathComponent("plugin/skills/computer-use/SKILL.md")
+            let exeDir = (executablePath as NSString).deletingLastPathComponent
+            let dmgPluginDir = ((exeDir as NSString).appendingPathComponent("../Resources/plugin") as NSString).standardizingPath
+            let pluginCandidates: [String] = {
+                var list: [String] = [dmgPluginDir]
+                if let root = repoRoot {
+                    list.insert((root as NSString).appendingPathComponent("plugin"), at: 0)
+                }
+                return list
+            }()
+            if let sourcePlugin = pluginCandidates.first(where: { fm.fileExists(atPath: ($0 as NSString).appendingPathComponent("plugin.json")) }) {
+                let pSrc = (sourcePlugin as NSString).appendingPathComponent("plugin.json")
+                let sSrc = (sourcePlugin as NSString).appendingPathComponent("skills/computer-use/SKILL.md")
                 if let pData = try? Data(contentsOf: URL(fileURLWithPath: pSrc)) {
                     try? atomicWrite(data: pData, to: (pluginDir as NSString).appendingPathComponent("plugin.json"), mode: 0o644)
                 }
@@ -560,28 +596,34 @@ public final class TandemInstaller {
     private func configureClaudeCode(targetBin: String, on: Bool, dryRun: Bool) -> [String: String] {
         let claudeJsonPath = (homeDir as NSString).appendingPathComponent(".claude.json")
         if isRealHome(), let claudeBin = findOnPath("claude") {
-            let have = runCommand(claudeBin, ["mcp", "get", Self.serverName])
+            // Claude Code reserves the server name "computer-use"; register under "tandem".
+            let have = runCommand(claudeBin, ["mcp", "get", Self.claudeServerName])
             let exists = (have.exitCode == 0)
-            let isOurs = exists && (have.output.contains(targetBin) || have.output.contains("/computer-use/bin/tandem") || have.output.contains("/computer-use/bin/agy-cu"))
+            let isOurs = exists && (
+                have.output.contains(targetBin)
+                || have.output.contains("/computer-use/bin/tandem")
+                || have.output.contains("/computer-use/bin/agy-cu")
+                || have.output.contains("/.local/bin/tandem")
+            )
             if exists && !isOurs {
-                return ["agent": "claude-code", "status": "refused_foreign", "detail": "existing '\(Self.serverName)' runs another binary"]
+                return ["agent": "claude-code", "status": "refused_foreign", "detail": "existing '\(Self.claudeServerName)' runs another binary"]
             }
             if on {
                 if isOurs {
-                    return ["agent": "claude-code", "status": "already_installed", "detail": "claude mcp (user scope)"]
+                    return ["agent": "claude-code", "status": "already_installed", "detail": "claude mcp (user scope, name=\(Self.claudeServerName))"]
                 }
                 if !dryRun {
-                    let res = runCommand(claudeBin, ["mcp", "add", "--scope", "user", Self.serverName, "--", targetBin])
+                    let res = runCommand(claudeBin, ["mcp", "add", "--scope", "user", Self.claudeServerName, "--", targetBin])
                     if res.exitCode != 0 {
                         return ["agent": "claude-code", "status": "error", "detail": res.output]
                     }
                 }
-                return ["agent": "claude-code", "status": dryRun ? "would_install" : "installed", "detail": "claude mcp (user scope)"]
+                return ["agent": "claude-code", "status": dryRun ? "would_install" : "installed", "detail": "claude mcp (user scope, name=\(Self.claudeServerName))"]
             } else {
                 if isOurs && !dryRun {
-                    _ = runCommand(claudeBin, ["mcp", "remove", "--scope", "user", Self.serverName])
+                    _ = runCommand(claudeBin, ["mcp", "remove", "--scope", "user", Self.claudeServerName])
                 }
-                return ["agent": "claude-code", "status": isOurs ? (dryRun ? "would_remove" : "removed") : "absent", "detail": "claude mcp (user scope)"]
+                return ["agent": "claude-code", "status": isOurs ? (dryRun ? "would_remove" : "removed") : "absent", "detail": "claude mcp (user scope, name=\(Self.claudeServerName))"]
             }
         }
         return configureJSONAgent(
@@ -656,7 +698,9 @@ public final class TandemInstaller {
         }
 
         if on {
-            var entry: [String: Any] = ["command": targetBin, "args": [] as [String]]
+            var entry = (servers[Self.serverName] as? [String: Any]) ?? ["args": [] as [String]]
+            entry["command"] = targetBin
+            if entry["args"] == nil { entry["args"] = [] as [String] }
             if includeTypeStdio { entry["type"] = "stdio" }
             servers[Self.serverName] = entry
             changed = true

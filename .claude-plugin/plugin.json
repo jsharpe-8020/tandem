@@ -12,7 +12,7 @@
   "skills": "./plugin/skills/",
   "mcpServers": {
     "computer-use": {
-      "command": "${HOME}/.local/bin/tandem",
+      "command": "tandem",
       "args": []
     }
   }

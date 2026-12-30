@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import stat
@@ -51,7 +52,8 @@ def pct(vals: list[float], p: float) -> float:
     if not vals:
         return 0.0
     s = sorted(vals)
-    idx = min(len(s) - 1, max(0, int(round((p / 100.0) * (len(s) - 1)))))
+    # Match Swift's Double.rounded() (half-away-from-zero) instead of Python's banker's rounding.
+    idx = min(len(s) - 1, max(0, int(math.floor((p / 100.0) * (len(s) - 1) + 0.5))))
     return round(s[idx], 2)
 
 
@@ -78,7 +80,7 @@ def parse_since_seconds(spec: str | None) -> float | None:
         val = float(s[:-1])
     except ValueError:
         return None
-    if val <= 0:
+    if not math.isfinite(val) or val <= 0:
         return None
     mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}.get(unit)
     return val * mult if mult else None
@@ -479,7 +481,11 @@ def load_events(since_sec: float | None = None) -> list[dict[str, Any]]:
     return loaded
 
 
-def compute_net_savings(events: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
+def compute_net_savings(
+    events: list[dict[str, Any]],
+    now: datetime | None = None,
+    nested_flags: list[bool] | None = None,
+) -> dict[str, Any]:
     """Conservative net-savings accounting mirroring TelemetryStore.computeNetSavings()."""
     if now is None:
         now = datetime.now(timezone.utc)
@@ -500,11 +506,12 @@ def compute_net_savings(events: list[dict[str, Any]], now: datetime | None = Non
         "batch_seconds": batch_sec,
         "direct_ae_seconds": direct_ae_sec,
     }
-    parsed: list[tuple[datetime, dict[str, Any]]] = []
-    for ev in events:
+    parsed: list[tuple[datetime, dict[str, Any], bool]] = []
+    for i, ev in enumerate(events):
         dt = parse_ts(str(ev.get("ts") or ""))
         if dt is not None:
-            parsed.append((dt, ev))
+            is_nested = bool(nested_flags[i]) if nested_flags is not None and i < len(nested_flags) else bool(ev["properties"].get("in_script"))
+            parsed.append((dt, ev, is_nested))
 
     out: dict[str, Any] = {"model": model}
     now_ts = now.timestamp()
@@ -515,7 +522,7 @@ def compute_net_savings(events: list[dict[str, Any]], now: datetime | None = Non
         tok_spent = 0.0
         sec_saved = 0.0
         sec_spent = 0.0
-        for dt, ev in parsed:
+        for dt, ev, is_nested in parsed:
             t = dt.timestamp()
             if t < cutoff_ts or t > now_ts:
                 continue
@@ -525,9 +532,10 @@ def compute_net_savings(events: list[dict[str, Any]], now: datetime | None = Non
             t_ms = max(0.0, float(p.get("timing_ms") or 0.0))
             rbytes = max(0, int(p.get("response_bytes") or 0))
             backend = p.get("backend")
-            if p.get("in_script"):
-                tok_saved += batch_share * batch_tok
-                sec_saved += batch_share * batch_sec
+            if is_nested:
+                if ok:
+                    tok_saved += batch_share * batch_tok
+                    sec_saved += batch_share * batch_sec
                 continue
             calls += 1
             tok_spent += rbytes / chars_per_token
@@ -1005,7 +1013,7 @@ def analyze_events(events: list[dict[str, Any]]) -> dict[str, Any]:
             "p50_ms": pct(cb["timings"], 50),
             "eval_streak_calls": streak_total,
         })
-    net_savings = compute_net_savings(events)
+    net_savings = compute_net_savings(events, nested_flags=nested_flags)
 
     return {
         "schema": "tandem-rl-digest-v1",
