@@ -1147,16 +1147,49 @@ public final class ChromeBridge {
             throw CUError(.invalidParams, "cu_chrome(action:'eval') args must be valid JSON.")
         }
         let data = try JSONSerialization.data(withJSONObject: [evalArgs], options: [.fragmentsAllowed])
-        guard data.count <= maxBytes else {
-            throw CUError(.invalidParams, "cu_chrome(action:'eval') args exceeds \(maxBytes) byte limit.")
-        }
         guard let arrStr = String(data: data, encoding: .utf8),
               arrStr.hasPrefix("["), arrStr.hasSuffix("]") else {
             throw CUError(.invalidParams, "Failed to serialize cu_chrome(action:'eval') args to JSON.")
         }
-        return String(arrStr.dropFirst().dropLast())
+        let escaped = String(arrStr.dropFirst().dropLast())
             .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        guard escaped.utf8.count <= maxBytes else {
+            throw CUError(.invalidParams, "cu_chrome(action:'eval') args exceeds \(maxBytes) byte limit.")
+        }
+        return escaped
+    }
+
+    public static func normalizedNavigationURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased() else {
+            return trimmed.lowercased()
+        }
+        comps.scheme = scheme
+        comps.host = host
+        if (scheme == "http" && comps.port == 80) || (scheme == "https" && comps.port == 443) {
+            comps.port = nil
+        }
+        if comps.path.isEmpty {
+            comps.path = "/"
+        }
+        return comps.string ?? trimmed.lowercased()
+    }
+
+    public static func isNavigationReady(curURL: String, preURL: String, targetURL: String) -> Bool {
+        let normCur = normalizedNavigationURL(curURL)
+        let normPre = normalizedNavigationURL(preURL)
+        if normCur != normPre {
+            return true
+        }
+        return normalizedNavigationURL(targetURL) == normPre
+    }
+
+    public static func shouldSkipChromeSendToBack(liveFrontmostBundleId: String?) -> Bool {
+        guard let bid = liveFrontmostBundleId, !bid.isEmpty else { return false }
+        return bid.lowercased() != "com.google.chrome"
     }
 
     public static func newTabScript(background: Bool) -> String {
@@ -1446,6 +1479,17 @@ public final class ChromeBridge {
             throw CUError(.invalidParams, "chrome_window_id must be >= 1 (got \(cw)).")
         }
         let prevFrontApp = AXEngine.liveFrontmostApp()
+        if ChromeBridge.shouldSkipChromeSendToBack(liveFrontmostBundleId: prevFrontApp?.bundleIdentifier) {
+            var out: [String: Any] = [
+                "ok": true,
+                "action": "send_to_back",
+                "tucked": false,
+                "already_background": true,
+                "reason": "already_behind_other_app"
+            ]
+            if let cw = chromeWindowId { out["chrome_window_id"] = cw }
+            return out
+        }
         defer {
             ChromeBridge.restoreFrontAppIfChromeStoleFocus(prevFrontApp, pollMs: 0)
         }
@@ -1532,7 +1576,6 @@ public final class ChromeBridge {
         initialURL: String,
         timeoutMs: Int
     ) throws -> (ready: Bool, title: String, url: String) {
-        let wantPath = URL(string: targetURL)?.path ?? ""
         let boundedMs = max(500, min(30_000, timeoutMs))
         let deadline = Date().addingTimeInterval(Double(boundedMs) / 1000.0)
         var finalTitle = initialTitle
@@ -1550,7 +1593,6 @@ public final class ChromeBridge {
                 if let data = chk.payload.data(using: .utf8),
                    let obj = JSONCodec.parseObject(data) {
                     let rdy = (obj["ready"] as? String) ?? ""
-                    let p = (obj["path"] as? String) ?? ""
                     let curURL = (obj["url"] as? String) ?? chk.url
                     let curTitle = (obj["title"] as? String) ?? chk.title
                     finalTitle = curTitle
@@ -1561,8 +1603,9 @@ public final class ChromeBridge {
                         && !lowerURL.hasPrefix("chrome-error://")
                     if rdy == "complete" && isRealHTTP {
                         if let preURL {
-                            // For navigate(): consider ready once document navigated away from preURL or matches target
-                            if curURL != preURL || wantPath.isEmpty || p == wantPath || curURL == targetURL {
+                            // Wait until the browser leaves preURL (handles async setTimeout navigation),
+                            // or accept immediately for explicit same-URL reloads.
+                            if ChromeBridge.isNavigationReady(curURL: curURL, preURL: preURL, targetURL: targetURL) {
                                 return (true, finalTitle, finalURL)
                             }
                         } else {
@@ -1979,15 +2022,24 @@ public final class ChromeBridge {
                     throw CUError(.outOfScope, "Resolved Chrome tab URL '\(curURL)' did not match expected_url_contains '\(expNeedle)'.")
                 }
                 var navRC: Int32 = -1
+                var execStatus: Int32 = 0
                 let lowerCurURL = curURL.lowercased()
                 if lowerCurURL.hasPrefix("http://") || lowerCurURL.hasPrefix("https://") {
                     let jsNav = ChromeBridge.jsNavigateExpression(for: url)
                     var outPtr: UnsafeMutablePointer<CChar>?
-                    var execStatus: Int32 = 0
                     navRC = jsNav.withCString { jsPtr in
                         tandem_ae_chrome_exec_js(pid, Int64(winId), Int64(tId), jsPtr, 2000, &outPtr, &execStatus)
                     }
                     if let outPtr { tandem_fast_free(outPtr) }
+                }
+                if navRC != 0 && !ChromeBridge.shouldFallbackDirectAEExec(osStatus: execStatus) {
+                    addOsaExecMs((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    setLastAppleScriptBackend("direct_ae")
+                    throw CUError(
+                        .actionFailed,
+                        "Chrome JS navigation timed out (direct_ae errAETimeout -1712; navigation status uncertain — not re-running via AppleScript to avoid duplicate navigation).",
+                        details: ["dispatch_status": "uncertain", "osstatus": Int(execStatus), "backend": "direct_ae"]
+                    )
                 }
                 if navRC != 0 {
                     var navStatus: Int32 = 0

@@ -1393,7 +1393,7 @@ public final class CUSession {
 
         var sendToBackResult: [String: Any]? = nil
         if sendToBack && background {
-            if desc.bundleId.lowercased() == "com.google.chrome" {
+            if desc.bundleId.lowercased() == "com.google.chrome", (resolvedChromeWinId != nil || chromeTabId != nil) {
                 sendToBackResult = (try? chromeBridge.sendWindowToBack(
                     chromeWindowId: resolvedChromeWinId,
                     tabId: chromeTabId,
@@ -3735,6 +3735,17 @@ public final class CUSession {
             return ToolResponse(payload: cdpOut)
         } else if action == "network_responses" || action == "network_body" {
             // Allow CDP network inspection even without NSRunningApplication registration.
+        } else if action == "new_tab" || action == "new_window" {
+            // Verify policy before letting ChromeBridge.ensureChromeLaunched(background:) start Chrome.
+            if case .failure(let err) = policy.authorizeApp(
+                pid: 0,
+                bundleId: "com.google.Chrome",
+                appName: "Google Chrome",
+                executablePath: nil,
+                checkAncestry: false
+            ) {
+                throw err
+            }
         } else {
             throw CUError(.outOfScope, "Google Chrome is not running. Start Chrome (or launch via cu_apps) before using cu_chrome.")
         }
@@ -3883,9 +3894,7 @@ public final class CUSession {
             let timeoutMs = try parseStrictInt(args["timeout_ms"]) ?? 8000
             let preCgIds = chromeProc.map { ax.allWindowIds(forPid: $0.pid, minDimension: 50) } ?? Set<CGWindowID>()
             out = try chromeBridge.newWindow(url: url, background: bg, waitReady: waitReady, timeoutMs: timeoutMs)
-            if action == "headless_scrape" {
-            // Isolated --headless=new worker does not touch the user's running Chrome or modal sheets.
-        } else if let proc = chromeProc {
+            if let proc = chromeProc ?? resolveChromeProcess() {
                 var newIds = ax.allWindowIds(forPid: proc.pid, minDimension: 50).subtracting(preCgIds)
                 var attempts = 0
                 while newIds.isEmpty && attempts < 6 {

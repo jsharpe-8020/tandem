@@ -779,7 +779,7 @@ public final class TelemetryStore: @unchecked Sendable {
 
         let okRate = totalCalls > 0 ? round2(100.0 * Double(totalCalls - errCalls) / Double(totalCalls)) : 0.0
         let retryPct = retryAttempts > 0 ? round2(100.0 * Double(retrySuccesses) / Double(retryAttempts)) : 0.0
-        let directAETotal = directAECalls + osaWorkerCalls
+        let directAETotal = directAECalls + osaWorkerCalls + osaSubprocessCalls
         let directAEPct = directAETotal > 0 ? round2(100.0 * Double(directAECalls) / Double(directAETotal)) : 0.0
 
         return [

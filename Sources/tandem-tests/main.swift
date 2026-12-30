@@ -4774,6 +4774,72 @@ func runV344SendToBackTests() {
     )
 }
 
+private func runV345DebriefReviewFixTests() {
+    // Finding #1: waitForTabReady must not short-circuit on stale preURL after async setTimeout navigation
+    let navCases: [(String, String, String, Bool, String)] = [
+        ("https://example.com/", "https://example.org", "https://example.com/", false, "root-to-root empty target path"),
+        ("https://example.com/", "https://example.org/", "https://example.com/", false, "root-to-root matching slash path"),
+        ("https://example.com/a?x=1", "https://example.com/a?x=2", "https://example.com/a?x=1", false, "query change still on preURL"),
+        ("https://example.com/a#one", "https://example.com/a#two", "https://example.com/a#one", false, "hash change still on preURL"),
+        ("https://example.com/", "https://example.org", "https://example.org/", true, "arrived at target"),
+        ("https://example.com/", "https://example.org", "https://www.example.org/", true, "redirected to new origin"),
+        ("https://example.com/a", "https://example.com/a", "https://example.com/a", true, "explicit same-URL reload"),
+        ("https://EXAMPLE.COM:443/", "https://example.com", "https://example.com/", true, "normalized scheme/host/default port reload"),
+        ("http://example.com:80/p", "http://example.com/p", "http://example.com/p", true, "http default port reload")
+    ]
+    for (pre, target, cur, want, label) in navCases {
+        let got = ChromeBridge.isNavigationReady(curURL: cur, preURL: pre, targetURL: target)
+        check(got == want, "v3.4.5 isNavigationReady \(label): got \(got), want \(want)")
+    }
+
+    // Finding #5: Chrome send_to_back is a no-op when another app is globally frontmost
+    check(
+        ChromeBridge.shouldSkipChromeSendToBack(liveFrontmostBundleId: "com.superlogical.rex") == true &&
+        ChromeBridge.shouldSkipChromeSendToBack(liveFrontmostBundleId: "com.google.Chrome") == false &&
+        ChromeBridge.shouldSkipChromeSendToBack(liveFrontmostBundleId: "com.google.chrome") == false &&
+        ChromeBridge.shouldSkipChromeSendToBack(liveFrontmostBundleId: nil) == false,
+        "v3.4.5 shouldSkipChromeSendToBack skips only when a non-Chrome app is frontmost"
+    )
+
+    // Finding #7: TelemetryStore direct_ae_pct must include osascript subprocess calls in denominator
+    let tmpDir = "/private/tmp/tandem-v345-tel-\(getpid())"
+    try? FileManager.default.removeItem(atPath: tmpDir)
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+    let evPath = "\(tmpDir)/events.jsonl"
+    let nowIso = ISO8601DateFormatter().string(from: Date())
+    var lines: [String] = []
+    for i in 0..<3 {
+        lines.append(#"{"schema":"tandem-event-v1","event":"tool_call","ts":"\#(nowIso)","session_id":"s1","properties":{"tool":"cu_chrome","action":"eval","tool_action":"cu_chrome.eval","ok":true,"timing_ms":30.0,"backend":"direct_ae","response_bytes":100,"seq":\#(i)}}"#)
+    }
+    for i in 3..<5 {
+        lines.append(#"{"schema":"tandem-event-v1","event":"tool_call","ts":"\#(nowIso)","session_id":"s1","properties":{"tool":"cu_chrome","action":"eval","tool_action":"cu_chrome.eval","ok":true,"timing_ms":120.0,"backend":"osa_worker","response_bytes":100,"seq":\#(i)}}"#)
+    }
+    for i in 5..<10 {
+        lines.append(#"{"schema":"tandem-event-v1","event":"tool_call","ts":"\#(nowIso)","session_id":"s1","properties":{"tool":"cu_chrome","action":"eval","tool_action":"cu_chrome.eval","ok":true,"timing_ms":250.0,"backend":"osascript","response_bytes":100,"seq":\#(i)}}"#)
+    }
+    try? (lines.joined(separator: "\n") + "\n").write(toFile: evPath, atomically: true, encoding: .utf8)
+    let insights = TelemetryStore.computeInsights(fromPath: evPath)
+    let kpis = (insights["kpis"] as? [String: Any]) ?? [:]
+    let pct = (kpis["direct_ae_pct"] as? Double) ?? -1.0
+    check(
+        pct == 30.0,
+        "v3.4.5 TelemetryStore direct_ae_pct includes osascript subprocess calls (got \(pct), want 30.0)"
+    )
+
+    // Finding #8: serializeEvalArgs checks unwrapped & escaped UTF-8 length, not wrapped array length
+    let exactMinusOne = String(repeating: "a", count: 131_069) // JSON string "\"aaa...\"" = 131_071 bytes
+    let exactPlusOne = String(repeating: "a", count: 131_071)  // JSON string = 131_073 bytes
+    let escapedOver = String(repeating: "a", count: 131_068) + "\u{2028}" // raw 131_073 -> escaped 131_076 (>131_072)
+    let ok131071 = (try? ChromeBridge.serializeEvalArgs(exactMinusOne)) != nil
+    let rej131073 = (try? ChromeBridge.serializeEvalArgs(exactPlusOne)) == nil
+    let rejEscaped = (try? ChromeBridge.serializeEvalArgs(escapedOver)) == nil
+    check(
+        ok131071 && rej131073 && rejEscaped,
+        "v3.4.5 serializeEvalArgs checks unwrapped escaped byte limit (ok131071=\(ok131071), rej131073=\(rej131073), rejEscaped=\(rejEscaped))"
+    )
+}
+
 @main
 struct TandemTestsRunner {
     static func main() async {
@@ -4807,6 +4873,7 @@ struct TandemTestsRunner {
             await runV34TelemetryAndRLTests()
             await runV343TelemetryLogAuditTests()
             runV344SendToBackTests()
+            runV345DebriefReviewFixTests()
             runCTandemFastTests()
         } catch {
             failedTests += 1
