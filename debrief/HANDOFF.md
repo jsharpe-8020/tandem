@@ -20,6 +20,7 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 - **Initial autopilot & telemetry pass (`fa7dffe`, `853/853`):** decoupled `latest_rl_hints.json` insights scan from `cu_release` / `shutdownCleanup` (`p50=648 ms`, `max=1,538 ms` before fix), resolved deferred `#10` (`network_body` 2 MiB `SpillStore` + taint) and `#11` (`track_popups` on `expect` throw), added `dom_snapshot` `query` filter (from `munim-computer-use` v0.21.0), and installed `com.8020lab.tandem-autopilot`.
 - **Adversarial review R1 fixes & delayed post drafter (`ba3fab9`, `855/855`):** closed findings `#1`–`#8`, `#10`–`#15` (`set -e` dead failure logging, sanitized `<untrusted-github-metadata>` + `Policy.swift`/`scripts/autopilot/` no-edit rule, retryable `gh` failures, `osascript` `on run argv`, `result.txt`-gated watermark, seen-only rendered cap, ISO-8601 timestamp parsing, `pendingHintsRequest` slot, `redacted: true` skip, `element_count`/`total_bytes`/error-taint accuracy, race-free `LOCK_DIR`, `--repo` + diverged-branch skip), added `test_autopilot.py`, and loaded `com.8020lab.tandem-recursive-post` (`19:00`, self-unloads after writing drafts HTML).
 - See `debrief/sessions/2026-12-31-tandem-autopilot-and-telemetry-fixes.md`.
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1538-67e9652.zip` (`2511 KB`, `127 files`, `HEAD 67e9652`, `--no-drive`).
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`)
 
