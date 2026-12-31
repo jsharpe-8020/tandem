@@ -23,7 +23,7 @@ Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 - `9f35c10`: hardened `editCodexTOML` + `hasForeignCodexServer`, hardened `editHermesYAML`, `--home`/`TANDEM_HOME`, exact `net_seconds` component rounding, and `tempfile` parity probe.
 - `053f3b1`: closed external social sweep in `NEXT-STEPS.md`.
 - `1f5733f`: peer commit adding `benchmarks/ledger.json` and updating `README.md` / `llms.txt`.
-- `31d3621`: round-2 adversarial review fixes — strict `resolveHomeOverride`, stateful TOML multiline/table parser, safe unclosed-marker stripping, Hermes YAML comment/child-indent/quoted/sequence/bare-header guards, `isRealHome()` `launchctl` guard, and `v35-telemetry-parity.py` root/missing-binary handling (`751/751`).
+- `5e3b270`: round-2 debrief commit & backup zip (`176e4a7`). Tagged & published as `v3.4.0` GitHub release (`https://github.com/jsharpe-8020/tandem/releases/tag/v3.4.0`, `Tandem.dmg` `2,952,921` bytes).
 
 ## Run and verify
 
@@ -44,7 +44,8 @@ tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 - `v35-telemetry-parity.py`: exact Swift == Python match on `kpis`, `by_client`, `net_savings.day` (`calls=2`, `tokens_saved=210`, `net_tokens=209`, `net_seconds=2.5`), `parse_since_seconds("infh")` rejection, and clean missing-binary exit `1`.
 - Round-2 reviewer repros `#1`–`#10`: all verified fixed against `.build/release/tandem` (exit `2` on invalid `--home`/`TANDEM_HOME`, `refused_foreign` / `refused` on foreign TOML/YAML, `written_no_launchd` on non-real home).
 - Live local release install restored via `bash scripts/install.sh` (replacing debug build overwritten during review probe of `#1`) and verified with `tandem --cli doctor`.
-- External social sweep verified via `~/work/debrief/repros/verify-social-mit-sweep-2026-12-30.py`: green `ALL_PASS` (`0`), red `--check-id 2138006958292828443` caught `MIT hits=1` (`1`).
+- External social sweep verified via `~/work/debrief/repros/verify-social-mit-sweep-2026-12-30.py`: green `ALL_PASS` (`0`, all `8` X replies + LinkedIn `#02` Comment 1 + `4` kept top-level posts); live X search `from:8020principal MIT filter:replies` returned `0` results.
+- GitHub release `v3.4.0` published: `https://github.com/jsharpe-8020/tandem/releases/tag/v3.4.0` (`Tandem.dmg` `2,952,921` bytes, `sha256:4d27dcf59ca93e1f05c1e280750eea8c53ee8eee875336e2...`); `curl -fsSIL .../releases/latest/download/Tandem.dmg` returned `HTTP/2 200`, `content-length: 2952921`.
 - Live Chrome state: GUI Chrome `PID 1271` only (leaked temp headless Chrome `PID 22577` terminated).
 - `bench_energy.py --daemon-idle --seconds 4 --interval 2`: `cpu=0.0s`, `energy_impact_mean=0.1`, `idle_wakeups_mean=7.3`, `peak_top_mem=17.0MB`, `peak_rss=24.67MB`.
 - `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored, prior SHA `9f35c10`).
@@ -54,8 +55,7 @@ tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 
 ## Known limits
 
-- `mac/build/Tandem.dmg` is built locally only; no GitHub release tag published yet (`scripts/download_install.sh` requires a published release).
-- X reply `2138006958292828443` (Dec 29, `0` likes, `13` views) still holds `"MIT repo:"` below `"Show more"` (left untouched pending founder call).
+- `4` older top-level X media threads (`2138006881016889380`, `2135111796101157170`, `2134166675033637291`, `2133718579862528297`) were intentionally kept per founder decision (deleting destroys media, replies, and views).
 
 ## Decisions in force
 
