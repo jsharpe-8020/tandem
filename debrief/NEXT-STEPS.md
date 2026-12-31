@@ -1,6 +1,6 @@
 # Next steps: Tandem
 
-Updated 2026-12-30 PT. All local engineering items and review fixes are complete, verified (`727/727`), installed across local harnesses, and pushed to `origin/main`. Only founder decisions remain.
+Updated 2026-12-30 PT. All local engineering items and round-2 review fixes (`31d3621`, `751/751`) are complete, release-installed, and pushed to `origin/main`. Only founder decisions remain.
 
 ## Do next
 

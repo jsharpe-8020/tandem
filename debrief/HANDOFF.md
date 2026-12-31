@@ -13,7 +13,7 @@ Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny\|install\|uninstall` |
 | Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, conservative `net_savings` (120s outlier cap, overlap dedup), `by_client`, Warm Paper `dashboard.html`, whole-tree `ps`/`top` energy & memory bench |
 | Ecosystem manifests | `plugin.json`, `mcp.json`, `.claude-plugin/`, `glama.json`, `llms.txt` | Agent Plugin 1.0.0, Claude marketplace, Glama, and LLM index manifests |
-| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 727 deterministic checks (`runV35PondInsightsTests` + all review regressions including TOML/YAML/tie rounding); parity probe uses `tempfile` |
+| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 751 deterministic checks (`runV35PondInsightsTests` + round-1 & round-2 installer hardening); parity probe uses `tempfile` & resolves repo root |
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`, pushed to `origin/main`)
 
@@ -21,6 +21,9 @@ Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 - `55cac37`: Pond-inspired upgrades (`ProcessAttribution`, `DaemonServer` control seam, `ExactApprovalStore.deny`, `net_savings`/`by_client`, `Installer`, `bench_energy.py`, `TandemMenuBar`, `mac/`, root manifests).
 - `f65084e`: Step-2 review fixes (session-free `tandem_control`, Claude Code `tandem` name, `cli-*` `distinct_id`, hashed backups, DMG plugin copy, overlap dedup, rounding & manifest fixes).
 - `9f35c10`: hardened `editCodexTOML` + `hasForeignCodexServer`, hardened `editHermesYAML`, `--home`/`TANDEM_HOME`, exact `net_seconds` component rounding, and `tempfile` parity probe.
+- `053f3b1`: closed external social sweep in `NEXT-STEPS.md`.
+- `1f5733f`: peer commit adding `benchmarks/ledger.json` and updating `README.md` / `llms.txt`.
+- `31d3621`: round-2 adversarial review fixes — strict `resolveHomeOverride`, stateful TOML multiline/table parser, safe unclosed-marker stripping, Hermes YAML comment/child-indent/quoted/sequence/bare-header guards, `isRealHome()` `launchctl` guard, and `v35-telemetry-parity.py` root/missing-binary handling (`751/751`).
 
 ## Run and verify
 
@@ -35,22 +38,24 @@ tandem --cli doctor                        # AX, Screen, Input, detected host ap
 tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 ```
 
-## Verification status (2026-12-30 PT, `9f35c10`)
+## Verification status (2026-12-30 PT, `31d3621`)
 
-- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`727/727 passed, 0 failed`**, exit `0`.
-- `v35-telemetry-parity.py`: exact Swift == Python match on `kpis`, `by_client`, `net_savings.day` (`calls=2`, `tokens_saved=210`, `net_tokens=209`, `net_seconds=2.5`), and `parse_since_seconds("infh")` rejection.
-- Live isolated headless Chrome 159 CDP (`port 19229`, temp profile cleaned): `doctor` returned `chrome_cdp_reachable: true`; `cu_chrome(headless_scrape)` returned `ok: true`, `title: "Example Domain"`.
-- Live local `tandem install`: `ok: true`, `warnings: []` — wired Antigravity, Claude Code (`claude mcp get tandem` confirmed), Gemini CLI, VS Code, and `~/.local/bin/{tandem,agy-cu}`.
+- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`751/751 passed, 0 failed`**, exit `0`.
+- `v35-telemetry-parity.py`: exact Swift == Python match on `kpis`, `by_client`, `net_savings.day` (`calls=2`, `tokens_saved=210`, `net_tokens=209`, `net_seconds=2.5`), `parse_since_seconds("infh")` rejection, and clean missing-binary exit `1`.
+- Round-2 reviewer repros `#1`–`#10`: all verified fixed against `.build/release/tandem` (exit `2` on invalid `--home`/`TANDEM_HOME`, `refused_foreign` / `refused` on foreign TOML/YAML, `written_no_launchd` on non-real home).
+- Live local release install restored via `bash scripts/install.sh` (replacing debug build overwritten during review probe of `#1`) and verified with `tandem --cli doctor`.
+- External social sweep verified via `~/work/debrief/repros/verify-social-mit-sweep-2026-12-30.py`: green `ALL_PASS` (`0`), red `--check-id 2138006958292828443` caught `MIT hits=1` (`1`).
+- Live Chrome state: GUI Chrome `PID 1271` only (leaked temp headless Chrome `PID 22577` terminated).
 - `bench_energy.py --daemon-idle --seconds 4 --interval 2`: `cpu=0.0s`, `energy_impact_mean=0.1`, `idle_wakeups_mean=7.3`, `peak_top_mem=17.0MB`, `peak_rss=24.67MB`.
-- `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored).
+- `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored, prior SHA `9f35c10`).
 - `tandem_hog.py --no-sync`: `calls=4281 (native=1439, backfill=2842)`, `ok=96.1%`, `p50=413.39ms`.
 - `visual-qa` on `dashboard.html` (`55cac37`): `0 finding(s) across 1 page(s)`.
-- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1537-7b05a22.zip` (`2267 KB`, `110 files`, `HEAD 7b05a22`, `--no-drive`).
+- Backup zip: pending step 5 (`31d3621`).
 
 ## Known limits
 
-- Live Chrome held an open `NSOpenPanel` sheet (`cg_window_id: 3795`), so live-host `close_tab`/`close_window` tests return `MODAL_SHEET_OPEN` when Chrome holds the sheet.
 - `mac/build/Tandem.dmg` is built locally only; no GitHub release tag published yet (`scripts/download_install.sh` requires a published release).
+- X reply `2138006958292828443` (Dec 29, `0` likes, `13` views) still holds `"MIT repo:"` below `"Show more"` (left untouched pending founder call).
 
 ## Decisions in force
 
