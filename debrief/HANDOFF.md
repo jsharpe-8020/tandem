@@ -27,7 +27,7 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 - Headless Chrome review fixes `#1`–`#6` (`2026-12-31`, `e622e22`, `origin/main`): unique 8-hex `profileDir`,
   `headlessInFlight` refcount, `reapOrphans` fail-safe, `parseProcArgs2` XNU alignment, canonical temp-path matching,
   GUI Chrome filtering. See `debrief/sessions/2026-12-31-orphan-headless-chrome-fix-2.md`.
-- Backup zip: updated after commit (see git log for latest `backup_zip.py` path).
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1152-5d87d97.zip` (`2447 KB`, `122 files`, `HEAD 5d87d97`, `--no-drive`).
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`)
 
