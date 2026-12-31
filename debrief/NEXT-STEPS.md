@@ -1,10 +1,10 @@
 # Next steps: Tandem
 
-Updated 2026-12-30 PT. All local engineering items and round-2 review fixes (`31d3621`, `751/751`) are complete, release-installed, and pushed to `origin/main`. Only founder decisions remain.
+Updated 2026-12-30 PT. Round-2 hardening (`796b3d1`, `803/803`) is release-installed and pushed to `origin/main`.
 
 ## Do next
 
-1. **Run `make install` and restart open MCP host sessions — Owner: Founder.** Why: radar hardening (`791/791`, local commit unpushed) is verified in `.build/release/` but not yet installed over the `v3.4.0` binary so live MCP sessions stayed uninterrupted. First action: run `make install` in `~/work/tandem` after open sessions close.
+1. **Restart open MCP host sessions to pick up installed `796b3d1` — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`), and new host sessions load the hardened guards automatically.
 2. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` is freshly regenerated (`4,281` calls, `by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
 
 ## Done (2026-12-30 release & external copy sweep)

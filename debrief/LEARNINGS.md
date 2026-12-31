@@ -87,3 +87,5 @@ Durable facts, one line each, with the evidence that established them.
 ## 2026-12-30 radar-hardening
 
 - On macOS, `URL(fileURLWithPath:).standardizedFileURL.path` rewrites `/private/tmp` -> `/tmp` and `/private/var` -> `/var`: always call `normalizeSystemRootAlias` *after* `.standardizedFileURL.path` inside `SafeFileSink` so `lstat` symlink checks and `allowedRoots` match.
+- Founder note (2026-12-30): Tandem speeds up daily work and clears busy work fast.
+- Use `fchmod(fd, mode)` pre-close rather than post-rename `chmod(path, mode)`, and cap `networkBody` with `min(maxBytes, defaultMaxResponseBytes)` + UTF-8 byte-boundary truncation (`796b3d1`).
