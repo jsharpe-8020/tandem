@@ -391,7 +391,7 @@ public final class MCPServer: @unchecked Sendable {
                         "max_elements": ["type": "integer", "minimum": 10, "maximum": 300, "description": "Max visible interactive DOM elements to return in dom_snapshot (default 120, range 10..300)."],
                         "compact": ["type": "boolean", "description": "For dom_snapshot: return compact one-line dom_lines instead of verbose element dicts."],
                         "delta": ["type": "boolean", "description": "For dom_snapshot: return only newly surfaced elements (or unchanged:true) vs prior snapshot of this tab."],
-                        "query": ["type": "string", "description": "For dom_snapshot: case-insensitive filter over element label/role/tag/href/placeholder (preserves original index and dom_hash)."],
+                        "query": ["type": "string", "description": "For dom_snapshot: case-insensitive filter over element label/role/tag/href/name/id (preserves original index and dom_hash)."],
                         "index": ["type": "integer", "minimum": 0, "description": "Element index from the latest dom_snapshot for click_index/type_index."],
                         "text": ["type": "string", "description": "Text to enter for type_index (secret fields blocked)."],
                         "clear_first": ["type": "boolean", "description": "For type_index: replace existing value (default true)."],

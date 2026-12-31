@@ -42,6 +42,7 @@ public final class TelemetryStore: @unchecked Sendable {
     private let writeQueue = DispatchQueue(label: "tandem.telemetry", qos: .utility)
     private let hintsQueue = DispatchQueue(label: "tandem.telemetry.hints", qos: .background)
     private var hintsRefreshQueued: Bool = false
+    private var pendingHintsRequest: (calls: Int, ts: String, version: String, sourcePath: String, hintsPath: String)?
     private let isoFormatter: ISO8601DateFormatter
 
     // Per-session in-memory rollup state for O(1) session_summary emission.
@@ -317,29 +318,40 @@ public final class TelemetryStore: @unchecked Sendable {
         enqueueAppend(event, to: path)
 
         if s.shouldWriteHints, let hPath = hintsPath {
-            let sourcePath = path
+            let req = (calls: s.calls, ts: s.ts, version: version, sourcePath: path, hintsPath: hPath)
             // Run on writeQueue first so the session_summary JSONL append finishes before hintsQueue reads events.jsonl.
             writeQueue.async {
                 let shouldEnqueue = self.stateLock.withLock { () -> Bool in
+                    self.pendingHintsRequest = req
                     if self.hintsRefreshQueued { return false }
                     self.hintsRefreshQueued = true
                     return true
                 }
                 guard shouldEnqueue else { return }
                 self.hintsQueue.async {
-                    self.stateLock.withLock { self.hintsRefreshQueued = false }
-                    let insights = Self.computeInsights(fromPath: sourcePath)
-                    let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
-                    let hintsObj: [String: Any] = [
-                        "schema": "tandem-rl-hints-v1",
-                        "updated_at": s.ts,
-                        "version": version,
-                        "last_session_id": self.sessionId,
-                        "last_session_calls": s.calls,
-                        "kpis": (insights["kpis"] as? [String: Any]) ?? [:],
-                        "recommendations": Array(recs.prefix(8))
-                    ]
-                    Self.writeFileAtomic(JSONCodec.stringify(hintsObj, pretty: true) + "\n", to: hPath)
+                    while true {
+                        let nextReq = self.stateLock.withLock { () -> (calls: Int, ts: String, version: String, sourcePath: String, hintsPath: String)? in
+                            guard let pending = self.pendingHintsRequest else {
+                                self.hintsRefreshQueued = false
+                                return nil
+                            }
+                            self.pendingHintsRequest = nil
+                            return pending
+                        }
+                        guard let current = nextReq else { break }
+                        let insights = Self.computeInsights(fromPath: current.sourcePath)
+                        let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
+                        let hintsObj: [String: Any] = [
+                            "schema": "tandem-rl-hints-v1",
+                            "updated_at": current.ts,
+                            "version": current.version,
+                            "last_session_id": self.sessionId,
+                            "last_session_calls": current.calls,
+                            "kpis": (insights["kpis"] as? [String: Any]) ?? [:],
+                            "recommendations": Array(recs.prefix(8))
+                        ]
+                        Self.writeFileAtomic(JSONCodec.stringify(hintsObj, pretty: true) + "\n", to: current.hintsPath)
+                    }
                 }
             }
         }

@@ -6244,4 +6244,38 @@ private func runV35MagicScraperLessonsTests() async throws {
           matchedRedacted.isEmpty &&
           queryArgCheck.ok,
           "dom_snapshot query filters case-insensitively, preserves index, skips secret/redacted values, and validates in MCP schema")
+
+    // Review R1 #11: redacted:true schema emitted by domSnapshotScript is skipped by filterDomSnapshotElements
+    let redactedKeyEls: [[String: Any]] = [
+        ["index": 2, "tag": "input", "role": "textbox", "label": "API", "value": "top-secret-val", "redacted": true],
+        ["index": 3, "tag": "input", "role": "textbox", "label": "Note", "value": "plain-note"]
+    ]
+    let matchedRedactedKey = ChromeBridge.filterDomSnapshotElements(redactedKeyEls, query: "top-secret-val")
+    let matchedPlainNote = ChromeBridge.filterDomSnapshotElements(redactedKeyEls, query: "plain-note")
+    check(matchedRedactedKey.isEmpty && matchedPlainNote.count == 1 && (matchedPlainNote[0]["index"] as? Int) == 3,
+          "Review R1 #11: dom_snapshot query skips redacted:true values while matching non-redacted values")
+
+    // Review R1 #8: back-to-back recordSessionSummary calls never lose the newest last_session_calls
+    let coalDir = "/private/tmp/tandem-coal-\(UUID().uuidString.prefix(8))"
+    try? fm.createDirectory(atPath: coalDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: coalDir) }
+    let coalEvents = "\(coalDir)/events.jsonl"
+    let coalHints = "\(coalDir)/latest_rl_hints.json"
+    let coalStore = TelemetryStore(storePath: coalEvents, hintsPath: coalHints, sessionId: "coal1", distinctId: "test")
+    for i in 0..<3 {
+        coalStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: Double(5 + i), version: "3.4.0")
+    }
+    coalStore.recordSessionSummary(reason: "r1", version: "3.4.0")
+    for i in 0..<4 {
+        coalStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: Double(5 + i), version: "3.4.0")
+    }
+    coalStore.recordSessionSummary(reason: "r2", version: "3.4.0")
+    for i in 0..<5 {
+        coalStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: Double(5 + i), version: "3.4.0")
+    }
+    coalStore.recordSessionSummary(reason: "r3", version: "3.4.0")
+    coalStore.flush(timeoutSec: 3.0, includeHints: true)
+    let coalObj = (try? Data(contentsOf: URL(fileURLWithPath: coalHints))).flatMap { JSONCodec.parseObject($0) } ?? [:]
+    check((coalObj["last_session_calls"] as? Int) == 12,
+          "Review R1 #8: coalesced hintsQueue preserves newest session summary (got \(String(describing: coalObj["last_session_calls"])))")
 }

@@ -37,6 +37,50 @@ WATCHED_REPOS = [
     "domdomegg/computer-use-mcp",
 ]
 
+MAX_BRIEF_GITHUB_ITEMS = 25
+
+_SUSPICIOUS_PATTERNS = re.compile(
+    r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions?"
+    r"|system\s+prompt"
+    r"|curl\s+\S+"
+    r"|wget\s+\S+"
+    r"|\|\s*(sh|bash|zsh)\b"
+    r"|rm\s+-rf\b"
+    r"|sudo\s+"
+    r"|chmod\s+\+x"
+    r"|dangerously-skip-permissions"
+    r"|exec\s*\("
+    r"|eval\s*\("
+    r"|base64\s+-d)",
+    re.IGNORECASE,
+)
+
+
+def parse_iso_utc(raw: str) -> dt.datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def sanitize_external_text(raw: str, max_len: int = 180) -> str:
+    # Collapse control chars/newlines, strip HTML tags and backticks, and redact injection-like text.
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or ""))
+    cleaned = re.sub(r"<[^>]{1,120}>", " ", cleaned)
+    cleaned = cleaned.replace("`", "'").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if _SUSPICIOUS_PATTERNS.search(cleaned):
+        return "[REDACTED: suspicious external text]"
+    return cleaned[:max_len]
+
 
 def utc_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
@@ -188,11 +232,16 @@ def extract_open_coding_items(next_steps_path: pathlib.Path) -> list[str]:
     return items
 
 
-def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+def fetch_github_ideas(
+    seen: dict[str, Any],
+    max_rendered: int = MAX_BRIEF_GITHUB_ITEMS,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], int]:
     seen_repos: dict[str, str] = dict(seen.get("repos") or {})
     seen_releases: set[str] = set(seen.get("releases") or [])
     all_items: list[dict[str, Any]] = []
     new_items: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    ok_calls = 0
 
     for query, sort, limit in GITHUB_SEARCH_QUERIES:
         rc, out, err = run_cmd(
@@ -211,14 +260,20 @@ def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
             timeout=25,
         )
         if rc != 0:
-            all_items.append({"kind": "search_error", "query": query, "error": err.strip()[:240]})
+            err_item = {"kind": "search_error", "query": query, "error": sanitize_external_text(err, 200)}
+            all_items.append(err_item)
+            errors.append(err_item)
             continue
         try:
             repos = json.loads(out)
-        except Exception:
+        except Exception as exc:
+            err_item = {"kind": "search_error", "query": query, "error": sanitize_external_text(str(exc), 200)}
+            all_items.append(err_item)
+            errors.append(err_item)
             continue
+        ok_calls += 1
         for r in repos:
-            full = str(r.get("fullName") or "")
+            full = sanitize_external_text(str(r.get("fullName") or ""), 120)
             updated = str(r.get("updatedAt") or "")
             if not full:
                 continue
@@ -226,7 +281,7 @@ def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
                 "kind": "repo",
                 "query": query,
                 "fullName": full,
-                "description": str(r.get("description") or "").replace("\n", " ")[:240],
+                "description": sanitize_external_text(str(r.get("description") or ""), 180),
                 "stars": int(r.get("stargazersCount") or 0),
                 "updatedAt": updated,
                 "url": str(r.get("url") or ""),
@@ -235,7 +290,6 @@ def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
             prev_updated = seen_repos.get(full)
             if prev_updated != updated:
                 new_items.append(item)
-                seen_repos[full] = updated
 
     for repo in WATCHED_REPOS:
         rc, out, err = run_cmd(
@@ -249,14 +303,20 @@ def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
             timeout=25,
         )
         if rc != 0:
-            all_items.append({"kind": "release_error", "repo": repo, "error": err.strip()[:240]})
+            err_item = {"kind": "release_error", "repo": repo, "error": sanitize_external_text(err, 200)}
+            all_items.append(err_item)
+            errors.append(err_item)
             continue
         try:
             releases = json.loads(out)
-        except Exception:
+        except Exception as exc:
+            err_item = {"kind": "release_error", "repo": repo, "error": sanitize_external_text(str(exc), 200)}
+            all_items.append(err_item)
+            errors.append(err_item)
             continue
+        ok_calls += 1
         for rel in releases:
-            tag = str(rel.get("tag") or "")
+            tag = sanitize_external_text(str(rel.get("tag") or ""), 80)
             if not tag:
                 continue
             key = f"{repo}@{tag}"
@@ -266,19 +326,25 @@ def fetch_github_ideas(seen: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
                 "tag": tag,
                 "published_at": str(rel.get("published_at") or ""),
                 "url": str(rel.get("url") or ""),
-                "body": str(rel.get("body") or "").strip(),
+                "body": sanitize_external_text(str(rel.get("body") or ""), 240),
             }
             all_items.append(item)
             if key not in seen_releases:
                 new_items.append(item)
-                seen_releases.add(key)
+
+    # Mark ONLY items rendered in brief.md as seen so overflow items surface on the next scan.
+    for item in new_items[:max_rendered]:
+        if item["kind"] == "repo":
+            seen_repos[item["fullName"]] = item["updatedAt"]
+        elif item["kind"] == "release":
+            seen_releases.add(f"{item['repo']}@{item['tag']}")
 
     updated_seen = {
         "repos": seen_repos,
         "releases": sorted(seen_releases),
         "updated_at": iso_utc(utc_now()),
     }
-    return new_items, updated_seen, all_items
+    return new_items, updated_seen, all_items, errors, ok_calls
 
 
 def render_brief(payload: dict[str, Any]) -> str:
@@ -336,18 +402,25 @@ def render_brief(payload: dict[str, Any]) -> str:
     lines.append("")
 
     lines.append("## New GitHub Ideas & Releases")
+    gh_errors = payload.get("github_errors") or []
+    if gh_errors:
+        lines.append(f"- **GitHub scan errors (`{len(gh_errors)}`):**")
+        for err_item in gh_errors[:10]:
+            label = err_item.get("query") or err_item.get("repo") or "unknown"
+            lines.append(f"  - `{err_item['kind']}` `{label}`: {err_item.get('error', '')}")
     if payload["new_github_items"]:
-        for item in payload["new_github_items"][:25]:
+        lines.append("<untrusted-github-metadata>")
+        for item in payload["new_github_items"][:MAX_BRIEF_GITHUB_ITEMS]:
             if item["kind"] == "release":
-                body_preview = item["body"].replace("\n", " ")[:320]
                 lines.append(
-                    f"- **[release]** `{item['repo']}` `{item['tag']}` ({item['published_at']}): {body_preview} — {item['url']}"
+                    f"- **[release]** `{item['repo']}` `{item['tag']}` ({item['published_at']}): {item['body']} — {item['url']}"
                 )
             elif item["kind"] == "repo":
                 lines.append(
                     f"- **[repo]** `{item['fullName']}` ({item['stars']}★, updated {item['updatedAt']}): {item['description']} — {item['url']}"
                 )
-    else:
+        lines.append("</untrusted-github-metadata>")
+    elif not gh_errors:
         lines.append("- None new since previous scan.")
     lines.append("")
     return "\n".join(lines)
@@ -376,13 +449,15 @@ def main() -> int:
     seen = load_json(seen_path, {"repos": {}, "releases": []})
 
     prev_event_ts = str(state.get("last_event_ts") or "")
-    cutoff_24h = iso_utc(now - dt.timedelta(hours=24))
-    cutoff_7d = iso_utc(now - dt.timedelta(days=7))
+    prev_event_dt = parse_iso_utc(prev_event_ts)
+    cutoff_24h_dt = now - dt.timedelta(hours=24)
+    cutoff_7d_dt = now - dt.timedelta(days=7)
 
     new_events: list[dict[str, Any]] = []
     ev_24h: list[dict[str, Any]] = []
     ev_7d: list[dict[str, Any]] = []
     latest_event_ts = prev_event_ts
+    latest_event_dt = prev_event_dt
 
     if args.events.is_file():
         with args.events.open("r", encoding="utf-8", errors="replace") as fh:
@@ -395,13 +470,17 @@ def main() -> int:
                 except Exception:
                     continue
                 ts = str(ev.get("ts") or "")
-                if ts > latest_event_ts:
+                ev_dt = parse_iso_utc(ts)
+                if ev_dt is None:
+                    continue
+                if latest_event_dt is None or ev_dt > latest_event_dt:
+                    latest_event_dt = ev_dt
                     latest_event_ts = ts
-                if ts and (not prev_event_ts or ts > prev_event_ts):
+                if prev_event_dt is None or ev_dt > prev_event_dt:
                     new_events.append(ev)
-                if ts >= cutoff_24h:
+                if ev_dt >= cutoff_24h_dt:
                     ev_24h.append(ev)
-                if ts >= cutoff_7d:
+                if ev_dt >= cutoff_7d_dt:
                     ev_7d.append(ev)
 
     insights_text = ""
@@ -413,20 +492,27 @@ def main() -> int:
 
     should_scan_github = args.force_github or str(state.get("last_github_scan_date") or "") != today_local
     new_github_items: list[dict[str, Any]] = []
+    github_errors: list[dict[str, Any]] = []
+    github_ok_calls = 0
+    github_scan_succeeded = False
     updated_seen = seen
     if should_scan_github:
-        new_github_items, updated_seen, all_github_items = fetch_github_ideas(seen)
+        new_github_items, updated_seen, all_github_items, github_errors, github_ok_calls = fetch_github_ideas(seen)
+        github_scan_succeeded = github_ok_calls > 0
         save_json_atomic(
             state_dir / f"github_ideas_{today_local}.json",
             {
                 "date": today_local,
                 "generated_at": iso_utc(now),
+                "ok_calls": github_ok_calls,
+                "error_count": len(github_errors),
                 "new_count": len(new_github_items),
                 "new_items": new_github_items,
+                "errors": github_errors,
                 "all_items": all_github_items,
             },
         )
-        if args.record_only:
+        if args.record_only and github_scan_succeeded:
             save_json_atomic(seen_path, updated_seen)
 
     rc_sha, out_sha, _ = run_cmd(["git", "-C", str(args.repo), "rev-parse", "--short", "HEAD"], timeout=10)
@@ -440,6 +526,8 @@ def main() -> int:
         "latest_event_ts": latest_event_ts,
         "new_events_count": len(new_events),
         "github_scanned": should_scan_github,
+        "github_ok_calls": github_ok_calls,
+        "github_errors": github_errors,
         "new_github_items": new_github_items,
         "open_coding_items": open_coding_items,
         "insights_text": insights_text,
@@ -450,11 +538,13 @@ def main() -> int:
         },
         "pending_state": {
             "last_event_ts": latest_event_ts,
-            "last_github_scan_date": today_local if should_scan_github else str(state.get("last_github_scan_date") or ""),
+            "last_github_scan_date": (
+                today_local if (should_scan_github and github_scan_succeeded) else str(state.get("last_github_scan_date") or "")
+            ),
             "last_commit_sha": head_sha,
             "updated_at": iso_utc(now),
         },
-        "pending_seen_github": updated_seen if should_scan_github else None,
+        "pending_seen_github": updated_seen if (should_scan_github and github_scan_succeeded) else None,
     }
 
     save_json_atomic(out_dir / "signals.json", payload)

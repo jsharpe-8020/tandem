@@ -3108,7 +3108,8 @@ public final class ChromeBridge {
                     return true
                 }
             }
-            if (el["is_secret"] as? Bool) != true,
+            let isRedacted = (el["is_secret"] as? Bool) == true || (el["redacted"] as? Bool) == true
+            if !isRedacted,
                let val = el["value"] as? String,
                !val.isEmpty,
                val != "<REDACTED>",
@@ -3173,6 +3174,7 @@ public final class ChromeBridge {
                 parsed["scanned_count"] = outputElems.count
                 outputElems = ChromeBridge.filterDomSnapshotElements(outputElems, query: q)
                 parsed["matched_count"] = outputElems.count
+                parsed["element_count"] = outputElems.count
             }
             if compact {
                 parsed.removeValue(forKey: "elements")

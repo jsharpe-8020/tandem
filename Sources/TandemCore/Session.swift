@@ -4499,7 +4499,9 @@ public final class CUSession {
 
         // Guard oversized Chrome outputs via spill-to-file truncation + untrusted taint envelope.
         if action == "extract_page" || action == "dom_snapshot" || action == "eval" || action == "network_body" || action == "headless_scrape" {
-            if action == "extract_page" || action == "dom_snapshot" || action == "headless_scrape" || action == "network_body" {
+            let attachTaint = (action == "extract_page" || action == "dom_snapshot" || action == "headless_scrape")
+                || (action == "network_body" && (out["ok"] as? Bool) == true)
+            if attachTaint {
                 OutputGuard.attachTaintMetadata(&out, source: "chrome_\(action)")
             }
             for key in ["text", "raw", "result", "body"] {
@@ -4508,7 +4510,11 @@ public final class CUSession {
                     if tr.truncated {
                         out[key] = tr.text
                         out["truncated"] = true
-                        out["total_bytes"] = tr.totalBytes
+                        let origBytes = (out["body_bytes"] as? Int) ?? 0
+                        out["total_bytes"] = max(origBytes, tr.totalBytes)
+                        if origBytes > tr.totalBytes {
+                            out["spill_bytes"] = tr.totalBytes
+                        }
                         if let fp = tr.fullPath { out["full_output_path"] = fp }
                         if let sid = tr.spillId { out["spill_id"] = sid }
                         if let sh = tr.sha256 { out["spill_sha256"] = sh }
