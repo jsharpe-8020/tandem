@@ -12,7 +12,7 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Daemon control & menu bar | `DaemonServer.swift`, `ControlPlane.swift`, `Sources/TandemMenuBar/` | `ResourceLeaseTable`, `ExactApprovalStore`, `tandem_control`, quiet `LSUIElement` companion |
 | Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny` |
 | Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, coalesced async `hintsQueue` with latest-summary slot, conservative `net_savings`, Warm Paper `dashboard.html` |
-| Autopilot & post scheduler | `scripts/autopilot/`, `~/Library/LaunchAgents/com.8020lab.tandem-*.plist` | Twice-daily (`09:30`, `18:30`) log audit + daily sanitized GitHub scan (`collect_signals.py`, `run_autopilot.sh`, `test_autopilot.py`); one-shot delayed post drafter (`run_post_draft.sh`, `19:00` local, gated on `date >= 2027-01-02` & `shipped >= 2`) |
+| Autopilot & post scheduler | `scripts/autopilot/`, `scripts/bump_version.py`, `~/Library/LaunchAgents/com.8020lab.tandem-*.plist` | Twice-daily (`09:30`, `18:30`) log audit + daily sanitized GitHub scan + automated `Tandem.dmg` releases (`bump_version.py` + `mac/release.sh`); one-shot delayed post drafter (`19:00`, gated on `date >= 2027-01-02` & `shipped >= 2`) |
 | Native tests & harnesses | `Sources/tandem-tests/main.swift`, `benchmarks/mcp_soak_recovery.py`, `debrief/repros/` | 855 deterministic checks + 50-call stdio-MCP soak/headless harness (`make bench-soak`) + autopilot unit tests (`test_autopilot.py`) |
 
 ## Latest installed commit (`ba3fab9`, `main`)
@@ -51,10 +51,10 @@ launchctl list | grep tandem                    # Verify both LaunchAgents
 
 - `flush(includeHints: false)` in `cu_release` / `shutdownCleanup` makes `latest_rl_hints.json` refresh best-effort on short-lived stdio MCP exit (R1 `#9`; caught up by the next session or `tandem --cli insights`).
 - Unattended `agy -p` runs use `--dangerously-skip-permissions`; GitHub descriptions are sanitized/redacted and fenced, and the prompt forbids modifying `Policy.swift` or `scripts/autopilot/`, but external metadata remains a residual prompt-injection surface until reviewed.
-- No new GitHub Release `Tandem.dmg` was tagged beyond `v3.4.0` (only `origin/main` + local `scripts/install.sh` deployed).
+- No new GitHub Release `Tandem.dmg` was tagged beyond `v3.4.1` (automated releases wired via `scripts/bump_version.py` + `mac/release.sh`).
 - `4` older top-level X media threads were intentionally kept per founder decision.
 
 ## Decisions in force
 
-- Keep `cu_*` tool names, `computer-use` slot (`tandem` for Claude Code CLI), `serverVersion == "3.4.0"`, `16`/`4` tools (`84.72%` reduction), and `serverInstructions` `< 2,048 B` (`1,542 B`) retaining `"Browser vs native routing"` and `"JSON.stringify"`.
+- Keep `cu_*` tool names, `computer-use` slot (`tandem` for Claude Code CLI), `serverVersion >= "3.4.0"` (synced across all 5 manifests via `scripts/bump_version.py`), `16`/`4` tools (`84.72%` reduction), and `serverInstructions` `< 2,048 B` (`1,542 B`) retaining `"Browser vs native routing"` and `"JSON.stringify"`.
 - Store hostname-only `domain` in telemetry; never persist raw URLs, JS code, typed text, or selectors.

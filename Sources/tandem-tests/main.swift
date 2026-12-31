@@ -408,8 +408,9 @@ private func runMCPProtocolTest() async {
     let server = MCPServer(session: session)
 
     let initLine = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+    let curVer = MCPServer.serverVersion
     let initResp = await server.handleJSONLine(initLine) ?? ""
-    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("tandem") && initResp.contains("3.4.0"), "MCP initialize responds cleanly with v3.4.0")
+    check(initResp.contains("\"protocolVersion\":\"2024-11-05\"") && initResp.contains("tandem") && initResp.contains(curVer), "MCP initialize responds cleanly with v\(curVer)")
 
     let listLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
     let listResp = await server.handleJSONLine(listLine) ?? ""
@@ -1106,17 +1107,31 @@ private func runV23AuditFixTests() async {
     let modeOk = (perms == 0o600)
     check(allValidJsonl && modeOk, "AuditLogger safely writes 16 concurrent JSONL records with 0o600 permissions")
 
-    let repoPlugin = URL(fileURLWithPath: #filePath)
+    let repoRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-        .appendingPathComponent("plugin/plugin.json")
-    let pluginVer: String? = {
-        guard let data = try? Data(contentsOf: repoPlugin),
+    let curVer = MCPServer.serverVersion
+    let verOk = curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")
+    let jsonVersion: (String) -> String? = { rel in
+        let p = repoRoot.appendingPathComponent(rel)
+        guard let data = try? Data(contentsOf: p),
               let obj = JSONCodec.parseObject(data) else { return nil }
         return obj["version"] as? String
+    }
+    let plistInfo: [String: Any]? = {
+        let p = repoRoot.appendingPathComponent("mac/Resources/Info.plist")
+        guard let data = try? Data(contentsOf: p),
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { return nil }
+        return obj
     }()
-    check(pluginVer == "3.4.0", "plugin/plugin.json declares version 3.4.0")
+    check(verOk &&
+          jsonVersion("plugin.json") == curVer &&
+          jsonVersion("plugin/plugin.json") == curVer &&
+          jsonVersion(".claude-plugin/plugin.json") == curVer &&
+          (plistInfo?["CFBundleShortVersionString"] as? String) == curVer &&
+          (plistInfo?["CFBundleVersion"] as? String) == curVer,
+          "All 5 Tandem manifests match MCPServer.serverVersion (\(curVer) >= 3.4.0)")
 }
 
 private func runV24LifecycleAndHardeningTests() async {
@@ -1257,12 +1272,13 @@ private func runV24LifecycleAndHardeningTests() async {
     let appsProps = ((toolMap["cu_apps"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     let appsActions = ((appsProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let releaseProps = ((toolMap["cu_release"]?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let curVer = MCPServer.serverVersion
     check(
-        MCPServer.serverVersion == "3.4.0" &&
+        (curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")) &&
         chromeActions.contains("new_window") && chromeActions.contains("close_tab") && chromeActions.contains("close_window") &&
         appsActions.contains("close") &&
         releaseProps["close_chrome"] != nil && releaseProps["close_apps"] != nil,
-        "MCPServer v3.3.0 tool definitions expose lifecycle actions and release controls"
+        "MCPServer v\(curVer) tool definitions expose lifecycle actions and release controls"
     )
 
     let concurrentSess = CUSession(foregroundLockPath: (tmpDir as NSString).appendingPathComponent("conc-fg.lock"), startEventTap: false)
@@ -1385,7 +1401,8 @@ func runV25ScriptAndCarmackTests() async {
     // 1. Tool schema surface (15 tools)
     let defs = MCPServer.toolDefinitions
     let names = Set(defs.compactMap { $0["name"] as? String })
-    check(MCPServer.serverVersion == "3.4.0", "MCPServer.serverVersion bumped to 3.4.0")
+    let curVer = MCPServer.serverVersion
+    check(curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0"), "MCPServer.serverVersion (\(curVer)) >= 3.4.0")
     check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
@@ -1414,7 +1431,7 @@ func runV25ScriptAndCarmackTests() async {
     let rStatus = await session.callTool(name: "cu_script", args: [
         "code": "const s = cu.status(); return s.version;"
     ])
-    check(!rStatus.isError && (rStatus.payload["result"] as? String) == "3.4.0", "cu_script cu.status() bridge returns v3.4.0")
+    check(!rStatus.isError && (rStatus.payload["result"] as? String) == curVer, "cu_script cu.status() bridge returns v\(curVer)")
 
     let rRecurse = await session.callTool(name: "cu_script", args: [
         "code": "return cu.call('cu_script', { code: 'return 1;' });"
@@ -2369,7 +2386,8 @@ func runV30Tests() async throws {
     // 7. MCPServer v3.0 version, --profile minimal (>70% schema cut), console/network schema, notifications/cancelled
     let fullTools = MCPServer.toolDefinitions(profile: .full)
     let minTools = MCPServer.toolDefinitions(profile: .minimal)
-    check(MCPServer.serverVersion == "3.4.0", "MCPServer version bumped to 3.4.0")
+    let curVer = MCPServer.serverVersion
+    check(curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0"), "MCPServer version (\(curVer)) >= 3.4.0")
     check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
     let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
     let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
@@ -2461,7 +2479,7 @@ func runV30FullSweepTests() async throws {
     ])
     check(!scriptResp.isError, "cu_script with nested cu.status + cu.system completes without mutationGate deadlock")
     if let resDict = scriptResp.payload["result"] as? [String: Any] {
-        check((resDict["version"] as? String) == "3.4.0" && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v3.4.0 status and dry_run system result")
+        check((resDict["version"] as? String) == MCPServer.serverVersion && (resDict["sys_ok"] as? Bool) == true, "cu_script nested calls return v\(MCPServer.serverVersion) status and dry_run system result")
     } else {
         check(false, "cu_script nested result missing")
     }
@@ -4368,14 +4386,15 @@ private func runV34TelemetryAndRLTests() async {
     let chromeProps = ((chromeDef?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     let actionEnum = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let instr = MCPServer.serverInstructions
-    check(MCPServer.serverVersion == "3.4.0" &&
+    let curVer = MCPServer.serverVersion
+    check((curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")) &&
           allDefs.count == 16 && minDefs.count == 4 &&
           actionEnum.contains("fill_fields") && chromeProps["fields"] != nil &&
           reduction >= 0.70 &&
           instr.utf8.count < 2048 &&
           instr.contains("Browser vs native routing") &&
           instr.contains("JSON.stringify"),
-          "v3.4 MCP invariants: v3.4.0, 16/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
+          "v3.4 MCP invariants: v\(curVer), 16/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
 }
 
 private func runCTandemFastTests() {
@@ -5813,7 +5832,8 @@ private func runV35MagicScraperLessonsTests() async throws {
     let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
     let chromeProps = ((allDefs.first { ($0["name"] as? String) == "cu_chrome" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
-    check(MCPServer.serverVersion == "3.4.0" &&
+    let curVer = MCPServer.serverVersion
+    check((curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")) &&
           allDefs.count == 16 && minDefs.count == 4 &&
           reduction >= 0.70 &&
           chromeActions.contains("read_spill") &&
@@ -5822,7 +5842,7 @@ private func runV35MagicScraperLessonsTests() async throws {
           chromeProps["structured"] != nil &&
           chromeProps["since_action_seq"] != nil &&
           MCPServer.serverInstructions.utf8.count < 2048,
-          "MagicScraper #1 invariants: v3.4.0, 16/4 tools, >=70% reduction (\(Int(reduction * 100))%), new cu_chrome schema, instructions <2KB")
+          "MagicScraper #1 invariants: v\(curVer), 16/4 tools, >=70% reduction (\(Int(reduction * 100))%), new cu_chrome schema, instructions <2KB")
 
     // 2. Soft-block / silent HTTP-200 classification (Swift + JSContext)
     let chalCls = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></head><body>Checking browser</body></html>")

@@ -1,5 +1,5 @@
 {
   "name": "computer-use",
-  "version": "3.4.0",
-  "description": "Tandem (formerly agy-cu) — Native macOS Computer Use MCP server v3.4 (Tandem PostHog local telemetry, RL insights & Warm Paper dashboard, O(windows) direct tab-id fast path, single-pass type_index/click_index with dialog_context, atomic fill_fields batch, upload_file candidate hints; plus all v3.3 ecosystem, v3.2 OnlyTerp, and v3.1 NOCA controls)."
+  "version": "3.4.1",
+  "description": "Tandem (formerly agy-cu) \u2014 Native macOS Computer Use MCP server v3.4 (Tandem PostHog local telemetry, RL insights & Warm Paper dashboard, O(windows) direct tab-id fast path, single-pass type_index/click_index with dialog_context, atomic fill_fields batch, upload_file candidate hints; plus all v3.3 ecosystem, v3.2 OnlyTerp, and v3.1 NOCA controls)."
 }

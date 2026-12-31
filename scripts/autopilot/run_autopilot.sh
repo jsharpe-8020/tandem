@@ -145,16 +145,19 @@ Rules:
 - The ONLY time you will NOT make a change is if there is genuinely no value in making a change. If so, write 'NO_VALUE: <clear reason>' to $RUN_DIR/result.txt and exit without making noise commits.
 - If there IS value: implement 1-3 focused, minimal, high-value improvements with deterministic unit tests in Sources/tandem-tests/main.swift.
 - NEVER weaken security policies, bypass approvals/denylists, soften/delete failing tests, post externally (X/LinkedIn/Gmail), or force-push.
-- Preserve MCP serverVersion == '3.4.0', serverInstructions < 2,048 B retaining 'Browser vs native routing' and 'JSON.stringify', and >=70% minimal profile reduction. Keep zero Swift compiler warnings.
+- Preserve MCP serverVersion >= '3.4.0' synced across all 5 manifests via 'python3 scripts/bump_version.py --next-patch', serverInstructions < 2,048 B retaining 'Browser vs native routing' and 'JSON.stringify', and >=70% minimal profile reduction. Keep zero Swift compiler warnings.
 
 Required verification & deploy pipeline before committing/pushing:
-1. make test (must exit 0, 0 Swift warnings, 100% pass)
-2. make bench-soak (must print PROFILES_PASS, SOAK_PASS, HEADLESS_PASS with orphan_count=0)
-3. bash scripts/install.sh (builds, codesigns, and installs live tandem binary + plugin)
-4. tandem --cli doctor (must exit 0, overall_ready: true)
-5. Update debrief/HANDOFF.md and debrief/NEXT-STEPS.md (keep debrief/LEARNINGS.md within debrief/.lint-budgets if edited).
-6. git add -A && git commit -m '<clear conventional commit>' && git push origin main
-7. Write 'SHIPPED: <short-sha> <one-line summary>' to $RUN_DIR/result.txt.
+1. python3 scripts/bump_version.py --next-patch (bumps MCPProtocol.swift, Info.plist, and plugin manifests together)
+2. make test (must exit 0, 0 Swift warnings, 100% pass)
+3. python3 scripts/autopilot/test_autopilot.py (must exit 0)
+4. make bench-soak (must print PROFILES_PASS, SOAK_PASS, HEADLESS_PASS with orphan_count=0)
+5. bash scripts/install.sh (builds, codesigns, and installs live tandem binary + plugin)
+6. tandem --cli doctor (must exit 0, overall_ready: true)
+7. Update debrief/HANDOFF.md and debrief/NEXT-STEPS.md (keep debrief/LEARNINGS.md within debrief/.lint-budgets if edited).
+8. git add -A && git commit -m '<clear conventional commit>' && git push origin main
+9. bash mac/release.sh '<one-line release summary>' (builds Tandem.app + Tandem.dmg, tags v<ver>, pushes tag, publishes GitHub Release)
+10. Write 'SHIPPED: <short-sha> v<ver> <one-line summary>' to $RUN_DIR/result.txt.
 
 End your reply with the exact contents of $RUN_DIR/result.txt."
 
@@ -183,6 +186,17 @@ if [[ "$RESULT" == NO_VALUE:* ]]; then
   append_history "no_value" "$RESULT" "$RUN_DIR"
   notify "Tandem Autopilot" "$RESULT"
 elif [[ "$RESULT" == SHIPPED:* ]]; then
+  if [[ "${SKIP_RELEASE:-0}" != "1" ]]; then
+    CUR_VER="$(/usr/bin/python3 "$REPO/scripts/bump_version.py" --repo "$REPO" --check 2>> "$RUN_DIR/release.log" || true)"
+    if [[ -n "$CUR_VER" && -z "$(git -C "$REPO" tag -l "v$CUR_VER")" ]]; then
+      if bash "$REPO/mac/release.sh" "$RESULT" >> "$RUN_DIR/release.log" 2>&1; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] published fallback release v$CUR_VER"
+      else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] warn: fallback release v$CUR_VER failed (see $RUN_DIR/release.log)"
+        notify "Tandem Autopilot" "Shipped code but v$CUR_VER DMG release failed. Log: $RUN_DIR/release.log"
+      fi
+    fi
+  fi
   commit_watermark
   append_history "shipped" "$RESULT" "$RUN_DIR"
   notify "Tandem Autopilot" "$RESULT"

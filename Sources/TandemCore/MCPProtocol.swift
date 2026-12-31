@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "tandem"
-    public static let serverVersion = "3.4.0"
+    public static let serverVersion = "3.4.1"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",

@@ -146,7 +146,7 @@ def test_run_autopilot(tmp: pathlib.Path) -> None:
     script_copy.write_text(raw, encoding="utf-8")
     script_copy.chmod(0o755)
 
-    base_env = {**os.environ, "REPO": str(repo), "STATE_DIR": str(sdir), "PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin"}
+    base_env = {**os.environ, "REPO": str(repo), "STATE_DIR": str(sdir), "SKIP_RELEASE": "1", "PATH": f"{bindir}:/usr/bin:/bin:/usr/sbin:/sbin"}
 
     # #1: agy exits 7 -> history records failed and osascript called
     make_stub(bindir, "agy", "exit 7")
@@ -206,12 +206,41 @@ def test_post_draft_gates(tmp: pathlib.Path) -> None:
     print("PASS run_post_draft gates")
 
 
+def test_bump_version(tmp: pathlib.Path) -> None:
+    bump_script = HERE.parent / "bump_version.py"
+    fake_repo = tmp / "bump_repo"
+    (fake_repo / "Sources/TandemCore").mkdir(parents=True)
+    (fake_repo / "mac/Resources").mkdir(parents=True)
+    (fake_repo / "plugin").mkdir(parents=True)
+    (fake_repo / ".claude-plugin").mkdir(parents=True)
+    (fake_repo / "Sources/TandemCore/MCPProtocol.swift").write_text('public enum MCPServer {\n    public static let serverVersion = "3.4.0"\n}\n')
+    (fake_repo / "mac/Resources/Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0"><dict>\n  <key>CFBundleShortVersionString</key><string>3.4.0</string>\n  <key>CFBundleVersion</key><string>3.4.0</string>\n</dict></plist>\n'
+    )
+    for rel in ("plugin.json", "plugin/plugin.json", ".claude-plugin/plugin.json"):
+        (fake_repo / rel).write_text(json.dumps({"name": "tandem", "version": "3.4.0"}, indent=2) + "\n")
+
+    r_chk = subprocess.run([sys.executable, str(bump_script), "--repo", str(fake_repo), "--check"], capture_output=True, text=True, check=True)
+    assert r_chk.stdout.strip() == "3.4.0"
+    r_next = subprocess.run([sys.executable, str(bump_script), "--repo", str(fake_repo), "--next-patch"], capture_output=True, text=True, check=True)
+    assert r_next.stdout.strip() == "3.4.1"
+    r_set = subprocess.run([sys.executable, str(bump_script), "--repo", str(fake_repo), "--set", "3.5.0"], capture_output=True, text=True, check=True)
+    assert r_set.stdout.strip() == "3.5.0"
+
+    (fake_repo / "plugin.json").write_text(json.dumps({"name": "tandem", "version": "3.4.9"}, indent=2) + "\n")
+    r_bad = subprocess.run([sys.executable, str(bump_script), "--repo", str(fake_repo), "--check"], capture_output=True, text=True, check=False)
+    assert r_bad.returncode == 1 and "mismatch" in r_bad.stderr.lower()
+    print("PASS bump_version")
+
+
 def main() -> int:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="tandem-autopilot-test-"))
     try:
         test_collect_signals(tmp)
         test_run_autopilot(tmp)
         test_post_draft_gates(tmp)
+        test_bump_version(tmp)
         print("ALL_AUTOPILOT_TESTS_PASS")
         return 0
     finally:
