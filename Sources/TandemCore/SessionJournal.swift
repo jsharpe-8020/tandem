@@ -370,10 +370,19 @@ public final class SessionJournal: @unchecked Sendable {
 
     /// Generate a deterministic held-out fault regression skeleton from a crashed or failing journal.
     public static func exportFaultSkeleton(atPath path: String) -> [String: Any] {
-        let fold = foldJournal(atPath: path)
+        guard let safePath = try? SafeFileSink.validateReadPath(path) else {
+            return [
+                "id": "FAULT-INVALID",
+                "ok": false,
+                "error_code": CUErrorCode.invalidParams.rawValue,
+                "source_journal": SafeFileSink.sanitizePathForError(path),
+                "message": "Refused unsafe or non-regular journal path '\(SafeFileSink.sanitizePathForError(path))'."
+            ]
+        }
+        let fold = foldJournal(atPath: safePath)
         return [
             "id": "FAULT-\(fold.sessionId.uppercased())",
-            "source_journal": fold.path,
+            "source_journal": SafeFileSink.sanitizePathForError(fold.path),
             "crashed_without_session_end": !fold.hasSessionEnd,
             "in_flight_intents": fold.inFlightIntents,
             "failed_steps": fold.failedSteps,
@@ -495,10 +504,12 @@ public final class SessionJournal: @unchecked Sendable {
         var failedSteps = 0
         var totalTimingMs: Double = 0
 
+        let validatedPath = try? SafeFileSink.validateReadPath(path)
         var st = stat()
-        let isRegularSafe = Darwin.lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size <= 16 * 1024 * 1024
+        let isRegularSafe = validatedPath.map { Darwin.lstat($0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size <= 16 * 1024 * 1024 } ?? false
         if isRegularSafe,
-           let data = FileManager.default.contents(atPath: path),
+           let readPath = validatedPath,
+           let data = FileManager.default.contents(atPath: readPath),
            let raw = String(data: data, encoding: .utf8) {
             for line in raw.split(whereSeparator: \.isNewline) {
                 guard let lineData = line.data(using: .utf8),
@@ -578,7 +589,7 @@ public final class SessionJournal: @unchecked Sendable {
 
         return [
             "format": "tandem-trajectory-v1",
-            "source_path": path,
+            "source_path": SafeFileSink.sanitizePathForError(path),
             "session_id": sessionId,
             "pid": pid,
             "steps": steps,

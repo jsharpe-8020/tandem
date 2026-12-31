@@ -554,10 +554,11 @@ public final class CaptureEngine {
         StoragePaths.ensureDirectories()
         StoragePaths.pruneExpiredCaptures(maxAgeSeconds: 600)
         let filePath = (StoragePaths.capturesDir as NSString).appendingPathComponent("\(imageId).\(ext)")
-        FileManager.default.createFile(
-            atPath: filePath,
-            contents: encodedData,
-            attributes: [.posixPermissions: 0o600]
+        try SafeFileSink.writeFileSafe(
+            data: encodedData,
+            to: filePath,
+            mode: 0o600,
+            allowedRoots: [StoragePaths.capturesDir]
         )
 
         return CaptureResult(

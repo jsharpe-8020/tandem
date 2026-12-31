@@ -204,6 +204,12 @@ public final class ActionRunner {
                 "ax_lines": latestSnap.nodes.prefix(60).map { $0.compactLine },
                 "include_menus": effectiveIncludeMenus,
                 "step_results": stepResults,
+                "leftovers": Self.buildLeftoversSummary(
+                    stepResults: stepResults,
+                    initialSnapshot: initialSnapshot,
+                    latestSnapshot: latestSnap,
+                    intermediateStateChanged: intermediateStateChanged
+                ),
                 "timing": [
                     "total_ms": round3(totalMs),
                     "ax_ms": round3(totalAXMs),
@@ -679,6 +685,31 @@ public final class ActionRunner {
     }
 
     // MARK: - Helpers
+
+    /// Summarize what completed steps left behind when a multi-step `cu_run` fails mid-flight.
+    public static func buildLeftoversSummary(
+        stepResults: [[String: Any]],
+        initialSnapshot: AXSnapshot,
+        latestSnapshot: AXSnapshot,
+        intermediateStateChanged: Bool
+    ) -> [String: Any] {
+        let completedActions: [[String: Any]] = stepResults.map { item in
+            var entry: [String: Any] = [:]
+            for k in ["step", "action", "target", "method"] {
+                if let v = item[k] { entry[k] = v }
+            }
+            return entry
+        }
+        return [
+            "steps_completed_before_failure": stepResults.count,
+            "mutated_before_failure": intermediateStateChanged || !stepResults.isEmpty,
+            "state_changed_from_initial": latestSnapshot.stateHash != initialSnapshot.stateHash,
+            "state_hash_initial": initialSnapshot.stateHash,
+            "state_hash_after_failure": latestSnapshot.stateHash,
+            "net_diff_from_initial": AXEngine.diff(before: initialSnapshot, after: latestSnapshot, cap: 25),
+            "completed_actions": completedActions
+        ]
+    }
 
     private func checkFocusNotEscaped() throws {
         if let front = ax.frontmostAppInfo() {

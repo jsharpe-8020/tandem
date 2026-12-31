@@ -27,6 +27,8 @@ public enum CUErrorCode: String, Sendable {
     case scriptError = "SCRIPT_ERROR"
     case scriptTimeout = "SCRIPT_TIMEOUT"
     case stuckLoop = "STUCK_LOOP"
+    case readOnlyBlocked = "READ_ONLY_BLOCKED"
+    case responseTooLarge = "RESPONSE_TOO_LARGE"
     case cancelled = "CANCELLED"
     case actionFailed = "ACTION_FAILED"
 }

@@ -142,7 +142,8 @@ public final class MCPServer: @unchecked Sendable {
                         "focus": ["type": "boolean", "description": "Bring window to front (default true; forced false when background=true)."],
                         "background": ["type": "boolean", "description": "Enable Claude-style Background Coexistence Mode: drive the target window via AX/postToPid without moving your cursor or aborting when you click/type in other apps."],
                         "send_to_back": ["type": "boolean", "description": "If target window is currently frontmost, tuck it behind the next visible window/app before scoping (implies background:true, focus:false)."],
-                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."]
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."],
+                        "read_only": ["type": "boolean", "description": "When true, lock the session to read-only inspection (blocks mutating native tools and Chrome actions with READ_ONLY_BLOCKED)."]
                     ]
                 ]
             ],
@@ -413,6 +414,9 @@ public final class MCPServer: @unchecked Sendable {
                         "args": ["description": "Optional JSON data (object, array, string, number, bool; max 128 KB) bound as 'args' inside cu_chrome(action:'eval') without triggering JS token filters on prose/text."],
                         "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, timeout_ms)."],
                         "clean": ["type": "boolean", "description": "For extract_page: strip nav/header/footer/chat widgets and extract og_title/json_ld (default true)."],
+                        "max_bytes": ["type": "integer", "minimum": 1, "description": "Optional explicit byte cap for extract_page/network_body; throws RESPONSE_TOO_LARGE when exceeded."],
+                        "strict_limit": ["type": "boolean", "description": "For network_body: when true, fail with RESPONSE_TOO_LARGE instead of truncating beyond max_bytes."],
+                        "read_only": ["type": "boolean", "description": "Hard read-only mode: permits only inspection actions (tabs, extract_page, dom_snapshot, console_errors, network_errors, network_responses, network_body, webmcp_list, audit_layout)."],
                         "request_id": ["type": "string", "description": "CDP requestId for network_body."],
                         "cdp_port": ["type": "integer", "minimum": 1, "maximum": 65535, "description": "Loopback CDP port (default 9222, or 9223 for headless_scrape)."],
                         "filter_url": ["type": "string", "description": "Substring filter for network_responses."],
@@ -432,7 +436,8 @@ public final class MCPServer: @unchecked Sendable {
                         "path": ["type": "string", "description": "Absolute or ~-prefixed path to an existing non-sensitive local file."],
                         "confirm_open": ["type": "boolean", "description": "Press the Open/Choose/Upload button once selected (default true)."],
                         "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 15000, "description": "Max milliseconds to wait for sheet confirmation (default 6000)."],
-                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."]
+                        "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved taint-escalated CONFIRM_REQUIRED call."],
+                        "read_only": ["type": "boolean", "description": "When true, lock the session to read-only inspection (blocks mutating native tools and Chrome actions with READ_ONLY_BLOCKED)."]
                     ],
                     "required": ["path"]
                 ]

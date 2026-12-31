@@ -116,6 +116,7 @@ public final class TelemetryStore: @unchecked Sendable {
         dispatchStatus: String? = nil,
         stuckWarning: Bool = false,
         inScript: Bool = false,
+        source: String? = nil,
         version: String = MCPServer.serverVersion
     ) {
         let nowAbs = CFAbsoluteTimeGetCurrent()
@@ -213,6 +214,24 @@ public final class TelemetryStore: @unchecked Sendable {
             "gap_is_idle": true
         ]
         if inScript { props["in_script"] = true }
+        let effectiveSource: String? = {
+            if let s = source?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s.lowercased()
+            }
+            if let envSrc = TandemEnv.get("TANDEM_TELEMETRY_SOURCE", legacy: "AGY_CU_TELEMETRY_SOURCE")?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !envSrc.isEmpty {
+                return envSrc.lowercased()
+            }
+            if let sc = TandemEnv.get("TANDEM_SELF_CHECK", legacy: "AGY_CU_SELF_CHECK")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               ["1", "true", "yes", "on"].contains(sc) {
+                return "self_check"
+            }
+            if distinctId.lowercased() == "self_check" {
+                return "self_check"
+            }
+            return nil
+        }()
+        if let effectiveSource { props["source"] = effectiveSource }
         if !cleanAction.isEmpty { props["action"] = cleanAction }
         if let ec = redactedCode, !ec.isEmpty { props["error_code"] = ec }
         if !sanitizedPhases.isEmpty { props["phases_ms"] = sanitizedPhases }
@@ -337,33 +356,25 @@ public final class TelemetryStore: @unchecked Sendable {
     }
 
     private static func ensureSafeParentDir(for path: String) -> Bool {
-        let parent = (path as NSString).deletingLastPathComponent
-        guard !parent.isEmpty else { return false }
-        if isSymlink(parent) { return false }
-        let existed = FileManager.default.fileExists(atPath: parent)
-        if !existed {
-            try? FileManager.default.createDirectory(
-                atPath: parent,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            if isSymlink(parent) { return false }
-            _ = Darwin.chmod(parent, 0o700)
-        } else {
-            let stdParent = URL(fileURLWithPath: parent).standardizedFileURL.path
+        guard let validated = try? SafeFileSink.validateWritePath(path) else { return false }
+        do {
+            try SafeFileSink.ensureSafeParentDir(for: validated, mode: 0o700)
+            let stdParent = URL(fileURLWithPath: (validated as NSString).deletingLastPathComponent).standardizedFileURL.path
             let stdDefaultRoot = URL(fileURLWithPath: defaultRootDir).standardizedFileURL.path
             let stdDefaultTel = (stdDefaultRoot as NSString).appendingPathComponent("telemetry")
             if stdParent == stdDefaultRoot || stdParent == stdDefaultTel {
-                _ = Darwin.chmod(parent, 0o700)
+                _ = Darwin.chmod(stdParent, 0o700)
             }
+            return true
+        } catch {
+            return false
         }
-        return true
     }
 
     private static func appendSafe(data: Data, to path: String) {
-        if isSymlink(path) { return }
-        guard ensureSafeParentDir(for: path) else { return }
-        let fd = Darwin.open(path, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard let validated = try? SafeFileSink.validateWritePath(path),
+              ensureSafeParentDir(for: validated) else { return }
+        let fd = Darwin.open(validated, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return }
         defer { _ = Darwin.close(fd) }
         var st = stat()
@@ -380,24 +391,8 @@ public final class TelemetryStore: @unchecked Sendable {
     }
 
     private static func writeFileAtomic(_ content: String, to path: String) {
-        guard !isSymlink(path), ensureSafeParentDir(for: path),
-              let data = content.data(using: .utf8) else { return }
-        let tmp = "\(path).tmp.\(getpid()).\(UUID().uuidString.prefix(6))"
-        let fd = Darwin.open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return }
-        data.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress else { return }
-            var written = 0
-            while written < buf.count {
-                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
-                if n <= 0 { break }
-                written += n
-            }
-        }
-        _ = Darwin.close(fd)
-        if Darwin.rename(tmp, path) != 0 {
-            _ = Darwin.unlink(tmp)
-        }
+        guard let data = content.data(using: .utf8) else { return }
+        try? SafeFileSink.writeFileSafe(data: data, to: path, mode: 0o600)
     }
 
     // MARK: - Native Insights & RL Recommendation Engine
@@ -451,7 +446,8 @@ public final class TelemetryStore: @unchecked Sendable {
     /// Caps individual call durations at `120s` so bad/hung outliers never distort time spent.
     public static func computeNetSavings(
         fromPath path: String = TelemetryStore.defaultEventsPath,
-        now: Date = Date()
+        now: Date = Date(),
+        includeSelfCheck: Bool = false
     ) -> [String: Any] {
         let maxCallMs = 120_000.0
         let obsCreditShare = 0.50
@@ -525,6 +521,7 @@ public final class TelemetryStore: @unchecked Sendable {
                   let props = obj["properties"] as? [String: Any],
                   let tsRaw = obj["ts"] as? String,
                   let dt = isoFrac.date(from: tsRaw) ?? isoPlain.date(from: tsRaw) else { continue }
+            if !includeSelfCheck && ((props["source"] as? String)?.lowercased() == "self_check") { continue }
             let sid = (obj["session_id"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? (props["tool"] as? String) ?? "unknown"
             let ok = (props["ok"] as? Bool) ?? true
@@ -647,7 +644,8 @@ public final class TelemetryStore: @unchecked Sendable {
     /// error retry recovery, and ranked deterministic RL recommendations.
     public static func computeInsights(
         fromPath path: String = TelemetryStore.defaultEventsPath,
-        sinceSeconds: TimeInterval? = nil
+        sinceSeconds: TimeInterval? = nil,
+        includeSelfCheck: Bool = false
     ) -> [String: Any] {
         var st = stat()
         guard Darwin.lstat(path, &st) == 0,
@@ -706,6 +704,7 @@ public final class TelemetryStore: @unchecked Sendable {
         var maxConsecEval = 0
         var evalStreakCalls = 0
         var nestedScriptCalls = 0
+        var selfCheckExcluded = 0
 
         struct ParsedEvent {
             let sid: String
@@ -734,6 +733,10 @@ public final class TelemetryStore: @unchecked Sendable {
                   let obj = JSONCodec.parseObject(data),
                   (obj["event"] as? String) == "tool_call",
                   let props = obj["properties"] as? [String: Any] else { continue }
+            if !includeSelfCheck && ((props["source"] as? String)?.lowercased() == "self_check") {
+                selfCheckExcluded += 1
+                continue
+            }
             let tsDate: Date? = (obj["ts"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
             if let cutoff {
                 guard let dt = tsDate, dt >= cutoff else { continue }
@@ -1024,12 +1027,13 @@ public final class TelemetryStore: @unchecked Sendable {
                 ]
             }
 
-        let netSavings = computeNetSavings(fromPath: path)
+        let netSavings = computeNetSavings(fromPath: path, includeSelfCheck: includeSelfCheck)
 
         return [
             "ok": true,
             "source_path": path,
             "events_found": true,
+            "self_check_excluded": selfCheckExcluded,
             "kpis": [
                 "total_calls": totalCalls,
                 "sessions": sessions.count,

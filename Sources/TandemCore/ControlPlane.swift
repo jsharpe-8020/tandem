@@ -29,6 +29,8 @@ public enum DispatchStatus: String, Sendable {
         .modalSheetOpen,
         .captureBusy,
         .stuckLoop,
+        .readOnlyBlocked,
+        .responseTooLarge,
         .ambiguousTarget,
         .needsPermission
     ]

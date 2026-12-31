@@ -105,18 +105,13 @@ public final class StuckDetector: @unchecked Sendable {
 
     private func persistDeadEndsLocked() {
         guard let path = deadEndStorePath else { return }
-        let parent = (path as NSString).deletingLastPathComponent
-        if !parent.isEmpty {
-            try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
         var dict: [String: [String: Any]] = [:]
         let now = Date()
         for (k, v) in deadEnds where v.expiresAt > now {
             dict[k] = ["reason": v.reason, "expires_at": v.expiresAt.timeIntervalSince1970]
         }
         if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: path), options: [.atomic])
-            _ = Darwin.chmod(path, 0o600)
+            try? SafeFileSink.writeFileSafe(data: data, to: path, mode: 0o600)
         }
     }
 

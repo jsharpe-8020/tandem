@@ -250,11 +250,8 @@ public final class PlanCache: @unchecked Sendable {
 
     private func persistLocked() {
         guard let path = filePath else { return }
-        let dir = (path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: URL(fileURLWithPath: path), options: [.atomic])
-            _ = Darwin.chmod(path, 0o600)
+            try? SafeFileSink.writeFileSafe(data: data, to: path, mode: 0o600)
         }
     }
 }

@@ -40,34 +40,10 @@ public enum OutputGuard {
         let fileName = "\(prefixName)-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).txt"
         let fullPath = (outputsDir as NSString).appendingPathComponent(fileName)
 
-        let fm = FileManager.default
         var savedPath: String?
-        var dirSt = stat()
-        let exists = Darwin.lstat(outputsDir, &dirSt) == 0
-        let dirSafe: Bool
-        if exists {
-            let mode = dirSt.st_mode & S_IFMT
-            dirSafe = (mode == S_IFDIR)
-            if dirSafe {
-                _ = Darwin.chmod(outputsDir, 0o700)
-            }
-        } else {
-            try? fm.createDirectory(atPath: outputsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            dirSafe = (Darwin.lstat(outputsDir, &dirSt) == 0) && ((dirSt.st_mode & S_IFMT) == S_IFDIR)
-        }
-        if dirSafe {
-            let fd = Darwin.open(fullPath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
-            if fd >= 0 {
-                data.withUnsafeBytes { buf in
-                    var written = 0
-                    while written < buf.count {
-                        let n = Darwin.write(fd, buf.baseAddress!.advanced(by: written), buf.count - written)
-                        if n <= 0 { break }
-                        written += n
-                    }
-                }
-                _ = Darwin.close(fd)
-                savedPath = fullPath
+        if let safePath = try? SafeFileSink.validateWritePath(fullPath, allowedRoots: [outputsDir]) {
+            if (try? SafeFileSink.writeFileSafe(data: data, to: safePath, mode: 0o600, allowedRoots: [outputsDir])) != nil {
+                savedPath = safePath
             }
         }
 
@@ -139,6 +115,190 @@ public enum OutputGuard {
             payload["injection_signals"] = signals
         }
         return signals
+    }
+}
+
+/// CWE-22 / symlink / non-regular-file hardening for local export, capture, and persistence sinks.
+public enum SafeFileSink {
+    /// Strip the host home-directory prefix from error strings so host paths are not leaked.
+    public static func sanitizePathForError(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if !home.isEmpty && path == home {
+            return "~"
+        }
+        if !home.isEmpty && path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
+    }
+
+    private static func normalizeSystemRootAlias(_ path: String) -> String {
+        if path == "/tmp" || path.hasPrefix("/tmp/") {
+            return "/private" + path
+        }
+        if path == "/var" || path.hasPrefix("/var/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    private static func canonicalizePath(_ rawPath: String) -> String {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let absRaw = expanded.hasPrefix("/") ? expanded : ((FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(expanded))
+        let std = URL(fileURLWithPath: absRaw).standardizedFileURL.path
+        return normalizeSystemRootAlias(std)
+    }
+
+    private static func canonicalRootPath(_ root: String) -> String {
+        canonicalizePath(root)
+    }
+
+    private static func rejectBasicHazards(_ rawPath: String) throws -> String {
+        if rawPath.isEmpty || rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw CUError(.invalidParams, "File path must not be empty.")
+        }
+        if rawPath.contains("\0") {
+            throw CUError(.invalidParams, "File path contains invalid NUL byte.")
+        }
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let components = expanded.split(separator: "/", omittingEmptySubsequences: true)
+        if components.contains("..") {
+            throw CUError(.invalidParams, "Path traversal ('..') rejected for '\(sanitizePathForError(expanded))'.")
+        }
+        return expanded
+    }
+
+    private static func assertNoSymlinkComponents(_ absPath: String) throws {
+        let parts = absPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var cur = ""
+        for part in parts {
+            cur += "/" + part
+            var st = stat()
+            if Darwin.lstat(cur, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw CUError(.invalidParams, "Symlink path component rejected for '\(sanitizePathForError(absPath))'.")
+                }
+            } else {
+                // Remaining components do not exist yet.
+                break
+            }
+        }
+    }
+
+    private static func assertWithinAllowedRoots(_ absPath: String, allowedRoots: [String]?) throws {
+        guard let roots = allowedRoots, !roots.isEmpty else { return }
+        let stdPath = normalizeSystemRootAlias(URL(fileURLWithPath: absPath).standardizedFileURL.path)
+        let ok = roots.contains { rawRoot in
+            let root = canonicalRootPath(rawRoot)
+            if root == "/" { return true }
+            return stdPath == root || stdPath.hasPrefix(root + "/")
+        }
+        if !ok {
+            throw CUError(.invalidParams, "Path '\(sanitizePathForError(stdPath))' escapes allowed export directory.")
+        }
+    }
+
+    /// Validate a write destination: rejects empty/NUL/`..`, symlinks along the path or at target,
+    /// non-regular existing targets (directories, FIFOs, sockets, devices), and escapes outside `allowedRoots`.
+    public static func validateWritePath(_ rawPath: String, allowedRoots: [String]? = nil) throws -> String {
+        _ = try rejectBasicHazards(rawPath)
+        let normalized = canonicalizePath(rawPath)
+        try assertWithinAllowedRoots(normalized, allowedRoots: allowedRoots)
+        try assertNoSymlinkComponents(normalized)
+        var st = stat()
+        if Darwin.lstat(normalized, &st) == 0 {
+            let mode = st.st_mode & S_IFMT
+            if mode != S_IFREG {
+                throw CUError(.invalidParams, "Destination '\(sanitizePathForError(normalized))' is not a regular file.")
+            }
+        }
+        return normalized
+    }
+
+    /// Validate a read source: rejects empty/NUL/`..`, symlinks, non-regular files, and escapes outside `allowedRoots`.
+    public static func validateReadPath(_ rawPath: String, allowedRoots: [String]? = nil) throws -> String {
+        _ = try rejectBasicHazards(rawPath)
+        let normalized = canonicalizePath(rawPath)
+        try assertWithinAllowedRoots(normalized, allowedRoots: allowedRoots)
+        try assertNoSymlinkComponents(normalized)
+        var st = stat()
+        guard Darwin.lstat(normalized, &st) == 0 else {
+            throw CUError(.invalidParams, "Source path '\(sanitizePathForError(normalized))' does not exist.")
+        }
+        if (st.st_mode & S_IFMT) != S_IFREG {
+            throw CUError(.invalidParams, "Source path '\(sanitizePathForError(normalized))' is not a regular file.")
+        }
+        return normalized
+    }
+
+    /// Safely ensure parent directories exist (`0o700`) without traversing symlinks.
+    public static func ensureSafeParentDir(for validatedPath: String, mode: mode_t = 0o700) throws {
+        let parent = (validatedPath as NSString).deletingLastPathComponent
+        guard !parent.isEmpty else {
+            throw CUError(.invalidParams, "Invalid parent directory for '\(sanitizePathForError(validatedPath))'.")
+        }
+        try assertNoSymlinkComponents(parent)
+        var st = stat()
+        if Darwin.lstat(parent, &st) != 0 {
+            try FileManager.default.createDirectory(
+                atPath: parent,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: Int(mode)]
+            )
+            try assertNoSymlinkComponents(parent)
+            _ = Darwin.chmod(parent, mode)
+        } else {
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw CUError(.invalidParams, "Parent path '\(sanitizePathForError(parent))' is not a directory.")
+            }
+        }
+    }
+
+    /// Atomically write `data` to `rawPath` using `O_NOFOLLOW` + `fstat` regular-file verification + rename.
+    public static func writeFileSafe(
+        data: Data,
+        to rawPath: String,
+        mode: mode_t = 0o600,
+        allowedRoots: [String]? = nil
+    ) throws {
+        let validated = try validateWritePath(rawPath, allowedRoots: allowedRoots)
+        try ensureSafeParentDir(for: validated, mode: 0o700)
+        // Re-check destination immediately before staging to shrink TOCTOU window.
+        try assertNoSymlinkComponents(validated)
+        let tmp = "\(validated).tmp.\(getpid()).\(UUID().uuidString.prefix(8))"
+        let fd = Darwin.open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_EXCL, mode)
+        guard fd >= 0 else {
+            throw CUError(.actionFailed, "Failed to open temporary file for '\(sanitizePathForError(validated))'.")
+        }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tmp)
+            throw CUError(.invalidParams, "Temporary write handle for '\(sanitizePathForError(validated))' is not a regular file.")
+        }
+        var writeOK = true
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n <= 0 {
+                    writeOK = false
+                    break
+                }
+                written += n
+            }
+        }
+        _ = Darwin.close(fd)
+        guard writeOK else {
+            _ = Darwin.unlink(tmp)
+            throw CUError(.actionFailed, "Short write for '\(sanitizePathForError(validated))'.")
+        }
+        if Darwin.rename(tmp, validated) != 0 {
+            _ = Darwin.unlink(tmp)
+            throw CUError(.actionFailed, "Atomic rename failed for '\(sanitizePathForError(validated))'.")
+        }
+        _ = Darwin.chmod(validated, mode)
     }
 }
 

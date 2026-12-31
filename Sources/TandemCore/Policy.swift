@@ -807,11 +807,11 @@ public final class SecurityPolicy: @unchecked Sendable {
     }
 
     private static let anywhereStrongActionRegex = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:uninstall|factory reset|go live|unsubscribe|unfriend|deactivate|close (?:my |your |the )?account|cancel (?:my |your |the )?(?:subscription|membership|plan|order|account|booking)|sign out|log out|shut ?down|overwrite|replace all|move to trash)\b"#
+        pattern: #"(?i)\b(?:uninstall|factory reset|go live|unsubscribe|unfriend|deactivate|issue\s+refund|process\s+refund|send\s+payout|initiate\s+payout|release\s+payout|process\s+payout|wire\s+transfer|transfer\s+funds|charge\s+card|charge\s+customer|debit\s+account|authorize\s+payment|close (?:my |your |the )?account|cancel (?:my |your |the )?(?:subscription|membership|plan|order|account|booking)|sign out|log out|shut ?down|overwrite|replace all|move to trash)\b"#
     )
 
     private static let firstWordActionRegex = try? NSRegularExpression(
-        pattern: #"(?i)^\W*(?:(?:yes|ok|okay|confirm|and|permanently|now)\W+)*(delete|remove|erase|discard|trash|post|repost|publish|send|reply|tweet|buy|pay|deploy|merge|force quit|revoke|authorize|approve|grant|order(?!\s+(?:by|history|status|details|summary|list)\b)|sign(?!\s+(?:in|up)\b)|block(?!\s*quote\b))\b"#
+        pattern: #"(?i)^\W*(?:(?:yes|ok|okay|confirm|and|permanently|now)\W+)*(delete|remove|erase|discard|trash|post|repost|publish|send|reply|tweet|buy|pay|refund|payout|charge|transfer|wire|withdraw|disburse|reimburse|debit|settle|remit|deploy|merge|force quit|revoke|authorize|approve|grant|order(?!\s+(?:by|history|status|details|summary|list)\b)|sign(?!\s+(?:in|up)\b)|block(?!\s*quote\b))\b"#
     )
 
     private static let dialogRiskCuePhrases: [String] = [
@@ -820,6 +820,8 @@ public final class SecurityPolicy: @unchecked Sendable {
         "factory reset", "uninstall", "unsubscribe", "allow access",
         "delete", "remove", "erase", "format", "wipe",
         "pay ", "payment", "checkout", "charge ", "purchase", "send ", "publish",
+        "refund", "payout", "wire", "transfer", "debit", "disburse", "reimburse",
+        "billing", "invoice", "$",
         "sign out", "log out", "grant "
     ]
 
@@ -854,6 +856,9 @@ public final class SecurityPolicy: @unchecked Sendable {
             "erase", "wipe", "format disk", "factory reset",
             "pay now", "place order", "confirm payment", "complete purchase",
             "purchase", "checkout", "wire transfer", "send money",
+            "issue refund", "process refund", "send payout", "initiate payout",
+            "release payout", "process payout", "transfer funds", "charge card",
+            "charge customer", "debit account", "authorize payment",
             "submit application", "send email", "send message", "publish post"
         ]
         for phrase in destructivePhrases where lower.contains(phrase) {

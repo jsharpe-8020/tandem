@@ -190,6 +190,7 @@ public final class CUSession {
     private var scopedAXWindow: AXUIElement?
     private var scopedBackground: Bool = false
     private var scopedWebOnly: Bool = false
+    private var sessionReadOnly: Bool = false
 
     private let stateLock = NSLock()
     private let cleanupLock = NSLock()
@@ -341,8 +342,30 @@ public final class CUSession {
     ]
 
     private static let readOnlyChromeActions: Set<String> = [
-        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "webmcp_list", "audit_layout"
+        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "network_responses", "network_body", "webmcp_list", "audit_layout"
     ]
+
+    /// True when `TANDEM_READ_ONLY` (or legacy `AGY_CU_READ_ONLY`) enables hard read-only mode.
+    public static var isReadOnlyEnvEnabled: Bool {
+        guard let raw = TandemEnv.get("TANDEM_READ_ONLY", legacy: "AGY_CU_READ_ONLY")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// Fail closed with `READ_ONLY_BLOCKED` when hard read-only mode rejects a Chrome action.
+    public static func validateReadOnlyChromeAction(_ action: String, readOnly: Bool) throws {
+        guard readOnly else { return }
+        let normalized = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !readOnlyChromeActions.contains(normalized) {
+            throw CUError(
+                .readOnlyBlocked,
+                "Read-only mode is active; mutating Chrome action '\(action)' is blocked.",
+                details: ["read_only": true, "action": action]
+            )
+        }
+    }
 
     private static let mutatingTools: Set<String> = [
         "cu_click", "cu_type", "cu_key", "cu_scroll", "cu_drag", "cu_run", "cu_file_pick"
@@ -684,7 +707,8 @@ public final class CUSession {
                 ephemeral: eph,
                 dispatchStatus: ds,
                 stuckWarning: stuckWarn,
-                inScript: bypassGate
+                inScript: bypassGate,
+                source: (args["telemetry_source"] as? String)
             )
         }
         let idemKey: String? = {
@@ -788,6 +812,17 @@ public final class CUSession {
             }
         }
 
+        let isReadOnlyActive = stateLock.withLock { sessionReadOnly } || Self.isReadOnlyEnvEnabled || ((args["read_only"] as? Bool) == true)
+        if isMutating && isReadOnlyActive {
+            let err = CUError(
+                .readOnlyBlocked,
+                "Read-only mode is active; mutating tool '\(name)' is blocked.",
+                details: ["read_only": true, "tool": name]
+            )
+            var errDict = err.toDictionary()
+            if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
+            return ToolResponse(payload: errDict, isError: true)
+        }
         let knownDeadEnd = (isMutating && !curBundleId.isEmpty && !preStateHash.isEmpty)
             ? stuckDetector.lookupDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey)
             : nil
@@ -1450,6 +1485,9 @@ public final class CUSession {
         scopedAXWindow = resolved.axWindow
         scopedBackground = background
         scopedWebOnly = false
+        if let ro = args["read_only"] as? Bool {
+            sessionReadOnly = ro
+        }
         watchdogTripped = false
         sessionReleasedByHardKill = false
         ownedResources.addOwnedWindow(pid: desc.pid, windowId: desc.windowId)
@@ -3371,6 +3409,7 @@ public final class CUSession {
         scopedAXWindow = nil
         scopedBackground = false
         scopedWebOnly = false
+        sessionReadOnly = false
         lastSnapshot = nil
         lastSnapshotId = nil
         lastSnapshotTime = 0
@@ -3649,10 +3688,12 @@ public final class CUSession {
     }
 
     private func handleChrome(_ args: [String: Any], timer: PhaseTimer? = nil, inScript: Bool = false) throws -> ToolResponse {
+        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let readOnly = ((args["read_only"] as? Bool) == true) || stateLock.withLock { sessionReadOnly } || Self.isReadOnlyEnvEnabled
+        try Self.validateReadOnlyChromeAction(action, readOnly: readOnly)
+
         try checkKillLatch(for: "cu_chrome")
         input.watchdog.armKillOnly()
-
-        let action = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wIdx = try parseStrictInt(args["window_index"])
         let tIdx = try parseStrictInt(args["tab_index"])
         let explicitTabId = try parseStrictInt(args["tab_id"])
@@ -3980,7 +4021,8 @@ public final class CUSession {
             }
         case "extract_page":
             let cleanMode = (args["clean"] as? Bool) ?? true
-            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode)
+            let maxBytes = try parseStrictInt(args["max_bytes"])
+            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode, maxBytes: maxBytes)
             var pageParts: [String] = []
             if let title = out["title"] as? String { pageParts.append(title) }
             if let h1 = out["h1"] as? String { pageParts.append(h1) }
@@ -4226,7 +4268,9 @@ public final class CUSession {
             }
             let urlContains = args["url_contains"] as? String
             let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
-            out = chromeBridge.networkBody(requestId: reqId, urlContains: urlContains, port: port)
+            let maxBytes = (try parseStrictInt(args["max_bytes"])) ?? 65_536
+            let strictLimit = (args["strict_limit"] as? Bool) ?? false
+            out = chromeBridge.networkBody(requestId: reqId, urlContains: urlContains, port: port, maxBytes: maxBytes, strictLimit: strictLimit)
             if let bodyStr = out["body"] as? String, !bodyStr.isEmpty {
                 let hits = OutputGuard.annotateInjectionSignals(&out, text: bodyStr)
                 if !hits.isEmpty {

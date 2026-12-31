@@ -5385,6 +5385,7 @@ struct TandemTestsRunner {
             runV345DebriefReviewFixTests()
             try runV35PondInsightsTests()
             runCTandemFastTests()
+            try await runRecursiveRadarHardeningTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")
@@ -5393,4 +5394,107 @@ struct TandemTestsRunner {
         print("SUMMARY: \(totalTests - failedTests)/\(totalTests) passed, \(failedTests) failed")
         exit(failedTests == 0 ? 0 : 1)
     }
+}
+
+func runRecursiveRadarHardeningTests() async throws {
+    // 1. Hard read-only Chrome mode (#1)
+    for roAct in ["tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "network_responses", "network_body", "webmcp_list", "audit_layout"] {
+        var threw = false
+        do { try CUSession.validateReadOnlyChromeAction(roAct, readOnly: true) } catch { threw = true }
+        check(!threw, "Radar #1: read_only allows Chrome inspection action '\(roAct)'")
+    }
+    for mutAct in ["navigate", "eval", "click_index", "type_index", "fill_fields", "upload_file", "new_tab", "close_tab", "webmcp_call"] {
+        var gotCode: CUErrorCode?
+        do { try CUSession.validateReadOnlyChromeAction(mutAct, readOnly: true) } catch let err as CUError { gotCode = err.code }
+        check(gotCode == .readOnlyBlocked, "Radar #1: read_only blocks mutating Chrome action '\(mutAct)' with READ_ONLY_BLOCKED")
+    }
+    // Live session check with read_only: true
+    let roSession = CUSession(startEventTap: false)
+    let roResp = await roSession.callTool(name: "cu_chrome", args: ["action": "click_index", "index": 0, "read_only": true])
+    check(roResp.isError && (roResp.payload["error_code"] as? String) == CUErrorCode.readOnlyBlocked.rawValue,
+          "Radar #1: cu_chrome(read_only:true) rejects click_index before Chrome dispatch")
+    roSession.shutdownCleanup()
+
+    // 2. Financial-verb destructive gate + headless card context + leftovers (#2)
+    for label in ["Refund $45.00", "Send payout", "Initiate payout", "Wire transfer", "Transfer funds", "Charge card", "Disburse funds", "Debit account", "Reimburse claim"] {
+        check(SecurityPolicy.destructiveActionReason(label: label, keyCombo: nil) != nil,
+              "Radar #2: destructiveActionReason flags financial action '\(label)'")
+    }
+    check(SecurityPolicy.destructiveActionReason(label: "Confirm", keyCombo: nil, dialogContext: "Invoice #8821 refund $120.00") != nil,
+          "Radar #2: generic Confirm inside financial card context is flagged")
+    let clickJS = ChromeBridge.clickIndexScript(index: 0, allowDestructive: false)
+    check(clickJS.contains("refund") && clickJS.contains("payout") && clickJS.contains("el.parentElement"),
+          "Radar #2: clickIndexScript covers refund/payout verbs and falls back to card/parent context")
+
+    let frame = CoordinateSpace.globalRect(x: 0, y: 0, width: 800, height: 600)
+    let initSnap = AXSnapshot(epoch: 1, windowId: 1, pid: 100, windowFrame: frame, windowTitle: "Checkout", urlHint: nil, nodes: [], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 0)
+    let failSnap = AXSnapshot(epoch: 2, windowId: 1, pid: 100, windowFrame: frame, windowTitle: "Checkout — Step 2", urlHint: nil, nodes: [], elementsByRef: [:], focusRef: nil, secretRects: [], secretCount: 0, truncated: false, visitedCount: 1)
+    let leftovers = ActionRunner.buildLeftoversSummary(
+        stepResults: [["step": 0, "action": "click", "target": "e1", "method": "ax_press"]],
+        initialSnapshot: initSnap,
+        latestSnapshot: failSnap,
+        intermediateStateChanged: true
+    )
+    check((leftovers["steps_completed_before_failure"] as? Int) == 1 &&
+          (leftovers["mutated_before_failure"] as? Bool) == true &&
+          (leftovers["state_hash_initial"] as? String) == initSnap.stateHash &&
+          (leftovers["state_hash_after_failure"] as? String) == failSnap.stateHash &&
+          ((leftovers["completed_actions"] as? [[String: Any]])?.count == 1),
+          "Radar #2: ActionRunner.buildLeftoversSummary captures completed mutations and snapshot hashes")
+
+    // 3. CWE-22 SafeFileSink hardening (#3)
+    let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tandem-radar-safe-\(UUID().uuidString.prefix(8))").path
+    let fm = FileManager.default
+    try fm.createDirectory(atPath: tmpBase, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpBase) }
+
+    let goodFile = (tmpBase as NSString).appendingPathComponent("out.txt")
+    try SafeFileSink.writeFileSafe(data: Data("ok".utf8), to: goodFile, mode: 0o600, allowedRoots: [tmpBase])
+    check((try? String(contentsOfFile: goodFile, encoding: .utf8)) == "ok", "Radar #3: SafeFileSink writes regular file inside allowed root")
+
+    let travPath = (tmpBase as NSString).appendingPathComponent("../escape.txt")
+    var travRejected = false
+    do { _ = try SafeFileSink.validateWritePath(travPath, allowedRoots: [tmpBase]) } catch { travRejected = true }
+    check(travRejected, "Radar #3: SafeFileSink rejects '..' path traversal")
+
+    let outsideDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tandem-radar-out-\(UUID().uuidString.prefix(8))").path
+    let symDir = (tmpBase as NSString).appendingPathComponent("symdir")
+    try fm.createSymbolicLink(atPath: symDir, withDestinationPath: outsideDir)
+    var symRejected = false
+    do { _ = try SafeFileSink.validateWritePath((symDir as NSString).appendingPathComponent("x.txt"), allowedRoots: [tmpBase]) } catch { symRejected = true }
+    check(symRejected, "Radar #3: SafeFileSink rejects symlinked parent directory")
+
+    let dirTarget = (tmpBase as NSString).appendingPathComponent("subdir")
+    try fm.createDirectory(atPath: dirTarget, withIntermediateDirectories: true)
+    var dirRejected = false
+    do { _ = try SafeFileSink.validateWritePath(dirTarget, allowedRoots: [tmpBase]) } catch { dirRejected = true }
+    check(dirRejected, "Radar #3: SafeFileSink rejects non-regular directory target")
+
+    let homeLeak = NSHomeDirectory() + "/secret/file.txt"
+    check(!SafeFileSink.sanitizePathForError(homeLeak).contains(NSHomeDirectory()) &&
+          SafeFileSink.sanitizePathForError(homeLeak) == "~/secret/file.txt",
+          "Radar #3: sanitizePathForError strips host home-directory prefix")
+
+    // 4. Explicit RESPONSE_TOO_LARGE cap (#5a)
+    let smallOK = try? ChromeBridge.enforceByteLimit("hello", maxBytes: 5, source: "extract_page")
+    check(smallOK == "hello", "Radar #5a: enforceByteLimit allows payload at exact byte cap")
+    var capCode: CUErrorCode?
+    do { try ChromeBridge.enforceByteLimit("hello!", maxBytes: 5, source: "extract_page") } catch let err as CUError { capCode = err.code }
+    check(capCode == .responseTooLarge, "Radar #5a: enforceByteLimit throws RESPONSE_TOO_LARGE at cap+1")
+
+    // 5. Telemetry self_check tagging and exclusion (#7b)
+    let telPath = (tmpBase as NSString).appendingPathComponent("events.jsonl")
+    let store = TelemetryStore(storePath: telPath, sessionId: "s-radar", distinctId: "local")
+    store.recordToolCall(tool: "cu_chrome", action: "tabs", ok: true, timingMs: 12.0, responseBytes: 100)
+    store.recordToolCall(tool: "cu_chrome", action: "tabs", ok: true, timingMs: 99.0, responseBytes: 500, source: "self_check")
+    store.flush()
+
+    let filtered = TelemetryStore.computeInsights(fromPath: telPath)
+    let filtKpis = (filtered["kpis"] as? [String: Any]) ?? [:]
+    check((filtKpis["total_calls"] as? Int) == 1 && (filtered["self_check_excluded"] as? Int) == 1,
+          "Radar #7b: computeInsights excludes source=self_check by default and reports self_check_excluded")
+    let unfiltered = TelemetryStore.computeInsights(fromPath: telPath, includeSelfCheck: true)
+    let unfiltKpis = (unfiltered["kpis"] as? [String: Any]) ?? [:]
+    check((unfiltKpis["total_calls"] as? Int) == 2 && (unfiltered["self_check_excluded"] as? Int) == 0,
+          "Radar #7b: computeInsights includes self_check when includeSelfCheck=true")
 }

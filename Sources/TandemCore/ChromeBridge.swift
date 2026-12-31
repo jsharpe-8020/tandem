@@ -3089,13 +3089,15 @@ public final class ChromeBridge {
           const allowDestructive = \(allowDestructive ? "true" : "false");
           if (!allowDestructive) {
             const normLabel = String(info.label || '').replace(/[\\u2018\\u2019]/g, "'");
-            const destructiveSuperset = /\\b(?:delete|remove|destroy|erase|wipe|drop|purge|reset|revoke|terminate|cancel|close\\s+(?:(?:my|your|the)\\s+)?account|uninstall|format|shutdown|shut\\s+down|restart|reboot|log\\s*out|sign\\s*out|submit|send|post|repost|publish|reply|tweet|comment|confirm|approve|authorize|grant|sign|block|pay|purchase|buy|order|checkout|transfer|wire|withdraw|book|apply|deploy|merge|push|force|overwrite|replace|discard|empty\\s+trash|move\\s+to\\s+trash|trash|don'?t\\s+save|deactivate|unsubscribe|unfriend|go\\s+live|ok|okay|yes|continue|next|done|accept|agree|allow|always\\s+allow|proceed)\\b/i;
+            const destructiveSuperset = /\\b(?:delete|remove|destroy|erase|wipe|drop|purge|reset|revoke|terminate|cancel|close\\s+(?:(?:my|your|the)\\s+)?account|uninstall|format|shutdown|shut\\s+down|restart|reboot|log\\s*out|sign\\s*out|submit|send|post|repost|publish|reply|tweet|comment|confirm|approve|authorize|grant|sign|block|pay|payout|refund|charge|purchase|buy|order|checkout|transfer|wire|withdraw|disburse|reimburse|debit|settle|remit|book|apply|deploy|merge|push|force|overwrite|replace|discard|empty\\s+trash|move\\s+to\\s+trash|trash|don'?t\\s+save|deactivate|unsubscribe|unfriend|go\\s+live|ok|okay|yes|continue|next|done|accept|agree|allow|always\\s+allow|proceed)\\b/i;
             if (destructiveSuperset.test(normLabel)) {
               let dialogCtx = '';
               try {
                 const dlg = (typeof el.closest === 'function')
-                  ? el.closest('[role="dialog"],[role="alertdialog"],dialog,.modal,[aria-modal="true"]')
-                  : null;
+                  ? (el.closest('[role="dialog"],[role="alertdialog"],dialog,.modal,[aria-modal="true"]')
+                     || el.closest('form,article,section,[role="region"],[role="listitem"],[class*="card"],[class*="panel"],[class*="row"],tr,li')
+                     || el.parentElement)
+                  : el.parentElement;
                 if (dlg && dlg.innerText) {
                   dialogCtx = String(dlg.innerText).replace(/\\s+/g, ' ').trim().slice(0, 400);
                 }
@@ -3953,16 +3955,42 @@ public final class ChromeBridge {
     }
 
     /// Safe built-in read-only article/page extractor returning structured title, headings, links, and text (including open Shadow DOM & same-origin iframes).
+    /// Default hard response ceiling (2 MiB) matching NOCA's explicit `RESPONSE_TOO_LARGE` cap.
+    public static var defaultMaxResponseBytes: Int {
+        if let raw = TandemEnv.get("TANDEM_MAX_RESPONSE_BYTES", legacy: "AGY_CU_MAX_RESPONSE_BYTES"),
+           let parsed = Int(raw), parsed >= 1024 {
+            return parsed
+        }
+        return 2_097_152
+    }
+
+    /// Enforce an explicit UTF-8 byte ceiling, throwing `CUError(.responseTooLarge, ...)` instead of silently truncating.
+    @discardableResult
+    public static func enforceByteLimit(_ text: String, maxBytes: Int, source: String) throws -> String {
+        let actual = text.utf8.count
+        if maxBytes > 0 && actual > maxBytes {
+            throw CUError(
+                .responseTooLarge,
+                "\(source) payload exceeded \(maxBytes)-byte cap (\(actual) bytes).",
+                details: ["source": source, "max_bytes": maxBytes, "actual_bytes": actual]
+            )
+        }
+        return text
+    }
+
     public func extractPage(
         windowIndex: Int? = nil,
         tabIndex: Int? = nil,
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
-        clean: Bool = true
+        clean: Bool = true,
+        maxBytes: Int? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let js = ChromeBridge.extractPageScript(clean: clean)
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
+        let limit = maxBytes ?? ChromeBridge.defaultMaxResponseBytes
+        try ChromeBridge.enforceByteLimit(execResult.payload, maxBytes: limit, source: "extract_page")
         guard let data = execResult.payload.data(using: .utf8),
               var parsed = JSONCodec.parseObject(data) else {
             var fallback: [String: Any] = [
@@ -3978,6 +4006,9 @@ public final class ChromeBridge {
         }
         if (parsed["error"] as? String) == "BLOCKED_SCHEME" {
             throw CUError(.deniedApp, "Blocked restricted URL scheme inside extract_page.")
+        }
+        if let text = parsed["text"] as? String {
+            try ChromeBridge.enforceByteLimit(text, maxBytes: limit, source: "extract_page")
         }
         parsed["ok"] = true
         parsed["action"] = "extract_page"
@@ -5456,7 +5487,8 @@ public final class ChromeBridge {
         requestId: String,
         urlContains: String? = nil,
         port: Int = ChromeCDPClient.defaultPort,
-        maxBytes: Int = 65_536
+        maxBytes: Int = 65_536,
+        strictLimit: Bool = false
     ) -> [String: Any] {
         guard !requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return [
@@ -5510,6 +5542,22 @@ public final class ChromeBridge {
             ]
         }
         let rawBody = res.body ?? ""
+        let hardCeiling = max(maxBytes, ChromeBridge.defaultMaxResponseBytes)
+        if rawBody.utf8.count > hardCeiling || (strictLimit && rawBody.utf8.count > maxBytes) {
+            let cap = strictLimit ? maxBytes : hardCeiling
+            return [
+                "ok": false,
+                "action": "network_body",
+                "backend": cdpClient.lastWSBackend,
+                "error_code": CUErrorCode.responseTooLarge.rawValue,
+                "message": "network_body payload exceeded \(cap)-byte cap (\(rawBody.utf8.count) bytes).",
+                "details": [
+                    "source": "network_body",
+                    "max_bytes": cap,
+                    "actual_bytes": rawBody.utf8.count
+                ]
+            ]
+        }
         let truncated = rawBody.utf8.count > maxBytes
         let bodyOut = truncated ? String(rawBody.prefix(maxBytes)) : rawBody
         return [
