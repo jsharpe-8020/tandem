@@ -29,5 +29,4 @@ Note: `2b_workerB_stop_wipes_workerA_dir` in the saved probe script explicitly p
 
 - `make test` (exit `0`, logged to scratch `r2-tests.log`): **`840/840 passed, 0 failed`**, zero warnings in touched files.
 - `bash scripts/install.sh` (exit `0`): rebuilt and ad-hoc signed `/Users/johnsharpe/.gemini/config/plugins/computer-use/bin/tandem`. (One pre-existing `Thread.sleep` warning in `tandem-tests/main.swift:4300`.)
-- `tandem --cli doctor` (exit `0`): `overall_ready: true`, `chrome_running: true`.
-- `tandem --cli reap` (exit `0`): `ok: true`, `headless_orphans_found: 0`, `headless_dirs_removed: 0`.
+- Post-install `tandem --cli doctor` / `reap` (both exit `0`): `overall_ready: true`, `chrome_running: true`, `headless_orphans_found: 0`, `headless_dirs_removed: 0`.

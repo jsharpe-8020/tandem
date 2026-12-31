@@ -24,7 +24,7 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
   Verified: `make test` **`840/840 passed, 0 failed`**, `run_probes.sh` RED -> GREEN,
   `scripts/install.sh`, `tandem --cli doctor`. See
   `debrief/sessions/2026-12-31-orphan-headless-chrome-fix-2.md`.
-- Backup zip: pending Step 6 backup.
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1147-2937592.zip` (`2429 KB`, `121 files`, `HEAD 2937592`, `--no-drive`).
 - Peer commit `3ac9582` (`2026-12-31`): strict arg validation, soft-block detection, `settle_ms`, spill store, structured extraction, download verification, soak harness.
 - Initial orphan headless Chrome fix (`2026-12-31`, `3f91b86`, `813/813`): see `debrief/sessions/2026-12-31-orphan-headless-chrome-fix.md`.
 
