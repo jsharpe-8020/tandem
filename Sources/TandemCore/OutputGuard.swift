@@ -99,7 +99,7 @@ public enum OutputGuard {
         }
 
         private static func resolveJSONPointer(_ pointer: String, in root: Any) -> (found: Bool, value: Any?) {
-            if pointer.isEmpty || pointer == "/" {
+            if pointer.isEmpty {
                 return (true, root)
             }
             guard pointer.hasPrefix("/") else {
@@ -115,7 +115,8 @@ public enum OutputGuard {
                     guard let next = dict[token] else { return (false, nil) }
                     current = next
                 } else if let arr = current as? [Any] {
-                    guard let idx = Int(token), idx >= 0, idx < arr.count else { return (false, nil) }
+                    let isValidIndex = token == "0" || (!token.isEmpty && token.first != "0" && token.allSatisfy { $0.isASCII && $0.isNumber })
+                    guard isValidIndex, let idx = Int(token), idx >= 0, idx < arr.count else { return (false, nil) }
                     current = arr[idx]
                 } else {
                     return (false, nil)

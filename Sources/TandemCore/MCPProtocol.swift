@@ -429,7 +429,7 @@ public final class MCPServer: @unchecked Sendable {
                         "enable": ["type": "boolean", "description": "For downloads: enable CDP download tracking into /tmp/tandem/downloads."],
                         "max_bytes": ["type": "integer", "minimum": 1, "description": "Optional explicit byte cap for extract_page/network_body; throws RESPONSE_TOO_LARGE when exceeded."],
                         "strict_limit": ["type": "boolean", "description": "For network_body: when true, fail with RESPONSE_TOO_LARGE instead of truncating beyond max_bytes."],
-                        "read_only": ["type": "boolean", "description": "Hard read-only mode: permits only inspection actions (tabs, extract_page, dom_snapshot, console_errors, network_errors, network_responses, network_body, webmcp_list, audit_layout)."],
+                        "read_only": ["type": "boolean", "description": "Hard read-only mode: permits only inspection actions (tabs, extract_page, dom_snapshot, console_errors, network_errors, network_responses, network_body, webmcp_list, audit_layout, read_spill, downloads)."],
                         "request_id": ["type": "string", "description": "CDP requestId for network_body."],
                         "cdp_port": ["type": "integer", "minimum": 1, "maximum": 65535, "description": "Loopback CDP port (default 9222, or 9223 for headless_scrape)."],
                         "filter_url": ["type": "string", "description": "Substring filter for network_responses."],
@@ -561,7 +561,23 @@ public final class MCPServer: @unchecked Sendable {
             guard let toolName = params["name"] as? String else {
                 return makeErrorResponse(id: id, code: -32602, message: "Missing tool name in tools/call")
             }
-            let toolArgs = (params["arguments"] as? [String: Any]) ?? [:]
+            let toolArgs: [String: Any]
+            if let rawArgs = params["arguments"], !(rawArgs is NSNull) {
+                guard let obj = rawArgs as? [String: Any] else {
+                    let errPayload: [String: Any] = [
+                        "ok": false,
+                        "error_code": CUErrorCode.invalidParams.rawValue,
+                        "message": "Tool arguments for \(toolName) must be a JSON object."
+                    ]
+                    return makeSuccessResponse(id: id, result: [
+                        "content": [["type": "text", "text": JSONCodec.stringify(errPayload, pretty: false)]],
+                        "isError": true
+                    ])
+                }
+                toolArgs = obj
+            } else {
+                toolArgs = [:]
+            }
             let argCheck = Self.validateToolArguments(toolName: toolName, args: toolArgs)
             if !argCheck.ok {
                 let errPayload: [String: Any] = [

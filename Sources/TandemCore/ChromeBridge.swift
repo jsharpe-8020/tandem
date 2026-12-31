@@ -3898,23 +3898,48 @@ public final class ChromeBridge {
             return rx.firstMatch(in: input, options: [], range: NSRange(input.startIndex..., in: input)) != nil
         }
 
-        // Remove HTML comments and inert blocks first.
-        var active = replaceRegex(html, #"<!--.*?-->"#)
+        // 1. Strip inert blocks first so comments inside <pre>/<code> cannot swallow later markup.
+        var preOrCodeLen = 0
+        if let rx = try? NSRegularExpression(pattern: #"<(?:pre|code)\b[^>]*>(.*?)</(?:pre|code)>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            let range = NSRange(html.startIndex..., in: html)
+            for m in rx.matches(in: html, options: [], range: range) where m.numberOfRanges > 1 {
+                if let r = Range(m.range(at: 1), in: html) {
+                    let stripped = replaceRegex(replaceRegex(String(html[r]), #"<[^>]+>"#), #"\s+"#).trimmingCharacters(in: .whitespacesAndNewlines)
+                    preOrCodeLen += stripped.count
+                }
+            }
+        }
+        var active = html
         for tag in ["pre", "code", "template", "noscript", "textarea", "style"] {
             active = replaceRegex(active, "<\(tag)\\b[^>]*>.*?</\(tag)>")
         }
+        // Strip HTML comments after inert containers.
+        active = replaceRegex(active, #"<!--.*?-->"#)
 
-        // Preserve <script src="..."> URLs before stripping script body text.
+        // Preserve <script src=...> URLs (quoted or unquoted) before stripping script body text.
         var scriptSrcs: [String] = []
-        if let rx = try? NSRegularExpression(pattern: #"<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#, options: [.caseInsensitive]) {
+        if let rx = try? NSRegularExpression(pattern: #"<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#, options: [.caseInsensitive]) {
             let range = NSRange(active.startIndex..., in: active)
-            for m in rx.matches(in: active, options: [], range: range) where m.numberOfRanges > 1 {
-                if let r = Range(m.range(at: 1), in: active) {
-                    scriptSrcs.append(String(active[r]).lowercased())
+            for m in rx.matches(in: active, options: [], range: range) {
+                for g in 1...3 where m.numberOfRanges > g {
+                    if let r = Range(m.range(at: g), in: active) {
+                        scriptSrcs.append(String(active[r]).lowercased())
+                        break
+                    }
                 }
             }
         }
         active = replaceRegex(active, #"<script\b[^>]*>.*?</script>"#)
+
+        // Remove simple hidden containers (inline display:none / visibility:hidden) before input scanning.
+        for _ in 0..<4 {
+            let next = replaceRegex(
+                active,
+                #"<(div|section|span|form|p|fieldset)\b[^>]*\bstyle\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["'][^>]*>(?:(?!<\1\b).)*?</\1>"#
+            )
+            if next == active { break }
+            active = next
+        }
 
         var pageTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if pageTitle.isEmpty, let rx = try? NSRegularExpression(pattern: #"<title\b[^>]*>(.*?)</title>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
@@ -3951,9 +3976,25 @@ public final class ChromeBridge {
             )
         }
 
-        // 2. Login wall detection
-        let hasPasswordInput = matchesRegex(active, #"<input\b(?![^>]*\bhidden\b)[^>]*\btype\s*=\s*["']?password["']?"#)
-        let hasEmailOrUserInput = matchesRegex(active, #"<input\b(?![^>]*\bhidden\b)[^>]*\btype\s*=\s*["']?(?:email|text)["']?"#)
+        // 2. Login wall detection (per-<input> inspection avoids class="overflow-hidden" / aria-hidden="false" bugs)
+        var hasPasswordInput = false
+        var hasEmailOrUserInput = false
+        if let inputRx = try? NSRegularExpression(pattern: #"<input\b[^>]*>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            let range = NSRange(active.startIndex..., in: active)
+            for m in inputRx.matches(in: active, options: [], range: range) {
+                guard let r = Range(m.range, in: active) else { continue }
+                let tag = String(active[r])
+                let isHiddenAttr = matchesRegex(tag, #"(?<![-\w])hidden(?=\s|$|=|/|>)"#)
+                let isAriaHiddenTrue = matchesRegex(tag, #"\baria-hidden\s*=\s*["']?true["']?(?=[\s/>]|$)"#)
+                let isStyleHidden = matchesRegex(tag, #"\bstyle\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden)[^"']*["']"#)
+                if isHiddenAttr || isAriaHiddenTrue || isStyleHidden { continue }
+                if matchesRegex(tag, #"\btype\s*=\s*["']?password["']?(?=[\s/>]|$)"#) {
+                    hasPasswordInput = true
+                } else if matchesRegex(tag, #"\btype\s*=\s*["']?(?:email|text)["']?(?=[\s/>]|$)"#) {
+                    hasEmailOrUserInput = true
+                }
+            }
+        }
         let loginTitleHit = ["sign in", "log in", "login", "session expired"].contains { lowerTitle.contains($0) }
         var loginSignals: [String] = []
         if hasPasswordInput && textLen < 2000 {
@@ -3974,7 +4015,7 @@ public final class ChromeBridge {
         let hasSPARoot = matchesRegex(lowerActive, #"\bid\s*=\s*["'](?:root|app|__next)["']"#)
         let hasScripts = html.lowercased().contains("<script")
         let hasContentElements = matchesRegex(lowerActive, #"<(?:h[1-3]|table|article)\b|<a\b[^>]*\bhref="#)
-        if textLen < 40 && !hasContentElements && (hasSPARoot || hasScripts) {
+        if textLen < 40 && preOrCodeLen < 40 && !hasContentElements && (hasSPARoot || hasScripts) {
             return PageStatusClassification(
                 status: "empty_shell",
                 signals: hasSPARoot ? ["empty_spa_root"] : ["short_text_with_script"],
@@ -4295,22 +4336,30 @@ public final class ChromeBridge {
             ...classifyPageStatus()
           };
           if (STRUCTURED_MODE) {
-            const secretKeyRx = /(token|secret|password|passwd|auth|cookie|session|apikey|api_key|credential|private_key)/i;
-            const redactSecrets = (val, depth = 0) => {
-              if (depth > 8 || val === null || val === undefined) return val;
-              if (typeof val !== 'object') return val;
-              if (Array.isArray(val)) return val.slice(0, 50).map(v => redactSecrets(v, depth + 1));
-              const cleanObj = {};
-              const keys = Object.keys(val);
-              for (let i = 0; i < keys.length && i < 80; i++) {
-                const k = keys[i];
-                if (secretKeyRx.test(k)) continue;
-                cleanObj[k] = redactSecrets(val[k], depth + 1);
+            const secretKeyRx = /(token|secret|password|passwd|auth|cookie|session|api[_-]?key|access[_-]?key|private[_-]?key|credential|bearer|jwt|csrf|xsrf)/i;
+            const redactSecrets = (val, depth = 0, ancestors = new Set()) => {
+              if (val === null || val === undefined || typeof val !== 'object') return val;
+              if (ancestors.has(val)) return '[CIRCULAR]';
+              if (depth >= 8) return '[MAX_DEPTH]';
+              ancestors.add(val);
+              try {
+                if (Array.isArray(val)) return val.slice(0, 50).map(v => redactSecrets(v, depth + 1, ancestors));
+                const cleanObj = {};
+                const keys = Object.keys(val);
+                for (let i = 0; i < keys.length && i < 80; i++) {
+                  const k = keys[i];
+                  if (secretKeyRx.test(k)) continue;
+                  cleanObj[k] = redactSecrets(val[k], depth + 1, ancestors);
+                }
+                return cleanObj;
+              } finally {
+                ancestors.delete(val);
               }
-              return cleanObj;
             };
             let hydrationState = null;
+            let hydrationPreview = null;
             let hydrationTruncated = false;
+            let hydrationTotalChars = 0;
             const hydParts = {};
             try {
               const nextEl = document.querySelector && document.querySelector('script#__NEXT_DATA__');
@@ -4336,12 +4385,18 @@ public final class ChromeBridge {
               }
             } catch (_) {}
             if (Object.keys(hydParts).length > 0) {
-              const rawHyd = JSON.stringify(hydParts);
-              if (rawHyd.length <= 16000) {
-                hydrationState = hydParts;
-              } else {
-                hydrationState = rawHyd.slice(0, 16000);
-                hydrationTruncated = true;
+              try {
+                const rawHyd = JSON.stringify(hydParts);
+                hydrationTotalChars = rawHyd.length;
+                if (rawHyd.length <= 16000) {
+                  hydrationState = hydParts;
+                } else {
+                  hydrationState = null;
+                  hydrationPreview = rawHyd.slice(0, 16000);
+                  hydrationTruncated = true;
+                }
+              } catch (_) {
+                hydrationState = null;
               }
             }
             const microdata = [];
@@ -4384,13 +4439,17 @@ public final class ChromeBridge {
               }
             }
             const tiers = [];
-            if (hydrationState !== null) tiers.push('hydration_state');
+            if (hydrationState !== null || hydrationPreview !== null) tiers.push('hydration_state');
             if (jsonLd.length > 0) tiers.push('json_ld');
             if (microdata.length > 0) tiers.push('microdata');
             if (tables.length > 0) tiers.push('table');
             if (text.trim().length > 0) tiers.push('text_only');
             outObj.hydration_state = hydrationState;
-            if (hydrationTruncated) outObj.hydration_truncated = true;
+            if (hydrationTruncated) {
+              outObj.hydration_truncated = true;
+              outObj.hydration_preview = hydrationPreview;
+              outObj.hydration_total_chars = hydrationTotalChars;
+            }
             outObj.microdata = microdata;
             outObj.tables = tables;
             outObj.source_tiers = tiers;
@@ -4589,7 +4648,7 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public static func buildExpectVerificationJS(_ spec: ChromeExpectSpec) -> String {
+    public static func buildExpectVerificationJS(_ spec: ChromeExpectSpec, runId: String = UUID().uuidString) -> String {
         let urlNeedle = ChromeBridge.jsStringLiteral(spec.urlContains ?? "")
         let titleNeedle = ChromeBridge.jsStringLiteral(spec.titleContains ?? "")
         let selExists = ChromeBridge.jsStringLiteral(spec.selectorExists ?? "")
@@ -4601,6 +4660,7 @@ public final class ChromeBridge {
         let textContains = ChromeBridge.jsStringLiteral(spec.textContains ?? "")
         let textAbsent = ChromeBridge.jsStringLiteral(spec.textAbsent ?? "")
         let settleMsJS = spec.settleMs.map(String.init) ?? "null"
+        let runIdJS = ChromeBridge.jsStringLiteral(runId)
         return """
         (() => {
           const href = (typeof location !== 'undefined' && location.href ? location.href : '').toLowerCase();
@@ -4682,10 +4742,14 @@ public final class ChromeBridge {
               if (found) failed.push('text_absent');
             }
             const settleMs = \(settleMsJS);
+            const expectRunId = \(runIdJS);
             if (settleMs !== null && typeof window !== 'undefined') {
               const nowPerf = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-              if (!window.__tandemMutationObs && typeof MutationObserver !== 'undefined' && document.documentElement) {
+              if (window.__tandemSettleRunId !== expectRunId) {
+                window.__tandemSettleRunId = expectRunId;
                 window.__tandemLastMutation = nowPerf;
+              }
+              if (!window.__tandemMutationObs && typeof MutationObserver !== 'undefined' && document.documentElement) {
                 try {
                   const obs = new MutationObserver(() => {
                     window.__tandemLastMutation = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
@@ -4698,7 +4762,12 @@ public final class ChromeBridge {
               }
               const idleMs = Math.max(0, Math.round(nowPerf - window.__tandemLastMutation));
               evidence.mutation_idle_ms = idleMs;
-              if (idleMs < settleMs) failed.push('settle_ms');
+              if (idleMs < settleMs) {
+                failed.push('settle_ms');
+              } else if (window.__tandemMutationObs) {
+                try { window.__tandemMutationObs.disconnect(); } catch (_) {}
+                window.__tandemMutationObs = null;
+              }
             }
             return JSON.stringify({ ok: failed.length === 0, failed_checks: failed, evidence });
           } catch (__e) {
@@ -4715,7 +4784,8 @@ public final class ChromeBridge {
         tabId: Int? = nil,
         expectedUrlContains: String? = nil
     ) throws -> [String: Any] {
-        let js = ChromeBridge.buildExpectVerificationJS(spec)
+        let runId = UUID().uuidString
+        let js = ChromeBridge.buildExpectVerificationJS(spec, runId: runId)
         let deadline = Date().addingTimeInterval(Double(spec.timeoutMs) / 1000.0)
         var lastFailed: [String] = []
         var lastEvidence: [String: Any] = [:]
@@ -5988,8 +6058,16 @@ public final class ChromeBridge {
 
         let ext = URL(fileURLWithPath: validatedPath).pathExtension.lowercased()
         let bytes = [UInt8](headData)
-        let headStr = String(decoding: headData, as: UTF8.self)
-        let trimmedLower = headStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var headStr = String(decoding: headData, as: UTF8.self)
+        if headStr.hasPrefix("\u{FEFF}") {
+            headStr.removeFirst()
+        }
+        var sniffLower = headStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while sniffLower.hasPrefix("<!--") {
+            guard let endRange = sniffLower.range(of: "-->") else { break }
+            sniffLower = String(sniffLower[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let trimmedLower = sniffLower
 
         let detected: String = {
             if bytes.count >= 5 && bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46 && bytes[4] == 0x2D {
@@ -6012,6 +6090,7 @@ public final class ChromeBridge {
                 return "parquet"
             }
             if trimmedLower.hasPrefix("<!doctype html") || trimmedLower.hasPrefix("<html") || trimmedLower.hasPrefix("<head") || trimmedLower.hasPrefix("<body") ||
+               trimmedLower.hasPrefix("<script") || trimmedLower.hasPrefix("<meta ") ||
                (trimmedLower.contains("<form") && trimmedLower.contains("<input")) {
                 return "html"
             }
@@ -6032,7 +6111,11 @@ public final class ChromeBridge {
             return "binary"
         }()
 
-        let normExpectedRaw = (expectedFormat?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? ext
+        let normExpectedRaw = (expectedFormat?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".")))
+            .flatMap { $0.isEmpty ? nil : $0 } ?? ext
         let normExpected: String = {
             switch normExpectedRaw {
             case "jpg": return "jpeg"

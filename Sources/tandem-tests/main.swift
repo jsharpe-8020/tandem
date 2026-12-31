@@ -5863,16 +5863,21 @@ private func runV35MagicScraperLessonsTests() async throws {
         const performance = { now: () => 150 };
         """
         ctx.evaluateScript(mockJS)
-        let beforeStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec))?.toString() ?? "{}"
+        let beforeStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec, runId: "run-1"))?.toString() ?? "{}"
         let beforeObj = JSONCodec.parseObject(Data(beforeStr.utf8)) ?? [:]
         ctx.evaluateScript("performance.now = () => 400;")
-        let afterStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec))?.toString() ?? "{}"
+        let afterStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec, runId: "run-1"))?.toString() ?? "{}"
         let afterObj = JSONCodec.parseObject(Data(afterStr.utf8)) ?? [:]
+        ctx.evaluateScript("performance.now = () => 450;")
+        let nextRunStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec, runId: "run-2"))?.toString() ?? "{}"
+        let nextRunObj = JSONCodec.parseObject(Data(nextRunStr.utf8)) ?? [:]
         check((beforeObj["ok"] as? Bool) == false &&
               ((beforeObj["failed_checks"] as? [String])?.contains("settle_ms") == true) &&
               (afterObj["ok"] as? Bool) == true &&
-              (((afterObj["evidence"] as? [String: Any])?["mutation_idle_ms"] as? NSNumber)?.intValue ?? 0) >= 200,
-              "MagicScraper #3a: buildExpectVerificationJS enforces mutation_idle_ms before/after settle")
+              (((afterObj["evidence"] as? [String: Any])?["mutation_idle_ms"] as? NSNumber)?.intValue ?? 0) >= 200 &&
+              (nextRunObj["ok"] as? Bool) == false &&
+              (((nextRunObj["evidence"] as? [String: Any])?["mutation_idle_ms"] as? NSNumber)?.intValue ?? -1) == 0,
+              "MagicScraper #3a: buildExpectVerificationJS enforces mutation_idle_ms and resets baseline on new runId")
     }
 
     let cdp = ChromeCDPClient()
@@ -6037,4 +6042,108 @@ private func runV35MagicScraperLessonsTests() async throws {
     let roEnable = await roSess.callTool(name: "cu_chrome", args: ["action": "downloads", "enable": true, "read_only": true])
     check(!roInspect.isError && roEnable.isError && (roEnable.payload["error_code"] as? String) == CUErrorCode.readOnlyBlocked.rawValue,
           "MagicScraper #6: read_only permits downloads(path:) inspection and blocks downloads(enable:true)")
+
+    // 7. Adversarial review regressions (#1-#9, #12)
+    // #6: classifyHTMLPageStatus edge cases
+    let pwOverflow = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Account</title></head><body><form><input class=\"overflow-hidden\" type=\"password\"></form></body></html>")
+    let pwAriaFalse = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Sign in</title></head><body><form><input aria-hidden=\"false\" type=\"password\"></form></body></html>")
+    let pwDispNone = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Docs</title></head><body><div style=\"display:none\"><input type=\"password\"></div><p>Plenty of docs text explaining features clearly.</p></body></html>")
+    let pwInlineNone = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Docs</title></head><body><input style=\"display: none\" type=\"password\"><p>Plenty of docs text explaining features clearly.</p></body></html>")
+    let preCommentSwallow = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Sign in</title></head><body><pre><!--</pre><form><input type=\"password\"></form><!-- --></body></html>")
+    let unquotedCF = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Loading</title><script src=/cdn-cgi/challenge-platform/scripts/jsd/main.js></script></head><body>Wait</body></html>")
+    let preOnlyDocs = ChromeBridge.classifyHTMLPageStatus("<html><head><title>API Ref</title></head><body><pre><code>let x = 1; // enough documentation code text to exceed forty characters easily</code></pre><script src=\"/hl.js\"></script></body></html>")
+    check(pwOverflow.status == "login_wall" &&
+          pwAriaFalse.signals.contains("visible_password_input") &&
+          pwDispNone.status == "ok" &&
+          pwInlineNone.status == "ok" &&
+          preCommentSwallow.status == "login_wall" &&
+          unquotedCF.status == "challenge" &&
+          preOnlyDocs.status == "ok",
+          "Review #6: classifyHTMLPageStatus handles overflow-hidden, aria-hidden=false, display:none, inert-before-comments, unquoted CF script, and pre-only docs")
+
+    // #1, #2, #9: deep secrets, expanded credential key regex, circular refs, and hydration_preview type stability
+    if let ctx = JSContext() {
+        let advMock = """
+        const location = { href: 'https://shop.example/adv' };
+        const circ = { ok: 1 }; circ.self = circ;
+        const window = { __INITIAL_STATE__: circ, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(0,0,0)', backgroundColor: 'rgb(255,255,255)', backgroundImage: 'none', clip: 'auto', overflow: 'visible' }) };
+        const deep = { 'x-api-key': 'xak_1', jwt: 'eyJ.a.b', bearer: 'b_1', csrf: 'c_1', 'access-key': 'ak_1', l1:{l2:{l3:{l4:{l5:{l6:{l7:{l8:{authToken:'deep_tok',password:'deep_pw'}}}}}}}} };
+        const nextEl = { id: '__NEXT_DATA__', textContent: JSON.stringify(deep) };
+        const body = { innerText: 'Product page text', children: [], ownerDocument: null };
+        const document = { title: 'Adv', body, querySelector: (s) => s === 'script#__NEXT_DATA__' ? nextEl : null, querySelectorAll: (s) => s === 'script[type="application/json"][id]' ? [nextEl] : (s === 'script' ? [nextEl] : []) };
+        body.ownerDocument = document;
+        """
+        ctx.evaluateScript(advMock)
+        let advOut = ctx.evaluateScript(ChromeBridge.extractPageScript(clean: true, structured: true))?.toString() ?? "{}"
+        check(!advOut.contains("deep_tok") && !advOut.contains("deep_pw") &&
+              !advOut.contains("xak_1") && !advOut.contains("eyJ.a.b") &&
+              !advOut.contains("b_1") && !advOut.contains("c_1") && !advOut.contains("ak_1") &&
+              advOut.contains("[MAX_DEPTH]") && advOut.contains("[CIRCULAR]"),
+              "Review #1/#2: deep secrets, expanded credential keys, and circular refs handled fail-closed")
+    }
+    if let ctx = JSContext() {
+        let truncMock = """
+        const location = { href: 'https://shop.example/big' };
+        const window = { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(0,0,0)', backgroundColor: 'rgb(255,255,255)', backgroundImage: 'none', clip: 'auto', overflow: 'visible' }) };
+        const nextEl = { id: '__NEXT_DATA__', textContent: JSON.stringify({ blob: 'z'.repeat(20000) }) };
+        const body = { innerText: 'Big hydration page', children: [], ownerDocument: null };
+        const document = { title: 'Big', body, querySelector: (s) => s === 'script#__NEXT_DATA__' ? nextEl : null, querySelectorAll: (s) => s === 'script[type="application/json"][id]' ? [nextEl] : (s === 'script' ? [nextEl] : []) };
+        body.ownerDocument = document;
+        """
+        ctx.evaluateScript(truncMock)
+        let tOut = ctx.evaluateScript(ChromeBridge.extractPageScript(clean: true, structured: true))?.toString() ?? "{}"
+        let tObj = JSONCodec.parseObject(Data(tOut.utf8)) ?? [:]
+        check((tObj["hydration_truncated"] as? Bool) == true &&
+              (tObj["hydration_state"] is NSNull) &&
+              ((tObj["hydration_preview"] as? String)?.count == 16000) &&
+              ((tObj["hydration_total_chars"] as? Int) ?? 0) > 16000,
+              "Review #9: >16KB hydration keeps hydration_state null and emits hydration_preview + total chars")
+    }
+
+    // #4, #5: leading-dot expected_format, UTF-8 BOM, comment-prefixed HTML, and <script> redirect CSV
+    let dotCsvRec = try ChromeBridge.inspectDownloadedFile(path: badCSV, expectedFormat: ".csv")
+    let dotPdfRec = try ChromeBridge.inspectDownloadedFile(path: fakePDF, expectedFormat: ".pdf")
+    let bomHtmlPath = "\(tmpDlDir)/bom.csv"
+    try? Data("\u{FEFF}<!doctype html><html><head><title>Sign in</title></head><body><input type=\"password\"></body></html>".utf8).write(to: URL(fileURLWithPath: bomHtmlPath))
+    let cmtHtmlPath = "\(tmpDlDir)/cmt.csv"
+    try? Data("<!-- proxy --><html><head><title>Login</title></head><body><input type=\"password\"></body></html>".utf8).write(to: URL(fileURLWithPath: cmtHtmlPath))
+    let jsRedirPath = "\(tmpDlDir)/redir.csv"
+    try? Data("<script>location.href='/login';</script>".utf8).write(to: URL(fileURLWithPath: jsRedirPath))
+    let bomRec = try ChromeBridge.inspectDownloadedFile(path: bomHtmlPath)
+    let cmtRec = try ChromeBridge.inspectDownloadedFile(path: cmtHtmlPath)
+    let jsRedirRec = try ChromeBridge.inspectDownloadedFile(path: jsRedirPath)
+    check((dotCsvRec["quarantined"] as? Bool) == true &&
+          (dotPdfRec["quarantined"] as? Bool) == true &&
+          (bomRec["detected_format"] as? String) == "html" && (bomRec["quarantined"] as? Bool) == true &&
+          (cmtRec["detected_format"] as? String) == "html" && (cmtRec["quarantined"] as? Bool) == true &&
+          (jsRedirRec["detected_format"] as? String) == "html" && (jsRedirRec["quarantined"] as? Bool) == true,
+          "Review #4/#5: leading-dot expected_format, UTF-8 BOM, comment-prefixed HTML, and script redirects are quarantined")
+
+    // #8: RFC 6901 "/" empty key and rejecting "01" / "+0" array indices
+    let rfcStore = OutputGuard.SpillStore(maxEntries: 4, outputsDir: tmpSpillDir)
+    let rfcJSON = JSONCodec.stringify(["": "EMPTY_KEY_VALUE", "items": ["zero", "one"], "pad": String(repeating: "x", count: 400)], pretty: false)
+    let rfcTrunc = OutputGuard.truncateIfNeeded(rfcJSON, maxBytes: 256, label: "rfc", outputsDir: tmpSpillDir, spillStore: rfcStore)
+    if let rsid = rfcTrunc.spillId {
+        let emptyKeyRes = try rfcStore.read(spillId: rsid, jsonPointer: "/")
+        var leadZeroFailed = false
+        do { _ = try rfcStore.read(spillId: rsid, jsonPointer: "/items/01") } catch { leadZeroFailed = true }
+        var plusZeroFailed = false
+        do { _ = try rfcStore.read(spillId: rsid, jsonPointer: "/items/+0") } catch { plusZeroFailed = true }
+        check((emptyKeyRes["content"] as? String) == "EMPTY_KEY_VALUE" && leadZeroFailed && plusZeroFailed,
+              "Review #8: SpillStore RFC 6901 resolves '/' to empty key and rejects '01'/'+0' array indices")
+    } else {
+        check(false, "Review #8: expected SpillStore receipt")
+    }
+
+    // #12: non-object MCP arguments rejected with INVALID_PARAMS
+    let strArgsLine = #"{"jsonrpc":"2.0","id":78,"method":"tools/call","params":{"name":"cu_chrome","arguments":"not-an-object"}}"#
+    let strArgsRespStr = await server.handleJSONLine(strArgsLine) ?? ""
+    let strArgsResp = JSONCodec.parseObject(Data(strArgsRespStr.utf8)) ?? [:]
+    let strArgsRes = (strArgsResp["result"] as? [String: Any]) ?? [:]
+    let strArgsText = (((strArgsRes["content"] as? [[String: Any]])?.first)?["text"] as? String) ?? "{}"
+    let strArgsPayload = JSONCodec.parseObject(Data(strArgsText.utf8)) ?? [:]
+    check((strArgsRes["isError"] as? Bool) == true &&
+          (strArgsPayload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+          ((strArgsPayload["message"] as? String)?.contains("must be a JSON object") == true),
+          "Review #12: non-object MCP arguments rejected immediately with INVALID_PARAMS")
 }

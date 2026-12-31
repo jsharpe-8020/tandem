@@ -4089,6 +4089,12 @@ public final class CUSession {
                     let s = (hyd as? String) ?? JSONCodec.stringify(hyd, pretty: false)
                     if !s.isEmpty { pageParts.append(s) }
                 }
+                if let hp = out["hydration_preview"] as? String, !hp.isEmpty {
+                    pageParts.append(hp)
+                }
+                if let md = out["microdata"] {
+                    pageParts.append(JSONCodec.stringify(md, pretty: false))
+                }
                 if let tbls = out["tables"] {
                     pageParts.append(JSONCodec.stringify(tbls, pretty: false))
                 }
@@ -4355,6 +4361,12 @@ public final class CUSession {
                     if let hyd = resObj["hydration_state"] {
                         let s = (hyd as? String) ?? JSONCodec.stringify(hyd, pretty: false)
                         if !s.isEmpty { scanParts.append(s) }
+                    }
+                    if let hp = resObj["hydration_preview"] as? String, !hp.isEmpty {
+                        scanParts.append(hp)
+                    }
+                    if let md = resObj["microdata"] {
+                        scanParts.append(JSONCodec.stringify(md, pretty: false))
                     }
                     if let tbls = resObj["tables"] {
                         scanParts.append(JSONCodec.stringify(tbls, pretty: false))
