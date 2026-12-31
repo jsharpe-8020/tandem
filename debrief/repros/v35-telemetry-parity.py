@@ -7,12 +7,15 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
+root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 _tmp_dir = tempfile.TemporaryDirectory(prefix="tdm-parity-")
 scratch = Path(_tmp_dir.name)
 bin_path = root / "scratch" / "build" / "debug" / "tandem"
 if not bin_path.exists():
     bin_path = root / ".build" / "release" / "tandem"
+if not bin_path.exists():
+    print(f"ERROR: tandem binary not found under {root} (run `make build` first).", file=sys.stderr)
+    sys.exit(1)
 scratch.mkdir(parents=True, exist_ok=True)
 home = scratch / "home"
 home.mkdir(parents=True, exist_ok=True)

@@ -5239,6 +5239,114 @@ func runV35PondInsightsTests() throws {
         abs(tieNet - 2.5) < 0.001,
         "v3.5 review #7b: net_seconds equals rounded components (got \(tieNet), want 2.5)"
     )
+
+    // v3.5 review round 2 regressions (#1-#9)
+    // #1 & #5: resolveHomeOverride rejects missing/empty/flag values, supports --home=, resolves relative paths
+    if case .failure = TandemInstaller.resolveHomeOverride(args: ["--home"], env: [:]) {
+        check(true, "v3.5 r2 #1: missing --home rejected")
+    } else {
+        check(false, "v3.5 r2 #1: missing --home should fail")
+    }
+    if case .failure = TandemInstaller.resolveHomeOverride(args: ["--home", ""], env: [:]) {
+        check(true, "v3.5 r2 #5: empty --home rejected")
+    } else {
+        check(false, "v3.5 r2 #5: empty --home should fail")
+    }
+    if case .failure = TandemInstaller.resolveHomeOverride(args: ["--home", "--no-launchd"], env: [:]) {
+        check(true, "v3.5 r2 #5: flag-like --home rejected")
+    } else {
+        check(false, "v3.5 r2 #5: flag-like --home should fail")
+    }
+    if case .failure = TandemInstaller.resolveHomeOverride(args: [], env: ["TANDEM_HOME": ""]) {
+        check(true, "v3.5 r2 #1: empty TANDEM_HOME rejected")
+    } else {
+        check(false, "v3.5 r2 #1: empty TANDEM_HOME should fail")
+    }
+    if case .success(let eqPath) = TandemInstaller.resolveHomeOverride(args: ["--home=/tmp/tdm-eq-home"], env: [:]) {
+        check(eqPath == "/tmp/tdm-eq-home", "v3.5 r2 #1: --home=<path> parsed")
+    } else {
+        check(false, "v3.5 r2 #1: --home=<path> should succeed")
+    }
+    if case .success(let relPath) = TandemInstaller.resolveHomeOverride(args: ["--home", "./relhome"], env: [:]) {
+        check(relPath?.hasPrefix("/") == true && relPath?.hasSuffix("/relhome") == true, "v3.5 r2 #5: relative --home resolved absolute")
+    } else {
+        check(false, "v3.5 r2 #5: relative --home should succeed")
+    }
+
+    // #2: unclosed legacy marker does not strip foreign [mcp_servers.computer-use], -helper, or unrelated keys
+    let unclosedForeign = """
+    # agy-cu:start
+    [mcp_servers.agy-cu]
+    command = "/old/agy-cu"
+    [mcp_servers.computer-use]
+    command = "/usr/local/bin/foreign"
+    [mcp_servers.computer-use-helper]
+    command = "/usr/local/bin/helper"
+    model = "o3"
+    """
+    let strippedUnclosed = TandemInstaller.editCodexTOML(unclosedForeign, targetBin: "/x/tandem", on: false)
+    check(TandemInstaller.hasForeignCodexServer(strippedUnclosed), "v3.5 r2 #2: unclosed legacy marker preserves foreign computer-use")
+    check(strippedUnclosed.contains("[mcp_servers.computer-use-helper]"), "v3.5 r2 #2: unclosed legacy marker preserves sibling -helper")
+    check(strippedUnclosed.contains("model = \"o3\""), "v3.5 r2 #2: unclosed legacy marker preserves model key")
+
+    // #3: valid TOML forms detected by hasForeignCodexServer
+    let foreignTomlForms = [
+        "[mcp_servers]\ncomputer-use = { command = \"/other\" }\n",
+        "mcp_servers.computer-use  = { command = \"/other\" }\n",
+        "[ mcp_servers.computer-use ]\ncommand = \"/other\"\n",
+        "mcp_servers . computer-use . command = \"/other\"\n",
+        "[\"mcp_servers\".computer-use]\ncommand = \"/other\"\n",
+        "mcp_servers = { computer-use = { command = \"/other\" } }\n"
+    ]
+    for (i, sample) in foreignTomlForms.enumerated() {
+        check(TandemInstaller.hasForeignCodexServer(sample), "v3.5 r2 #3.\(i): detects foreign TOML form")
+    }
+    // #8: multiline strings containing [mcp_servers.computer-use] must not false-positive
+    let multilineBasic = "prompt = \"\"\"\nExample:\n[mcp_servers.computer-use]\ncommand = \"/other\"\n\"\"\"\n"
+    let multilineLiteral = "prompt = '''\nExample:\n[mcp_servers.computer-use]\ncommand = '/other'\n'''\n"
+    check(!TandemInstaller.hasForeignCodexServer(multilineBasic), "v3.5 r2 #8: ignores basic multiline string")
+    check(!TandemInstaller.hasForeignCodexServer(multilineLiteral), "v3.5 r2 #8: ignores literal multiline string")
+
+    // #4, #7, #9: Hermes YAML hardening
+    let hermesComment = "mcp_servers:\n  computer-use:\n    command: \"/usr/local/bin/other\" # old /computer-use/bin/tandem\n    args: []\n"
+    if case .failure = TandemInstaller.editHermesYAML(hermesComment, targetBin: "/x/computer-use/bin/tandem", on: true) {
+        check(true, "v3.5 r2 #4a: refuses foreign Hermes entry with tandem in comment")
+    } else {
+        check(false, "v3.5 r2 #4a: should refuse foreign Hermes comment spoof")
+    }
+    let hermesNested = "mcp_servers:\n  computer-use:\n    command: \"/usr/local/bin/other\"\n    env:\n      command: \"/x/computer-use/bin/tandem\"\n"
+    if case .failure = TandemInstaller.editHermesYAML(hermesNested, targetBin: "/x/computer-use/bin/tandem", on: true) {
+        check(true, "v3.5 r2 #4b: refuses foreign Hermes entry with nested env.command")
+    } else {
+        check(false, "v3.5 r2 #4b: should refuse foreign Hermes nested env.command")
+    }
+    if case .failure = TandemInstaller.editHermesYAML("\"mcp_servers\":\n  foo:\n    command: bar\n", targetBin: "/x/tandem", on: true) {
+        check(true, "v3.5 r2 #7a: refuses quoted top-level mcp_servers")
+    } else {
+        check(false, "v3.5 r2 #7a: should refuse quoted top-level mcp_servers")
+    }
+    if case .failure = TandemInstaller.editHermesYAML("mcp_servers:\n- foo\n", targetBin: "/x/tandem", on: true) {
+        check(true, "v3.5 r2 #7b: refuses sequence mcp_servers")
+    } else {
+        check(false, "v3.5 r2 #7b: should refuse sequence mcp_servers")
+    }
+    let bareUntouched = "mcp_servers:\nother_key: 123\n"
+    if case .success(let res) = TandemInstaller.editHermesYAML(bareUntouched, targetBin: "/x/tandem", on: false) {
+        check(res == bareUntouched, "v3.5 r2 #7c: uninstall leaves bare mcp_servers untouched when nothing removed")
+    } else {
+        check(false, "v3.5 r2 #7c: uninstall on bare mcp_servers should succeed unchanged")
+    }
+    if case .failure = TandemInstaller.editHermesYAML("mcp_servers:\n  \"computer-use\" :\n    command: \"/other\"\n", targetBin: "/x/tandem", on: true) {
+        check(true, "v3.5 r2 #9: refuses quoted key with space before colon")
+    } else {
+        check(false, "v3.5 r2 #9: should refuse quoted key with space before colon")
+    }
+
+    // #6: non-real homeDir skips launchctl even when launchdAllowed is true
+    let fakeDaemonHome = "\(tmpBase)/daemon-home"
+    let fakeInst = TandemInstaller(homeDir: fakeDaemonHome, executablePath: "/bin/echo", repoRoot: nil, launchdAllowed: true, pathEnv: "")
+    let daemonRep = fakeInst.install(withDaemon: true, dryRun: false)
+    check(daemonRep.launchAgent == "written_no_launchd", "v3.5 r2 #6: non-real home skips launchctl (got \(daemonRep.launchAgent))")
 }
 
 @main

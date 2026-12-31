@@ -145,7 +145,14 @@ struct TandemEntrypoint {
             let withDaemon = subArgs.contains("--with-daemon")
             let purge = subArgs.contains("--purge")
             let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
-            let homeOverride = flagValue(subArgs, name: "--home")
+            let homeOverride: String?
+            switch TandemInstaller.resolveHomeOverride(args: subArgs) {
+            case .failure(let err):
+                writeStderr("tandem \(args[1]): \(err.message)")
+                exit(2)
+            case .success(let val):
+                homeOverride = val
+            }
             let repoRoot: String? = {
                 let cwd = FileManager.default.currentDirectoryPath
                 if FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) {
@@ -377,7 +384,14 @@ struct TandemEntrypoint {
                 let asJSON = subArgs.contains("--json")
                 let withDaemon = subArgs.contains("--with-daemon")
                 let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
-                let homeOverride = flagValue(subArgs, name: "--home")
+                let homeOverride: String?
+                switch TandemInstaller.resolveHomeOverride(args: subArgs) {
+                case .failure(let err):
+                    writeStderr("tandem --cli install: \(err.message)")
+                    exit(2)
+                case .success(let val):
+                    homeOverride = val
+                }
                 let cwd = FileManager.default.currentDirectoryPath
                 let repoRoot = FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent("Package.swift")) ? cwd : nil
                 let installer = homeOverride.map {
@@ -392,7 +406,14 @@ struct TandemEntrypoint {
                 let asJSON = subArgs.contains("--json")
                 let purge = subArgs.contains("--purge")
                 let noLaunchd = subArgs.contains("--no-launchd") || (ProcessInfo.processInfo.environment["NO_LAUNCHD"] != nil)
-                let homeOverride = flagValue(subArgs, name: "--home")
+                let homeOverride: String?
+                switch TandemInstaller.resolveHomeOverride(args: subArgs) {
+                case .failure(let err):
+                    writeStderr("tandem --cli uninstall: \(err.message)")
+                    exit(2)
+                case .success(let val):
+                    homeOverride = val
+                }
                 let installer = homeOverride.map {
                     TandemInstaller(homeDir: $0, launchdAllowed: !noLaunchd)
                 } ?? TandemInstaller(launchdAllowed: !noLaunchd)

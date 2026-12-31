@@ -77,6 +77,60 @@ public final class TandemInstaller {
 
     private var fm: FileManager { FileManager.default }
 
+    public struct HomeOverrideError: Error, Sendable {
+        public let message: String
+        public init(_ message: String) { self.message = message }
+    }
+
+    public static func resolveAbsolutePath(_ raw: String) -> String {
+        let expanded = (raw as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL.path
+    }
+
+    /// Strict parser for `--home <path>`, `--home=<path>`, and `TANDEM_HOME` (never silently falls back to real `~`).
+    public static func resolveHomeOverride(
+        args: [String],
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Result<String?, HomeOverrideError> {
+        var found: String?
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--home" {
+                guard i + 1 < args.count else {
+                    return .failure(HomeOverrideError("--home requires a non-empty directory path."))
+                }
+                let val = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty, !val.hasPrefix("-") else {
+                    return .failure(HomeOverrideError("--home requires a valid directory path (got '\(args[i + 1])')."))
+                }
+                found = val
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--home=") {
+                let rawVal = String(tok.dropFirst("--home=".count))
+                let val = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty, !val.hasPrefix("-") else {
+                    return .failure(HomeOverrideError("--home requires a valid directory path (got '\(rawVal)')."))
+                }
+                found = val
+            }
+            i += 1
+        }
+        if let f = found {
+            return .success(resolveAbsolutePath(f))
+        }
+        if let envHome = env["TANDEM_HOME"] {
+            let val = envHome.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else {
+                return .failure(HomeOverrideError("TANDEM_HOME is set but empty."))
+            }
+            return .success(resolveAbsolutePath(val))
+        }
+        return .success(nil)
+    }
+
     public init(
         homeDir: String = ProcessInfo.processInfo.environment["TANDEM_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory(),
         executablePath: String = CommandLine.arguments[0],
@@ -84,7 +138,7 @@ public final class TandemInstaller {
         launchdAllowed: Bool = (ProcessInfo.processInfo.environment["NO_LAUNCHD"] == nil),
         pathEnv: String = ProcessInfo.processInfo.environment["PATH"] ?? ""
     ) {
-        self.homeDir = (homeDir as NSString).expandingTildeInPath
+        self.homeDir = Self.resolveAbsolutePath(homeDir)
         self.executablePath = executablePath
         self.repoRoot = repoRoot
         self.launchdAllowed = launchdAllowed
@@ -728,89 +782,362 @@ public final class TandemInstaller {
         text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
-    private static func stripTOMLComment(_ line: String) -> String {
+    /// Stateful TOML stripper: blanks multiline `"""` / `'''` string contents and removes `#` comments outside quotes.
+    private static func stripTOMLCommentsAndMultilineStrings(_ text: String) -> [String] {
+        let chars = Array(normalizeNewlines(text))
+        var lines: [String] = []
+        var cur = ""
+        var inBasic = false
+        var inLiteral = false
+        var inMultiBasic = false
+        var inMultiLiteral = false
+        var inComment = false
+        var escaped = false
+        var i = 0
+
+        func startsTriple(at idx: Int, quote: Character) -> Bool {
+            idx + 2 < chars.count && chars[idx] == quote && chars[idx + 1] == quote && chars[idx + 2] == quote
+        }
+
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\n" {
+                lines.append(cur)
+                cur = ""
+                inComment = false
+                inBasic = false
+                inLiteral = false
+                escaped = false
+                i += 1
+                continue
+            }
+            if inComment {
+                i += 1
+                continue
+            }
+            if inMultiBasic {
+                if escaped {
+                    escaped = false
+                    i += 1
+                    continue
+                }
+                if ch == "\\" {
+                    escaped = true
+                    i += 1
+                    continue
+                }
+                if startsTriple(at: i, quote: "\"") {
+                    inMultiBasic = false
+                    cur.append("\"\"")
+                    i += 3
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inMultiLiteral {
+                if startsTriple(at: i, quote: "'") {
+                    inMultiLiteral = false
+                    cur.append("''")
+                    i += 3
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inBasic {
+                cur.append(ch)
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inBasic = false
+                }
+                i += 1
+                continue
+            }
+            if inLiteral {
+                cur.append(ch)
+                if ch == "'" {
+                    inLiteral = false
+                }
+                i += 1
+                continue
+            }
+            if ch == "#" {
+                inComment = true
+                i += 1
+                continue
+            }
+            if startsTriple(at: i, quote: "\"") {
+                inMultiBasic = true
+                cur.append("\"\"")
+                i += 3
+                continue
+            }
+            if startsTriple(at: i, quote: "'") {
+                inMultiLiteral = true
+                cur.append("''")
+                i += 3
+                continue
+            }
+            if ch == "\"" {
+                inBasic = true
+                cur.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "'" {
+                inLiteral = true
+                cur.append(ch)
+                i += 1
+                continue
+            }
+            cur.append(ch)
+            i += 1
+        }
+        lines.append(cur)
+        return lines
+    }
+
+    private static func parseTOMLKeySegments(_ raw: String) -> [String]? {
+        let chars = Array(raw.trimmingCharacters(in: .whitespaces))
+        guard !chars.isEmpty else { return nil }
+        var segs: [String] = []
+        var cur = ""
         var inSingle = false
         var inDouble = false
         var escaped = false
-        var out = ""
-        for ch in line {
-            if escaped {
-                out.append(ch)
-                escaped = false
-                continue
-            }
-            if ch == "\\" && inDouble {
-                out.append(ch)
-                escaped = true
-                continue
-            }
-            if ch == "\"" && !inSingle {
-                inDouble.toggle()
-                out.append(ch)
-                continue
-            }
-            if ch == "'" && !inDouble {
-                inSingle.toggle()
-                out.append(ch)
-                continue
-            }
-            if ch == "#" && !inSingle && !inDouble {
-                break
-            }
-            out.append(ch)
+        var quoted = false
+        var sawContent = false
+
+        func flush() -> Bool {
+            let trimmed = quoted ? cur : cur.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty && !quoted { return false }
+            segs.append(trimmed)
+            cur = ""
+            quoted = false
+            sawContent = false
+            return true
         }
-        return out
+
+        for ch in chars {
+            if inDouble {
+                if escaped {
+                    cur.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                } else {
+                    cur.append(ch)
+                }
+                continue
+            }
+            if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                } else {
+                    cur.append(ch)
+                }
+                continue
+            }
+            if ch == "." {
+                if !flush() { return nil }
+                continue
+            }
+            if ch == "\"" {
+                if sawContent && !cur.trimmingCharacters(in: .whitespaces).isEmpty { return nil }
+                cur = ""
+                inDouble = true
+                quoted = true
+                sawContent = true
+                continue
+            }
+            if ch == "'" {
+                if sawContent && !cur.trimmingCharacters(in: .whitespaces).isEmpty { return nil }
+                cur = ""
+                inSingle = true
+                quoted = true
+                sawContent = true
+                continue
+            }
+            if !ch.isWhitespace {
+                if quoted { return nil }
+                sawContent = true
+            }
+            if !quoted {
+                cur.append(ch)
+            }
+        }
+        if inDouble || inSingle || escaped { return nil }
+        if !flush() { return nil }
+        return segs
     }
 
-    /// True if active (non-comment) TOML defines `[mcp_servers.computer-use]` (quoted or unquoted) or a dotted key.
-    public static func hasForeignCodexServer(_ text: String) -> Bool {
-        let normalized = normalizeNewlines(text)
-        let targetHeaders: Set<String> = [
-            "[mcp_servers.\(serverName)]",
-            "[mcp_servers.\"\(serverName)\"]",
-            "[mcp_servers.'\(serverName)']"
-        ]
-        let dottedPrefixes: [String] = [
-            "mcp_servers.\(serverName).",
-            "mcp_servers.\(serverName)=",
-            "mcp_servers.\(serverName) =",
-            "mcp_servers.\"\(serverName)\"",
-            "mcp_servers.'\(serverName)'"
-        ]
-        for rawLine in normalized.components(separatedBy: "\n") {
-            let trimmed = stripTOMLComment(rawLine).trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            if targetHeaders.contains(trimmed) { return true }
-            for prefix in dottedPrefixes where trimmed.hasPrefix(prefix) {
-                return true
+    private static func splitFirstEqualsOutsideQuotes(_ line: String) -> (String, String)? {
+        let chars = Array(line)
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if inDouble {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+                continue
             }
-            if trimmed.hasPrefix("[mcp_servers.\(serverName).")
-                || trimmed.hasPrefix("[mcp_servers.\"\(serverName)\".")
-                || trimmed.hasPrefix("[mcp_servers.'\(serverName)'.") {
-                return true
+            if inSingle {
+                if ch == "'" { inSingle = false }
+                continue
+            }
+            if ch == "\"" { inDouble = true; continue }
+            if ch == "'" { inSingle = true; continue }
+            if ch == "=" {
+                return (String(chars[..<i]), String(chars[(i + 1)...]))
+            }
+        }
+        return nil
+    }
+
+    private static func inlineTableTopLevelKeys(_ rhs: String) -> [[String]] {
+        let trimmed = rhs.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("{") else { return [] }
+        let chars = Array(trimmed.dropFirst())
+        var depth = 0
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var part = ""
+        var entries: [String] = []
+        for ch in chars {
+            if inDouble {
+                part.append(ch)
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+                continue
+            }
+            if inSingle {
+                part.append(ch)
+                if ch == "'" { inSingle = false }
+                continue
+            }
+            if ch == "\"" { inDouble = true; part.append(ch); continue }
+            if ch == "'" { inSingle = true; part.append(ch); continue }
+            if ch == "{" || ch == "[" { depth += 1; part.append(ch); continue }
+            if ch == "}" {
+                if depth == 0 {
+                    entries.append(part)
+                    break
+                }
+                depth -= 1
+                part.append(ch)
+                continue
+            }
+            if ch == "]" {
+                depth = max(0, depth - 1)
+                part.append(ch)
+                continue
+            }
+            if ch == "," && depth == 0 {
+                entries.append(part)
+                part = ""
+                continue
+            }
+            part.append(ch)
+        }
+        return entries.compactMap { entry in
+            guard let (k, _) = splitFirstEqualsOutsideQuotes(entry) else { return nil }
+            return parseTOMLKeySegments(k)
+        }
+    }
+
+    /// True if active (non-comment, non-multiline-string) TOML defines `mcp_servers.computer-use` via table header, nested key, dotted key, or inline table.
+    public static func hasForeignCodexServer(_ text: String) -> Bool {
+        let lines = stripTOMLCommentsAndMultilineStrings(text)
+        var currentTable: [String] = []
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+
+            if trimmed.hasPrefix("[[") && trimmed.hasSuffix("]]") && trimmed.count >= 4 {
+                let inner = String(trimmed.dropFirst(2).dropLast(2))
+                if let segs = parseTOMLKeySegments(inner) {
+                    currentTable = segs
+                    if segs.count >= 2 && segs[0] == "mcp_servers" && segs[1] == serverName {
+                        return true
+                    }
+                }
+                continue
+            }
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2 {
+                let inner = String(trimmed.dropFirst().dropLast())
+                if let segs = parseTOMLKeySegments(inner) {
+                    currentTable = segs
+                    if segs.count >= 2 && segs[0] == "mcp_servers" && segs[1] == serverName {
+                        return true
+                    }
+                }
+                continue
+            }
+
+            if let (lhs, rhs) = splitFirstEqualsOutsideQuotes(trimmed),
+               let keySegs = parseTOMLKeySegments(lhs) {
+                let full = currentTable + keySegs
+                if full.count >= 2 && full[0] == "mcp_servers" && full[1] == serverName {
+                    return true
+                }
+                if full == ["mcp_servers"] {
+                    for innerSegs in inlineTableTopLevelKeys(rhs) {
+                        if let first = innerSegs.first, first == serverName {
+                            return true
+                        }
+                    }
+                }
             }
         }
         return false
     }
 
     public static func editCodexTOML(_ text: String, targetBin: String, on: Bool) -> String {
-        func stripBlock(_ input: String, start: String, end: String) -> String {
+        func isExactServerHeader(_ line: String, target: String) -> Bool {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("[") && t.hasSuffix("]") && !t.hasPrefix("[[") else { return false }
+            let inner = String(t.dropFirst().dropLast())
+            guard let segs = parseTOMLKeySegments(inner) else { return false }
+            return segs == ["mcp_servers", target]
+        }
+        func isManagedKeyLine(_ line: String) -> Bool {
+            guard let (lhs, _) = splitFirstEqualsOutsideQuotes(line) else { return false }
+            let k = lhs.trimmingCharacters(in: .whitespaces)
+            return k == "command" || k == "args"
+        }
+        func stripBlock(_ input: String, start: String, end: String, expectedServer: String) -> String {
             var lines = input.components(separatedBy: "\n")
             while let sIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == start }) {
                 if let eIdx = lines[sIdx...].firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == end }) {
                     lines.removeSubrange(sIdx...eIdx)
                 } else {
-                    // Unclosed start marker: strip contiguous managed lines until blank line, unrelated [table], or EOF.
+                    // Unclosed start marker: remove ONLY the marker line and, if immediately followed by exact
+                    // `[mcp_servers.<expectedServer>]`, its contiguous `command` / `args` lines.
                     var endIdx = sIdx
-                    var idx = sIdx + 1
-                    while idx < lines.count {
-                        let t = lines[idx].trimmingCharacters(in: .whitespaces)
-                        if t.isEmpty { break }
-                        if t.hasPrefix("[") && !t.hasPrefix("[mcp_servers.\(serverName)") && !t.hasPrefix("[mcp_servers.\(legacyServerName)") {
-                            break
+                    let nextIdx = sIdx + 1
+                    if nextIdx < lines.count && isExactServerHeader(lines[nextIdx], target: expectedServer) {
+                        endIdx = nextIdx
+                        var idx = nextIdx + 1
+                        while idx < lines.count {
+                            let t = lines[idx].trimmingCharacters(in: .whitespaces)
+                            if t.isEmpty || t.hasPrefix("[") || !isManagedKeyLine(t) {
+                                break
+                            }
+                            endIdx = idx
+                            idx += 1
                         }
-                        endIdx = idx
-                        idx += 1
                     }
                     lines.removeSubrange(sIdx...endIdx)
                 }
@@ -818,8 +1145,8 @@ public final class TandemInstaller {
             return lines.joined(separator: "\n")
         }
         let normalized = normalizeNewlines(text)
-        var cleaned = stripBlock(normalized, start: legacyTomlStart, end: legacyTomlEnd)
-        cleaned = stripBlock(cleaned, start: tomlStart, end: tomlEnd)
+        var cleaned = stripBlock(normalized, start: legacyTomlStart, end: legacyTomlEnd, expectedServer: legacyServerName)
+        cleaned = stripBlock(cleaned, start: tomlStart, end: tomlEnd, expectedServer: serverName)
         while cleaned.contains("\n\n\n") {
             cleaned = cleaned.replacingOccurrences(of: "\n\n\n", with: "\n\n")
         }
@@ -875,11 +1202,60 @@ public final class TandemInstaller {
         public init(_ message: String) { self.message = message }
     }
 
+    private static func stripYAMLComment(_ line: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var out = ""
+        for ch in line {
+            if inDouble {
+                out.append(ch)
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+                continue
+            }
+            if inSingle {
+                out.append(ch)
+                if ch == "'" { inSingle = false }
+                continue
+            }
+            if ch == "\"" { inDouble = true; out.append(ch); continue }
+            if ch == "'" { inSingle = true; out.append(ch); continue }
+            if ch == "#" { break }
+            out.append(ch)
+        }
+        return out
+    }
+
+    private static func matchYAMLKey(_ line: String, name: String, indent: Int) -> (rest: String, quoted: Bool)? {
+        let prefix = String(repeating: " ", count: indent)
+        guard line.hasPrefix(prefix) else { return nil }
+        let afterIndent = String(line.dropFirst(indent))
+        let candidates: [(String, Bool)] = [
+            (name, false),
+            ("\"\(name)\"", true),
+            ("'\(name)'", true)
+        ]
+        for (tok, isQuoted) in candidates {
+            guard afterIndent.hasPrefix(tok) else { continue }
+            let afterTok = afterIndent.dropFirst(tok.count)
+            let trimmedLeft = afterTok.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmedLeft.hasPrefix(":") {
+                return (String(trimmedLeft.dropFirst()), isQuoted)
+            }
+        }
+        return nil
+    }
+
     public static func editHermesYAML(_ text: String, targetBin: String, on: Bool) -> Result<String, YAMLEditError> {
         let normalized = normalizeNewlines(text)
         let lines = normalized.isEmpty ? [] : normalized.components(separatedBy: "\n")
-        let keyIndices = lines.indices.filter { lines[$0].hasPrefix("mcp_servers:") }
-        if keyIndices.count > 1 {
+        let keyMatches = lines.indices.compactMap { idx -> (idx: Int, rest: String, quoted: Bool)? in
+            guard let m = matchYAMLKey(lines[idx], name: "mcp_servers", indent: 0) else { return nil }
+            return (idx, m.rest, m.quoted)
+        }
+        if keyMatches.count > 1 {
             return .failure(YAMLEditError("multiple top-level mcp_servers keys"))
         }
 
@@ -892,31 +1268,46 @@ public final class TandemInstaller {
         }
         let escapedCmd = targetBin.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 
-        guard let keyIdx = keyIndices.first else {
+        guard let topMatch = keyMatches.first else {
             guard on else { return .success(normalized) }
             let trimmed = normalized.trimmingCharacters(in: .newlines)
             let block = "mcp_servers:\n  \(serverName):\n    command: \"\(escapedCmd)\"\n    args: []\n"
             return .success(trimmed.isEmpty ? block : trimmed + "\n\n" + block)
         }
+        if topMatch.quoted {
+            return .failure(YAMLEditError("quoted mcp_servers key is not editable line-by-line"))
+        }
+        let keyIdx = topMatch.idx
 
-        let afterKey = String(lines[keyIdx].dropFirst("mcp_servers:".count))
+        let afterKey = stripYAMLComment(topMatch.rest)
         if isContent(afterKey) {
             return .failure(YAMLEditError("inline mcp_servers value is not editable line-by-line"))
         }
 
-        let sectionEnd = (keyIdx + 1..<lines.count).first(where: { isContent(lines[$0]) && indentOf(lines[$0]) == 0 && !lines[$0].hasPrefix("-") }) ?? lines.count
+        let sectionEnd = (keyIdx + 1..<lines.count).first(where: { idx in
+            let line = lines[idx]
+            guard isContent(line) else { return false }
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return indentOf(line) == 0 && t != "-" && !t.hasPrefix("- ")
+        }) ?? lines.count
         let contentEnd = (keyIdx + 1..<sectionEnd).reversed().first(where: { isContent(lines[$0]) }).map { $0 + 1 } ?? (keyIdx + 1)
+
+        // Reject block sequences or unindented items under `mcp_servers:` before computing child indent.
+        if (keyIdx + 1..<contentEnd).contains(where: { idx in
+            let line = lines[idx]
+            guard isContent(line) else { return false }
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return indentOf(line) == 0 || t == "-" || t.hasPrefix("- ")
+        }) {
+            return .failure(YAMLEditError("mcp_servers is not a YAML mapping"))
+        }
+
         let indent = (keyIdx + 1..<contentEnd).first(where: { isContent(lines[$0]) }).map { indentOf(lines[$0]) } ?? 2
         let indentStr = String(repeating: " ", count: indent)
         let innerStr = String(repeating: " ", count: indent * 2)
 
         func keyMatch(_ line: String, name: String) -> String? {
-            for candidate in ["\(indentStr)\(name):", "\(indentStr)\"\(name)\":", "\(indentStr)'\(name)':"] {
-                if line.hasPrefix(candidate) {
-                    return String(line.dropFirst(candidate.count))
-                }
-            }
-            return nil
+            matchYAMLKey(line, name: name, indent: indent)?.rest
         }
 
         func span(for name: String, in arr: [String], endBound: Int) -> Range<Int>? {
@@ -924,7 +1315,7 @@ public final class TandemInstaller {
             guard keyIdx + 1 < safeEnd else { return nil }
             guard let start = (keyIdx + 1..<safeEnd).first(where: {
                 guard let rest = keyMatch(arr[$0], name: name) else { return false }
-                return !isContent(rest)
+                return !isContent(stripYAMLComment(rest))
             }) else {
                 return nil
             }
@@ -934,30 +1325,38 @@ public final class TandemInstaller {
         }
 
         func sliceIsOurs(_ slice: ArraySlice<String>) -> Bool {
-            slice.contains { l in
-                let t = l.trimmingCharacters(in: .whitespaces)
-                guard t.hasPrefix("command:") else { return false }
-                let val = t.dropFirst("command:".count).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let children = slice.dropFirst().filter { isContent($0) }
+            guard let childIndent = children.map({ indentOf($0) }).min(), childIndent > indent else {
+                return false
+            }
+            return children.contains { l in
+                guard indentOf(l) == childIndent else { return false }
+                guard let m = matchYAMLKey(l, name: "command", indent: childIndent) else { return false }
+                let val = stripYAMLComment(m.rest)
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                 return val == targetBin || val.contains("/computer-use/bin/tandem") || val.contains("/computer-use/bin/agy-cu")
             }
         }
 
-        // Reject inline foreign entries (`computer-use: {}`, `"computer-use": {}`, `'computer-use': {}`).
+        // Reject inline foreign entries (`computer-use: {}`, `"computer-use": {}`, `'computer-use': {}`, `"computer-use" : {}`).
         if (keyIdx + 1..<contentEnd).contains(where: {
             guard let rest = keyMatch(lines[$0], name: serverName) else { return false }
-            return isContent(rest)
+            return isContent(stripYAMLComment(rest))
         }) {
             return .failure(YAMLEditError("inline \(serverName) entry"))
         }
 
         var out = lines
         var dynamicEnd = contentEnd
+        var removedAny = false
 
         // Migrate/remove Tandem-owned legacy `agy-cu` entry while leaving any foreign `agy-cu` untouched.
         if let legacyRange = span(for: legacyServerName, in: out, endBound: dynamicEnd),
            sliceIsOurs(out[legacyRange]) {
             out.removeSubrange(legacyRange)
             dynamicEnd -= legacyRange.count
+            removedAny = true
         }
 
         if let existingRange = span(for: serverName, in: out, endBound: dynamicEnd) {
@@ -966,6 +1365,7 @@ public final class TandemInstaller {
             }
             out.removeSubrange(existingRange)
             dynamicEnd -= existingRange.count
+            removedAny = true
         }
 
         if on {
@@ -976,8 +1376,8 @@ public final class TandemInstaller {
             ]
             let insertAt = min(keyIdx + 1, out.count)
             out.insert(contentsOf: entryLines, at: insertAt)
-        } else {
-            // If `mcp_servers:` now has zero remaining child entries, remove the bare header line so YAML is never `null`.
+        } else if removedAny {
+            // Only remove the bare `mcp_servers:` header if Tandem actually removed a child entry and zero remain.
             let newSectionEnd = (keyIdx + 1..<out.count).first(where: { isContent(out[$0]) && indentOf(out[$0]) == 0 && !out[$0].hasPrefix("-") }) ?? out.count
             let hasRemaining = (keyIdx + 1..<newSectionEnd).contains(where: { isContent(out[$0]) })
             if !hasRemaining {
@@ -1056,7 +1456,7 @@ public final class TandemInstaller {
         let domain = "gui/\(getuid())"
         if !on {
             if fm.fileExists(atPath: plist) {
-                if launchdAllowed && !dryRun {
+                if launchdAllowed && isRealHome() && !dryRun {
                     _ = runCommand("/bin/launchctl", ["bootout", "\(domain)/\(Self.launchAgentLabel)"])
                 }
                 if !dryRun {
@@ -1076,7 +1476,7 @@ public final class TandemInstaller {
                 warnings.append("LaunchAgent write failed: \(error.localizedDescription)")
                 return "error"
             }
-            if launchdAllowed {
+            if launchdAllowed && isRealHome() {
                 _ = runCommand("/bin/launchctl", ["bootout", "\(domain)/\(Self.launchAgentLabel)"])
                 let rc = runCommand("/bin/launchctl", ["bootstrap", domain, plist])
                 if rc.exitCode != 0 {
