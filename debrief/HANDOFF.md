@@ -1,6 +1,6 @@
 # Hand-off: Tandem (formerly agy-computer-use)
 
-Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
+Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this folder.
 
 ## What exists
 
@@ -13,15 +13,19 @@ Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny\|install\|uninstall` |
 | Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, conservative `net_savings` (120s outlier cap, overlap dedup), `by_client`, Warm Paper `dashboard.html`, whole-tree `ps`/`top` energy & memory bench |
 | Ecosystem manifests | `plugin.json`, `mcp.json`, `.claude-plugin/`, `glama.json`, `llms.txt` | Agent Plugin 1.0.0, Claude marketplace, Glama, and LLM index manifests |
-| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 803 deterministic checks (v3.4.0 + radar hardening `#1`, `#2`, `#3`, `#5a`, `#7b` + round-2 fixes); parity probe uses `tempfile` & resolves repo root |
+| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 813 deterministic checks (v3.4.0 + radar hardening + `runHeadlessOrphanFixTests`); saved repro harness `debrief/repros/2026-12-31-headless-r1/` |
 
-## Latest pushed & installed commit (`796b3d1`, `origin/main`)
+## Latest pushed & installed commit (`3f91b86`, `origin/main`)
 
-- Round-2 hardening (`2026-12-30`): `read_only` moved before reserve/journal and covers `cu_apps`/`cu_system`;
-  `cu_scope(read_only:false)` keeps flag set; `max_bytes >= 1`, `min` cap, UTF-8 truncation in `ChromeBridge`;
-  financial verbs + word-boundary cues; pre-close `fchmod`; `ActionRunner` `intermediateStateChanged`.
-  Verified: `make test` **`803/803 passed, 0 failed`**, `scripts/install.sh` + `tandem --cli doctor`,
-  pushed `5a3378e..796b3d1`. See `debrief/sessions/2026-12-30-radar-hardening-2.md`.
+- Orphan headless Chrome fix (`2026-12-31`): `ProcessAttribution.processArguments(of:)`,
+  `ManagedHeadlessChrome.reapOrphans`, `defer { stopHeadlessChrome() }` in `headlessScrape`,
+  GUI-only `com.google.Chrome` filtering, unconditional `stopHeadlessChrome()` in `shutdownCleanup`
+  and `cu_release`, `SessionJournal.reapOrphanedSessions` integration, and `--cli doctor` update.
+  Verified: `make test` **`813/813 passed, 0 failed`**, `scripts/install.sh`, `tandem --cli doctor`,
+  pushed `98b611f..3f91b86` (alongside peer `cfa0602`). See
+  `debrief/sessions/2026-12-31-orphan-headless-chrome-fix.md`.
+- Backup zip: pending Step 5 clean-worktree backup.
+- Round-2 hardening (`2026-12-30`, `796b3d1`, `803/803`): see `debrief/sessions/2026-12-30-radar-hardening-2.md`.
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`, pushed to `origin/main`)
 
@@ -46,20 +50,14 @@ tandem --cli doctor                        # AX, Screen, Input, detected host ap
 tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 ```
 
-## Verification status (2026-12-30 PT, `31d3621`)
+## Verification status (2026-12-31 PT, `3f91b86`)
 
-- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`751/751 passed, 0 failed`**, exit `0`.
-- `v35-telemetry-parity.py`: exact Swift == Python match on `kpis`, `by_client`, `net_savings.day` (`calls=2`, `tokens_saved=210`, `net_tokens=209`, `net_seconds=2.5`), `parse_since_seconds("infh")` rejection, and clean missing-binary exit `1`.
-- Round-2 reviewer repros `#1`–`#10`: all verified fixed against `.build/release/tandem` (exit `2` on invalid `--home`/`TANDEM_HOME`, `refused_foreign` / `refused` on foreign TOML/YAML, `written_no_launchd` on non-real home).
-- Live local release install restored via `bash scripts/install.sh` (replacing debug build overwritten during review probe of `#1`) and verified with `tandem --cli doctor`.
-- External social sweep verified via `~/work/debrief/repros/verify-social-mit-sweep-2026-12-30.py`: green `ALL_PASS` (`0`, all `8` X replies + LinkedIn `#02` Comment 1 + `4` kept top-level posts); live X search `from:8020principal MIT filter:replies` returned `0` results.
-- GitHub release `v3.4.0` published: `https://github.com/jsharpe-8020/tandem/releases/tag/v3.4.0` (`Tandem.dmg` `2,952,921` bytes, `sha256:4d27dcf59ca93e1f05c1e280750eea8c53ee8eee875336e2...`); `curl -fsSIL .../releases/latest/download/Tandem.dmg` returned `HTTP/2 200`, `content-length: 2952921`.
-- Live Chrome state: GUI Chrome `PID 1271` only (leaked temp headless Chrome `PID 22577` terminated).
-- `bench_energy.py --daemon-idle --seconds 4 --interval 2`: `cpu=0.0s`, `energy_impact_mean=0.1`, `idle_wakeups_mean=7.3`, `peak_top_mem=17.0MB`, `peak_rss=24.67MB`.
-- `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored, prior SHA `9f35c10`).
-- `tandem_hog.py --no-sync`: `calls=4281 (native=1439, backfill=2842)`, `ok=96.1%`, `p50=413.39ms`.
-- `visual-qa` on `dashboard.html` (`55cac37`): `0 finding(s) across 1 page(s)`.
-- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1604-176e4a7.zip` (`2243 KB`, `113 files`, `HEAD 176e4a7`, `--no-drive`).
+- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`813/813 passed, 0 failed`**, exit `0`.
+- `bash scripts/install.sh` + `tandem --cli doctor`: exit `0`, `overall_ready: true`, `chrome_running: true`.
+- `tandem --cli reap`: exit `0`, `ok: true`, `headless_orphans_found: 0`, `headless_dirs_removed: 0`.
+- Live Chrome state: GUI Chrome `PID 1271` only; zero `/private/tmp/tandem-headless-*` dirs or `headless=new` processes.
+- Repro harness copied to `debrief/repros/2026-12-31-headless-r1/` (`run_probes.sh`, `probe_3f91b86.swift`, `argv_helper.c`).
+- Prior `2026-12-30` release checks (`v3.4.0` `Tandem.dmg`, `v35-telemetry-parity.py`, `bench_energy.py`, `visual-qa`, `tandem_hog.py`) remain in `debrief/sessions/2026-12-30-installer-hardening-and-social-sweep.md`.
 
 ## Known limits
 
