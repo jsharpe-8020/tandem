@@ -89,3 +89,7 @@ Durable facts, one line each, with the evidence that established them.
 - On macOS, `URL(fileURLWithPath:).standardizedFileURL.path` rewrites `/private/tmp` -> `/tmp` and `/private/var` -> `/var`: always call `normalizeSystemRootAlias` *after* `.standardizedFileURL.path` inside `SafeFileSink` so `lstat` symlink checks and `allowedRoots` match.
 - Founder note (2026-12-30): Tandem speeds up daily work and clears busy work fast.
 - Use `fchmod(fd, mode)` pre-close rather than post-rename `chmod(path, mode)`, and cap `networkBody` with `min(maxBytes, defaultMaxResponseBytes)` + UTF-8 byte-boundary truncation (`796b3d1`).
+
+## 2026-12-31 orphan-headless-chrome-fix
+
+- **`ManagedHeadlessChrome` lifecycle & AppleScript isolation:** `shutdownCleanup` and `cu_release` must always call `stopHeadlessChrome()`, `headlessScrape` must tear down its scratch worker via `defer`, GUI Chrome lookups (`runningGUIChromeApps`, `resolveDirectChromePid`, `resolveChromeProcess`, `--cli doctor`) must filter out `--headless` argv via `KERN_PROCARGS2`, and `SessionJournal.reapOrphanedSessions` must reap dead-parent `/private/tmp/tandem-headless-<pid>-<port>` dirs after verifying `SingletonLock` PID args (fixes `PID 27654` leak from `pid 13012` session `f589d731` that caused `NEEDS_PERMISSION` on GUI Chrome scans).

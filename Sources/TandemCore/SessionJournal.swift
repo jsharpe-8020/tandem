@@ -72,8 +72,39 @@ public final class SessionJournal: @unchecked Sendable {
         public let tabsClosed: Int
         public let tabsAlreadyClosed: Int
         public let tabsSkipped: Int
+        public let headlessOrphansFound: Int
+        public let headlessProcessesKilled: Int
+        public let headlessDirsRemoved: Int
         public let elapsedMs: Double
         public let dryRun: Bool
+
+        public init(
+            scannedJournals: Int,
+            liveSkipped: Int,
+            cleanSkipped: Int,
+            orphanedFound: Int,
+            tabsClosed: Int,
+            tabsAlreadyClosed: Int,
+            tabsSkipped: Int,
+            headlessOrphansFound: Int = 0,
+            headlessProcessesKilled: Int = 0,
+            headlessDirsRemoved: Int = 0,
+            elapsedMs: Double,
+            dryRun: Bool
+        ) {
+            self.scannedJournals = scannedJournals
+            self.liveSkipped = liveSkipped
+            self.cleanSkipped = cleanSkipped
+            self.orphanedFound = orphanedFound
+            self.tabsClosed = tabsClosed
+            self.tabsAlreadyClosed = tabsAlreadyClosed
+            self.tabsSkipped = tabsSkipped
+            self.headlessOrphansFound = headlessOrphansFound
+            self.headlessProcessesKilled = headlessProcessesKilled
+            self.headlessDirsRemoved = headlessDirsRemoved
+            self.elapsedMs = elapsedMs
+            self.dryRun = dryRun
+        }
 
         public func toDict() -> [String: Any] {
             [
@@ -86,6 +117,9 @@ public final class SessionJournal: @unchecked Sendable {
                 "tabs_closed": tabsClosed,
                 "tabs_already_closed": tabsAlreadyClosed,
                 "tabs_skipped": tabsSkipped,
+                "headless_orphans_found": headlessOrphansFound,
+                "headless_processes_killed": headlessProcessesKilled,
+                "headless_dirs_removed": headlessDirsRemoved,
                 "elapsed_ms": (elapsedMs * 1000).rounded() / 1000
             ]
         }
@@ -402,18 +436,30 @@ public final class SessionJournal: @unchecked Sendable {
     }
 
     /// Scan `journalDir` for dead-PID sessions missing `session_end`, safely sweep their unpinned
-    /// ephemeral Chrome tabs (with `checkUserViewing: true`), and remove reaped journals.
+    /// ephemeral Chrome tabs (with `checkUserViewing: true`), reap orphaned headless Chrome workers,
+    /// and remove reaped journals.
     public static func reapOrphanedSessions(
         journalDir: String = SessionJournal.defaultDir,
         chromeBridge: ChromeBridge? = ChromeBridge(),
-        dryRun: Bool = false
+        dryRun: Bool = false,
+        headlessTmpDir: String? = nil
     ) -> ReapReport {
         let t0 = CFAbsoluteTimeGetCurrent()
+        let effectiveHeadlessDir = headlessTmpDir ?? (journalDir == SessionJournal.defaultDir ? ManagedHeadlessChrome.defaultTmpDir : nil)
+        let headlessReport = effectiveHeadlessDir.map {
+            ManagedHeadlessChrome.reapOrphans(tmpDir: $0, dryRun: dryRun)
+        } ?? ManagedHeadlessChrome.HeadlessReapReport(
+            scannedDirs: 0, liveParentSkipped: 0, orphansFound: 0, processesKilled: 0, dirsRemoved: 0
+        )
+
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: journalDir) else {
             return ReapReport(
                 scannedJournals: 0, liveSkipped: 0, cleanSkipped: 0, orphanedFound: 0,
                 tabsClosed: 0, tabsAlreadyClosed: 0, tabsSkipped: 0,
+                headlessOrphansFound: headlessReport.orphansFound,
+                headlessProcessesKilled: headlessReport.processesKilled,
+                headlessDirsRemoved: headlessReport.dirsRemoved,
                 elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
                 dryRun: dryRun
             )
@@ -485,6 +531,9 @@ public final class SessionJournal: @unchecked Sendable {
             tabsClosed: tabsClosed,
             tabsAlreadyClosed: tabsAlreadyClosed,
             tabsSkipped: tabsSkipped,
+            headlessOrphansFound: headlessReport.orphansFound,
+            headlessProcessesKilled: headlessReport.processesKilled,
+            headlessDirsRemoved: headlessReport.dirsRemoved,
             elapsedMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0,
             dryRun: dryRun
         )

@@ -843,6 +843,30 @@ public final class ChromeCDPClient: @unchecked Sendable {
 /// Manages an isolated zero-focus `--headless=new` Chrome worker process on a loopback CDP port.
 /// Never touches the user's running Google Chrome or macOS WindowServer focus.
 public final class ManagedHeadlessChrome: @unchecked Sendable {
+    public static let defaultTmpDir = "/private/tmp"
+
+    public struct HeadlessReapReport: Equatable, Sendable {
+        public let scannedDirs: Int
+        public let liveParentSkipped: Int
+        public let orphansFound: Int
+        public let processesKilled: Int
+        public let dirsRemoved: Int
+
+        public init(
+            scannedDirs: Int,
+            liveParentSkipped: Int,
+            orphansFound: Int,
+            processesKilled: Int,
+            dirsRemoved: Int
+        ) {
+            self.scannedDirs = scannedDirs
+            self.liveParentSkipped = liveParentSkipped
+            self.orphansFound = orphansFound
+            self.processesKilled = processesKilled
+            self.dirsRemoved = dirsRemoved
+        }
+    }
+
     public let port: Int
     public let profileDir: String
     private var process: Process?
@@ -850,11 +874,177 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
 
     public init(port: Int = 9223, profileDir: String? = nil) {
         self.port = port
-        self.profileDir = profileDir ?? ("/private/tmp/tandem-headless-\(getpid())-\(port)")
+        self.profileDir = profileDir ?? ("\(Self.defaultTmpDir)/tandem-headless-\(getpid())-\(port)")
     }
 
     deinit {
         stop()
+    }
+
+    public static func parseProfileDirName(_ name: String) -> (parentPid: pid_t, port: Int)? {
+        let prefix = "tandem-headless-"
+        guard name.hasPrefix(prefix) else { return nil }
+        let rest = name.dropFirst(prefix.count)
+        let parts = rest.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let pidPart = parts[0]
+        let portPart = parts[1]
+        guard !pidPart.isEmpty,
+              !portPart.isEmpty,
+              pidPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let parentPid = Int32(pidPart),
+              parentPid > 0,
+              let port = Int(portPart),
+              port >= 1 && port <= 65535 else {
+            return nil
+        }
+        return (parentPid, port)
+    }
+
+    public static func parseSingletonLockTarget(_ target: String) -> pid_t? {
+        guard let dashIdx = target.lastIndex(of: "-") else { return nil }
+        let suffix = target[target.index(after: dashIdx)...]
+        guard !suffix.isEmpty,
+              suffix.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let pid = Int32(suffix),
+              pid > 1 else {
+            return nil
+        }
+        return pid
+    }
+
+    public static func isHeadlessChromeArgs(_ args: [String]) -> Bool {
+        for arg in args {
+            let lower = arg.lowercased()
+            if lower == "--headless"
+                || lower.hasPrefix("--headless=")
+                || lower.hasPrefix("--user-data-dir=/private/tmp/tandem-headless-")
+                || lower.hasPrefix("--user-data-dir=/tmp/tandem-headless-") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func matchesHeadlessProfileArgs(_ args: [String], profileDir: String) -> Bool {
+        let hasHeadlessFlag = args.contains { arg in
+            let lower = arg.lowercased()
+            return lower == "--headless" || lower.hasPrefix("--headless=")
+        }
+        guard hasHeadlessFlag else { return false }
+
+        var candidates = Set<String>([profileDir])
+        if profileDir.hasPrefix("/private/tmp/") {
+            candidates.insert("/tmp/" + profileDir.dropFirst("/private/tmp/".count))
+        } else if profileDir.hasPrefix("/tmp/") {
+            candidates.insert("/private/tmp/" + profileDir.dropFirst("/tmp/".count))
+        }
+        return args.contains { arg in
+            guard arg.hasPrefix("--user-data-dir=") else { return false }
+            let val = String(arg.dropFirst("--user-data-dir=".count))
+            return candidates.contains(val)
+        }
+    }
+
+    public static func terminateProcessSafely(_ pid: pid_t, waitSec: Double = 1.5) -> Bool {
+        guard pid > 1 else { return false }
+        _ = Darwin.kill(pid, SIGTERM)
+        let deadline = CFAbsoluteTimeGetCurrent() + waitSec
+        while CFAbsoluteTimeGetCurrent() < deadline {
+            if !SessionJournal.isProcessAlive(pid) { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        _ = Darwin.kill(pid, SIGKILL)
+        let killDeadline = CFAbsoluteTimeGetCurrent() + 0.3
+        while CFAbsoluteTimeGetCurrent() < killDeadline {
+            if !SessionJournal.isProcessAlive(pid) { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return !SessionJournal.isProcessAlive(pid)
+    }
+
+    public static func reapOrphans(
+        tmpDir: String = defaultTmpDir,
+        currentPid: pid_t = getpid(),
+        dryRun: Bool = false,
+        isProcessAlive: ((pid_t) -> Bool)? = nil,
+        processArgs: ((pid_t) -> [String]?)? = nil,
+        terminateProcess: ((pid_t) -> Bool)? = nil
+    ) -> HeadlessReapReport {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: tmpDir) else {
+            return HeadlessReapReport(
+                scannedDirs: 0,
+                liveParentSkipped: 0,
+                orphansFound: 0,
+                processesKilled: 0,
+                dirsRemoved: 0
+            )
+        }
+        let aliveFn = isProcessAlive ?? SessionJournal.isProcessAlive
+        let argsFn = processArgs ?? { ProcessAttribution.processArguments(of: $0) }
+        let terminateFn = terminateProcess ?? { Self.terminateProcessSafely($0) }
+        let myUID = Darwin.getuid()
+
+        var scannedDirs = 0
+        var liveParentSkipped = 0
+        var orphansFound = 0
+        var processesKilled = 0
+        var dirsRemoved = 0
+
+        for name in entries {
+            guard let parsed = parseProfileDirName(name) else { continue }
+            scannedDirs += 1
+            if parsed.parentPid == currentPid {
+                liveParentSkipped += 1
+                continue
+            }
+            let fullPath = (tmpDir as NSString).appendingPathComponent(name)
+            var st = stat()
+            guard Darwin.lstat(fullPath, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  st.st_uid == myUID else {
+                continue
+            }
+            if aliveFn(parsed.parentPid) {
+                liveParentSkipped += 1
+                continue
+            }
+
+            orphansFound += 1
+            var stillRunning = false
+            let lockPath = (fullPath as NSString).appendingPathComponent("SingletonLock")
+            if let dest = try? fm.destinationOfSymbolicLink(atPath: lockPath),
+               let chromePid = parseSingletonLockTarget(dest),
+               aliveFn(chromePid) {
+                let args = argsFn(chromePid) ?? []
+                if matchesHeadlessProfileArgs(args, profileDir: fullPath) {
+                    if !dryRun {
+                        if terminateFn(chromePid) {
+                            processesKilled += 1
+                        } else {
+                            stillRunning = true
+                        }
+                    }
+                }
+            }
+
+            if !dryRun && !stillRunning {
+                do {
+                    try fm.removeItem(atPath: fullPath)
+                    dirsRemoved += 1
+                } catch {}
+            }
+        }
+
+        return HeadlessReapReport(
+            scannedDirs: scannedDirs,
+            liveParentSkipped: liveParentSkipped,
+            orphansFound: orphansFound,
+            processesKilled: processesKilled,
+            dirsRemoved: dirsRemoved
+        )
     }
 
     public func start(timeoutSec: Double = 8.0) -> Bool {

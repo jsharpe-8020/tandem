@@ -5386,6 +5386,7 @@ struct TandemTestsRunner {
             try runV35PondInsightsTests()
             runCTandemFastTests()
             try await runRecursiveRadarHardeningTests()
+            runHeadlessOrphanFixTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")
@@ -5509,4 +5510,168 @@ func runRecursiveRadarHardeningTests() async throws {
     let unfiltKpis = (unfiltered["kpis"] as? [String: Any]) ?? [:]
     check((unfiltKpis["total_calls"] as? Int) == 2 && (unfiltered["self_check_excluded"] as? Int) == 0,
           "Radar #7b: computeInsights includes self_check when includeSelfCheck=true")
+}
+
+private func runHeadlessOrphanFixTests() {
+    // 1. parseProfileDirName & parseSingletonLockTarget
+    let p1 = ManagedHeadlessChrome.parseProfileDirName("tandem-headless-13012-9223")
+    check(p1?.parentPid == 13012 && p1?.port == 9223,
+          "Headless: parseProfileDirName parses valid dir name")
+    check(ManagedHeadlessChrome.parseProfileDirName("tandem-headless-0-9223") == nil &&
+          ManagedHeadlessChrome.parseProfileDirName("tandem-headless-123-0") == nil &&
+          ManagedHeadlessChrome.parseProfileDirName("tandem-headless-123-70000") == nil &&
+          ManagedHeadlessChrome.parseProfileDirName("tandem-headless-../12-9223") == nil &&
+          ManagedHeadlessChrome.parseProfileDirName("tandem-headless-123-9223-extra") == nil &&
+          ManagedHeadlessChrome.parseProfileDirName("other-123-9223") == nil,
+          "Headless: parseProfileDirName rejects invalid/traversal/out-of-range names")
+
+    check(ManagedHeadlessChrome.parseSingletonLockTarget("Mac.lan-27654") == 27654 &&
+          ManagedHeadlessChrome.parseSingletonLockTarget("my-mac-book.local-42") == 42 &&
+          ManagedHeadlessChrome.parseSingletonLockTarget("Mac.lan-1") == nil &&
+          ManagedHeadlessChrome.parseSingletonLockTarget("Mac.lan-abc") == nil &&
+          ManagedHeadlessChrome.parseSingletonLockTarget("nohyphen") == nil,
+          "Headless: parseSingletonLockTarget parses hyphenated hostnames and rejects invalid targets")
+
+    // 2. isHeadlessChromeArgs & matchesHeadlessProfileArgs
+    let hArgs = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                 "--headless=new",
+                 "--user-data-dir=/private/tmp/tandem-headless-13012-9223"]
+    let guiArgs = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                   "--user-data-dir=/Users/test/Library/Application Support/Google/Chrome"]
+    check(ManagedHeadlessChrome.isHeadlessChromeArgs(hArgs) &&
+          ManagedHeadlessChrome.isHeadlessChromeArgs(["chrome", "--headless"]) &&
+          ManagedHeadlessChrome.isHeadlessChromeArgs(["chrome", "--user-data-dir=/tmp/tandem-headless-99-9223"]) &&
+          !ManagedHeadlessChrome.isHeadlessChromeArgs(guiArgs),
+          "Headless: isHeadlessChromeArgs distinguishes headless vs GUI Chrome args")
+    check(ManagedHeadlessChrome.matchesHeadlessProfileArgs(hArgs, profileDir: "/private/tmp/tandem-headless-13012-9223") &&
+          ManagedHeadlessChrome.matchesHeadlessProfileArgs(hArgs, profileDir: "/tmp/tandem-headless-13012-9223") &&
+          !ManagedHeadlessChrome.matchesHeadlessProfileArgs(hArgs, profileDir: "/private/tmp/tandem-headless-99999-9223") &&
+          !ManagedHeadlessChrome.matchesHeadlessProfileArgs(guiArgs, profileDir: "/private/tmp/tandem-headless-13012-9223"),
+          "Headless: matchesHeadlessProfileArgs handles /tmp alias and rejects mismatched/GUI args")
+
+    // 3. reapOrphans on a real scratch directory under /private/tmp
+    let fm = FileManager.default
+    let root = "/private/tmp/tandem-headless-reaptest-\(UUID().uuidString.prefix(8))"
+    let targetDir = "\(root)-target"
+    try? fm.createDirectory(atPath: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try? fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer {
+        try? fm.removeItem(atPath: root)
+        try? fm.removeItem(atPath: targetDir)
+    }
+
+    let me = getpid()
+    let liveParentName = "tandem-headless-11111-9223"
+    let curParentName = "tandem-headless-\(me)-9223"
+    let symlinkName = "tandem-headless-22222-9223"
+    let orphanKillName = "tandem-headless-33333-9223"
+    let orphanRecycledName = "tandem-headless-44444-9223"
+    let orphanNoLockName = "tandem-headless-55555-9223"
+
+    let liveParentDir = "\(root)/\(liveParentName)"
+    let curParentDir = "\(root)/\(curParentName)"
+    let symlinkDir = "\(root)/\(symlinkName)"
+    let orphanKillDir = "\(root)/\(orphanKillName)"
+    let orphanRecycledDir = "\(root)/\(orphanRecycledName)"
+    let orphanNoLockDir = "\(root)/\(orphanNoLockName)"
+
+    for d in [liveParentDir, curParentDir, orphanKillDir, orphanRecycledDir, orphanNoLockDir] {
+        try? fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    try? fm.createSymbolicLink(atPath: symlinkDir, withDestinationPath: targetDir)
+    try? fm.createSymbolicLink(atPath: "\(orphanKillDir)/SingletonLock", withDestinationPath: "Mac.lan-70001")
+    try? fm.createSymbolicLink(atPath: "\(orphanRecycledDir)/SingletonLock", withDestinationPath: "Mac.lan-70002")
+
+    var killedPids: [pid_t] = []
+    let dryReport = ManagedHeadlessChrome.reapOrphans(
+        tmpDir: root,
+        currentPid: me,
+        dryRun: true,
+        isProcessAlive: { pid in pid == 11111 || pid == 70001 || pid == 70002 },
+        processArgs: { pid in
+            if pid == 70001 {
+                return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--headless=new", "--user-data-dir=\(orphanKillDir)"]
+            }
+            if pid == 70002 {
+                return ["/usr/bin/ssh", "example.com"]
+            }
+            return nil
+        },
+        terminateProcess: { pid in
+            killedPids.append(pid)
+            return true
+        }
+    )
+    check(dryReport.scannedDirs == 6 &&
+          dryReport.liveParentSkipped == 2 &&
+          dryReport.orphansFound == 3 &&
+          dryReport.processesKilled == 0 &&
+          dryReport.dirsRemoved == 0 &&
+          killedPids.isEmpty &&
+          fm.fileExists(atPath: orphanKillDir) &&
+          fm.fileExists(atPath: targetDir),
+          "Headless: reapOrphans dryRun classifies dirs without killing or deleting")
+
+    let realReport = ManagedHeadlessChrome.reapOrphans(
+        tmpDir: root,
+        currentPid: me,
+        dryRun: false,
+        isProcessAlive: { pid in pid == 11111 || pid == 70001 || pid == 70002 },
+        processArgs: { pid in
+            if pid == 70001 {
+                return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--headless=new", "--user-data-dir=\(orphanKillDir)"]
+            }
+            if pid == 70002 {
+                return ["/usr/bin/ssh", "example.com"]
+            }
+            return nil
+        },
+        terminateProcess: { pid in
+            killedPids.append(pid)
+            return true
+        }
+    )
+    check(realReport.orphansFound == 3 &&
+          realReport.processesKilled == 1 &&
+          realReport.dirsRemoved == 3 &&
+          killedPids == [70001] &&
+          !fm.fileExists(atPath: orphanKillDir) &&
+          !fm.fileExists(atPath: orphanRecycledDir) &&
+          !fm.fileExists(atPath: orphanNoLockDir) &&
+          fm.fileExists(atPath: liveParentDir) &&
+          fm.fileExists(atPath: curParentDir) &&
+          fm.fileExists(atPath: targetDir),
+          "Headless: reapOrphans kills only verified orphan PID, spares live/current/recycled/symlink")
+
+    // 4. SessionJournal.reapOrphanedSessions integrates headless reaping even when journalDir is missing
+    let jMissing = "/private/tmp/tandem-headless-jmissing-\(UUID().uuidString.prefix(8))"
+    let hTmp = "/private/tmp/tandem-headless-jtmp-\(UUID().uuidString.prefix(8))"
+    let hOrphan = "\(hTmp)/tandem-headless-999991-9223"
+    try? fm.createDirectory(atPath: hOrphan, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(atPath: hTmp) }
+    let jRep = SessionJournal.reapOrphanedSessions(journalDir: jMissing, chromeBridge: nil, dryRun: false, headlessTmpDir: hTmp)
+    let jDict = jRep.toDict()
+    check(jRep.headlessOrphansFound == 1 &&
+          jRep.headlessDirsRemoved == 1 &&
+          (jDict["headless_orphans_found"] as? Int) == 1 &&
+          (jDict["headless_dirs_removed"] as? Int) == 1 &&
+          !fm.fileExists(atPath: hOrphan),
+          "Headless: SessionJournal.reapOrphanedSessions reaps headless orphans even when journalDir is missing")
+
+    // 5. CUSession.shutdownCleanup stops attached ManagedHeadlessChrome and removes profileDir
+    let testProfile = "/private/tmp/tandem-headless-shutdowntest-\(UUID().uuidString.prefix(8))"
+    try? fm.createDirectory(atPath: testProfile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let worker = ManagedHeadlessChrome(port: 19297, profileDir: testProfile)
+    let bridge = ChromeBridge()
+    bridge.attachHeadlessChromeForTesting(worker)
+    let sess = CUSession(chromeBridge: bridge, startEventTap: false)
+    let existedPre = fm.fileExists(atPath: testProfile)
+    sess.shutdownCleanup(closeEphemeralTabs: false)
+    check(existedPre && !fm.fileExists(atPath: testProfile),
+          "Headless: CUSession.shutdownCleanup stops attached ManagedHeadlessChrome and deletes profileDir")
+
+    // 6. ProcessAttribution.processArguments(of: getpid()) returns non-empty argv
+    let myArgs = ProcessAttribution.processArguments(of: getpid())
+    check((myArgs?.isEmpty == false) && (myArgs?.first?.contains("tandem-tests") == true),
+          "Headless: ProcessAttribution.processArguments reads live argv for current process")
 }

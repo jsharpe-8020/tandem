@@ -83,8 +83,40 @@ public final class ChromeBridge {
     private var cachedChromePid: (pid: pid_t, at: CFAbsoluteTime)?
     private var previousDOMFingerprints: [String: (url: String, domHash: String, counts: [String: Int])] = [:]
 
+    public static func isHeadlessChromeProcess(pid: pid_t) -> Bool {
+        guard pid > 0, let args = ProcessAttribution.processArguments(of: pid) else { return false }
+        return ManagedHeadlessChrome.isHeadlessChromeArgs(args)
+    }
+
+    public static func runningGUIChromeApps() -> [NSRunningApplication] {
+        let filtered = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter {
+            !$0.isTerminated && !isHeadlessChromeProcess(pid: $0.processIdentifier)
+        }
+        let regular = filtered.filter { $0.activationPolicy == .regular }
+        let other = filtered.filter { $0.activationPolicy != .regular }
+        return regular + other
+    }
+
+    public func reapOrphanHeadlessChromeIfMultipleRunning() {
+        let count = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+            .filter { !$0.isTerminated }.count
+        guard count > 1 else { return }
+        stopHeadlessChrome()
+        _ = ManagedHeadlessChrome.reapOrphans()
+        backendLock.lock()
+        cachedChromePid = nil
+        backendLock.unlock()
+    }
+
+    public func attachHeadlessChromeForTesting(_ worker: ManagedHeadlessChrome) {
+        headlessLock.lock()
+        headlessChrome = worker
+        headlessLock.unlock()
+    }
+
     public func ensureHeadlessChrome(port: Int = 9223) -> Int? {
         guard port > 0 && port <= 65535 else { return nil }
+        _ = ManagedHeadlessChrome.reapOrphans()
         headlessLock.lock()
         if let existing = headlessChrome, existing.port == port {
             headlessLock.unlock()
@@ -126,12 +158,12 @@ public final class ChromeBridge {
         guard Self.isDirectAEEnabled else { return nil }
         let now = CFAbsoluteTimeGetCurrent()
         backendLock.lock()
-        if let c = cachedChromePid, (now - c.at) < 5.0, kill(c.pid, 0) == 0 {
+        if let c = cachedChromePid, (now - c.at) < 5.0, kill(c.pid, 0) == 0, !Self.isHeadlessChromeProcess(pid: c.pid) {
             backendLock.unlock()
             return c.pid
         }
         backendLock.unlock()
-        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first?.processIdentifier,
+        guard let pid = Self.runningGUIChromeApps().first?.processIdentifier,
               pid > 0 else { return nil }
         backendLock.lock()
         cachedChromePid = (pid, now)
@@ -1629,7 +1661,7 @@ public final class ChromeBridge {
     }
 
     public func ensureChromeLaunched(background: Bool) {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter { !$0.isTerminated }
+        let running = Self.runningGUIChromeApps()
         guard running.isEmpty else { return }
         let prevFrontApp: NSRunningApplication? = background ? AXEngine.liveFrontmostApp() : nil
         let proc = Process()
@@ -1641,7 +1673,7 @@ public final class ChromeBridge {
         proc.waitUntilExit()
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
-            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").filter { !$0.isTerminated }
+            let apps = Self.runningGUIChromeApps()
             if let app = apps.first, app.isFinishedLaunching {
                 break
             }
@@ -5616,6 +5648,9 @@ public final class ChromeBridge {
         }
         guard let activePort = ensureHeadlessChrome(port: port) else {
             throw CUError(.actionFailed, "Failed to start isolated --headless=new Chrome worker on loopback port \(port).")
+        }
+        defer {
+            stopHeadlessChrome()
         }
         guard let target = cdpClient.createTarget(url: "about:blank", port: activePort, timeoutSec: 3.0) else {
             throw CUError(.actionFailed, "Failed to open scratch tab on isolated headless Chrome worker (port \(activePort)).")

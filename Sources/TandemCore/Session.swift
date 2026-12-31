@@ -596,6 +596,7 @@ public final class CUSession {
         eventObserver.stop()
         input.watchdog.stopTap()
         input.shutdownGripHelper()
+        chromeBridge.stopHeadlessChrome()
 
         onShutdownCleanupHook?()
 
@@ -2990,9 +2991,7 @@ public final class CUSession {
             }
         }
 
-        if closeChrome {
-            chromeBridge.stopHeadlessChrome()
-        }
+        chromeBridge.stopHeadlessChrome()
         clearScope(markHardKilled: false)
         audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
         telemetry.recordSessionSummary(reason: reason)
@@ -3641,7 +3640,7 @@ public final class CUSession {
     }
 
     private func resolveChromeProcess() -> (pid: pid_t, appName: String)? {
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first(where: { !$0.isTerminated }) {
+        if let app = ChromeBridge.runningGUIChromeApps().first {
             return (app.processIdentifier, app.localizedName ?? "Google Chrome")
         }
         if let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
@@ -3650,6 +3649,7 @@ public final class CUSession {
                 guard owner == "Google Chrome",
                       let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber else { continue }
                 let pid = pid_t(pidNum.int32Value)
+                guard !ChromeBridge.isHeadlessChromeProcess(pid: pid) else { continue }
                 let app = NSRunningApplication(processIdentifier: pid)
                 if app == nil || (app?.bundleIdentifier == "com.google.Chrome" && app?.isTerminated == false) {
                     return (pid, app?.localizedName ?? "Google Chrome")
@@ -3760,6 +3760,9 @@ public final class CUSession {
             }
         }
 
+        if action != "headless_scrape" {
+            chromeBridge.reapOrphanHeadlessChromeIfMultipleRunning()
+        }
         let chromeProc = resolveChromeProcess()
         var modalSheetTitle: String? = nil
         if action == "headless_scrape" {

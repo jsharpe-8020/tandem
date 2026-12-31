@@ -264,6 +264,53 @@ public enum ProcessAttribution {
         return String(cString: buf)
     }
 
+    /// Reads the argv vector of a live process via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
+    /// Returns `nil` if the process has exited, is inaccessible, or yields malformed data.
+    public static func processArguments(of pid: pid_t) -> [String]? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        let rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+            sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
+        }
+        guard rc == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        let used = min(size, buffer.count)
+        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc > 0, argc < 4096 else {
+            return nil
+        }
+        var idx = MemoryLayout<Int32>.size
+        // Skip null-terminated exec_path
+        while idx < used && buffer[idx] != 0 {
+            idx += 1
+        }
+        // Skip padding NUL bytes before argv[0]
+        while idx < used && buffer[idx] == 0 {
+            idx += 1
+        }
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        while idx < used && args.count < Int(argc) {
+            let start = idx
+            while idx < used && buffer[idx] != 0 {
+                idx += 1
+            }
+            if idx > start {
+                args.append(String(decoding: buffer[start..<idx], as: UTF8.self))
+            } else {
+                args.append("")
+            }
+            idx += 1
+        }
+        return args.isEmpty ? nil : args
+    }
+
     private static func processName(of pid: pid_t, fallbackPath: String) -> String {
         if !fallbackPath.isEmpty {
             let base = (fallbackPath as NSString).lastPathComponent

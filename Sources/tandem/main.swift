@@ -214,7 +214,7 @@ struct TandemEntrypoint {
                 let axOk = AXIsProcessTrusted()
                 let screenOk = CGPreflightScreenCaptureAccess()
                 let inputMonOk = CGPreflightListenEventAccess()
-                let chromeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty
+                let chromeRunning = !ChromeBridge.runningGUIChromeApps().isEmpty
                 let cdpPort = ChromeCDPClient.defaultPort
                 let cdpReachable = ChromeCDPClient.isEnabled && ChromeCDPClient().isEndpointReachable(port: cdpPort)
                 var fixes: [String] = []
