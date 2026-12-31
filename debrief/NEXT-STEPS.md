@@ -1,13 +1,19 @@
 # Next steps: Tandem
 
-Updated 2026-12-31 PT. Commit `e350d2e` (`846/846`) is release-installed with all 7 `magic-scraper`-inspired controls and review fixes `#1`–`#9`, `#12`.
+Updated 2026-12-31 PT. Autopilot pass (`853/853`, `PROFILES_PASS`, `SOAK_PASS`, `HEADLESS_PASS`) is release-installed and scheduled twice daily (`09:30` & `18:30` local) with daily GitHub idea scans.
 
 ## Do next
 
-1. **Restart open MCP host sessions to pick up installed `e350d2e` — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`, `chrome_running: true`). First action: restart Antigravity/Claude/Cursor sessions hosting `tandem`.
-2. **Spill full `network_body` up to 2 MiB + attach taint metadata (deferred `#10`) — Owner: Next coding session.** Why: `ChromeBridge.networkBody` slices at 64 KB before `Session.swift` runs `OutputGuard.truncateIfNeeded` (48 KB), capping `read_spill` at 64 KB and omitting `content_trust`/`taint_boundary`. First action: inspect `ChromeBridge.swift` `networkBody` and `Session.swift` spill block; add a live CDP or unit check >64 KB.
-3. **Preserve `track_popups` diff when `expect` fails (deferred `#11`) — Owner: Next coding session.** Why: `track_popups` runs after `verifyExpect` throws, losing `opened_tab_ids`/`opened_tabs` when a popup opens and `expect` times out. First action: move the `beforePopupTabIds` diff into a helper called in both success and `catch let predErr as CUError` paths in `Session.swift`.
-4. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` holds `4,281` calls (`by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
+1. **Restart open MCP host sessions to pick up the latest installed binary — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`, `chrome_running: true`). First action: restart Antigravity/Claude/Cursor sessions hosting `tandem`.
+2. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` holds `4,281` calls (`by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
+
+## Done (2026-12-31 autopilot pass & scheduler)
+
+- Decoupled `latest_rl_hints.json` insights scan from `cu_release` / `shutdownCleanup` via coalesced `hintsQueue` (`TelemetryStore.swift`, `Session.swift`).
+- Fixed deferred `#10` (`network_body` 2 MiB `SpillStore` pass-through + `OutputGuard` taint metadata) and `#11` (`track_popups` preserved on `verifyExpect` failure).
+- Added case-insensitive `query` filter to `cu_chrome(action: "dom_snapshot")` preserving `index` and `dom_hash` (inspired by `munim-computer-use` v0.21.0).
+- Built and loaded `com.8020lab.tandem-autopilot` (`scripts/autopilot/collect_signals.py`, `scripts/autopilot/run_autopilot.sh`, `09:30` & `18:30` local, daily GitHub scan).
+- Verified `make test` (`853/853`), `make bench-soak` (`orphan_count=0`), `bash scripts/install.sh`, and `tandem --cli doctor` (`overall_ready: true`).
 
 ## Done (2026-12-31 magic-scraper controls & review fixes)
 

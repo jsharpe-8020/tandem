@@ -439,6 +439,43 @@ public final class CUSession {
         throw CUError(.confirmRequired, reason, details: details)
     }
 
+    public static func diffOpenedPopupTabs(
+        beforeTabIds: Set<Int>,
+        afterWindows: [[String: Any]]
+    ) -> (ids: [Int], tabs: [[String: Any]]) {
+        var openedIds: [Int] = []
+        var openedTabs: [[String: Any]] = []
+        for w in afterWindows {
+            if let ts = w["tabs"] as? [[String: Any]] {
+                for t in ts {
+                    if let tid = t["tab_id"] as? Int, !beforeTabIds.contains(tid) {
+                        openedIds.append(tid)
+                        var entry: [String: Any] = ["tab_id": tid]
+                        if let cw = w["chrome_window_id"] { entry["chrome_window_id"] = cw }
+                        if let u = t["url"] { entry["url"] = u }
+                        if let ti = t["title"] { entry["title"] = ti }
+                        openedTabs.append(entry)
+                    }
+                }
+            }
+        }
+        return (openedIds, openedTabs)
+    }
+
+    private func collectOpenedPopups(
+        beforeTabIds: Set<Int>,
+        sleepBrief: Bool
+    ) -> (ids: [Int], tabs: [[String: Any]]) {
+        if sleepBrief {
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+        guard let afterSnap = try? chromeBridge.tabs(),
+              let wins = afterSnap["windows"] as? [[String: Any]] else {
+            return ([], [])
+        }
+        return CUSession.diffOpenedPopupTabs(beforeTabIds: beforeTabIds, afterWindows: wins)
+    }
+
     /// Pre-click occlusion check (NOCA visual preflight): fail closed if another window covers the target point.
     public static func validatePointUnoccluded(
         point: GlobalPoint,
@@ -623,7 +660,7 @@ public final class CUSession {
         }
         journal.recordSessionEnd(reason: hardKilled ? "hard_kill" : "clean")
         telemetry.recordSessionSummary(reason: hardKilled ? "hard_kill" : "clean")
-        telemetry.flush()
+        telemetry.flush(timeoutSec: 0.5, includeHints: false)
     }
 
     // MARK: - Tool Dispatch
@@ -3000,7 +3037,7 @@ public final class CUSession {
         clearScope(markHardKilled: false)
         audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
         telemetry.recordSessionSummary(reason: reason)
-        telemetry.flush()
+        telemetry.flush(timeoutSec: 1.5, includeHints: false)
         return ToolResponse(payload: [
             "ok": true,
             "released": true,
@@ -4042,7 +4079,8 @@ public final class CUSession {
             let maxEls = try parseStrictInt(args["max_elements"]) ?? 120
             let compact = (args["compact"] as? Bool) ?? false
             let delta = (args["delta"] as? Bool) ?? false
-            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, compact: compact, delta: delta)
+            let query = args["query"] as? String
+            out = try chromeBridge.domSnapshot(maxElements: maxEls, windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, compact: compact, delta: delta, query: query)
             var scanParts: [String] = []
             if let title = out["title"] as? String { scanParts.append(title) }
             if let els = out["elements"] as? [[String: Any]] {
@@ -4331,8 +4369,8 @@ public final class CUSession {
             }
             let urlContains = args["url_contains"] as? String
             let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
-            let maxBytes = (try parseStrictInt(args["max_bytes"])) ?? 65_536
-            if maxBytes < 1 {
+            let maxBytes = try parseStrictInt(args["max_bytes"])
+            if let maxBytes, maxBytes < 1 {
                 throw CUError(.invalidParams, "cu_chrome(action:'network_body') max_bytes must be >= 1.")
             }
             let strictLimit = (args["strict_limit"] as? Bool) ?? false
@@ -4440,6 +4478,13 @@ public final class CUSession {
                 out["expect_evidence"] = evidence
             } catch let predErr as CUError {
                 var enriched = predErr.details
+                if let beforePopupTabIds {
+                    let popups = collectOpenedPopups(beforeTabIds: beforePopupTabIds, sleepBrief: false)
+                    out["opened_tab_ids"] = popups.ids
+                    out["opened_tabs"] = popups.tabs
+                    enriched["opened_tab_ids"] = popups.ids
+                    enriched["opened_tabs"] = popups.tabs
+                }
                 enriched["action_result"] = out
                 enriched["dispatch_status"] = DispatchStatus.dispatched.rawValue
                 throw CUError(predErr.code, predErr.message, details: enriched)
@@ -4447,34 +4492,14 @@ public final class CUSession {
         }
 
         if let beforePopupTabIds {
-            if expectSpec == nil {
-                Thread.sleep(forTimeInterval: 0.12)
-            }
-            var openedIds: [Int] = []
-            var openedTabs: [[String: Any]] = []
-            if let afterSnap = try? chromeBridge.tabs(), let wins = afterSnap["windows"] as? [[String: Any]] {
-                for w in wins {
-                    if let ts = w["tabs"] as? [[String: Any]] {
-                        for t in ts {
-                            if let tid = t["tab_id"] as? Int, !beforePopupTabIds.contains(tid) {
-                                openedIds.append(tid)
-                                var entry: [String: Any] = ["tab_id": tid]
-                                if let cw = w["chrome_window_id"] { entry["chrome_window_id"] = cw }
-                                if let u = t["url"] { entry["url"] = u }
-                                if let ti = t["title"] { entry["title"] = ti }
-                                openedTabs.append(entry)
-                            }
-                        }
-                    }
-                }
-            }
-            out["opened_tab_ids"] = openedIds
-            out["opened_tabs"] = openedTabs
+            let popups = collectOpenedPopups(beforeTabIds: beforePopupTabIds, sleepBrief: expectSpec == nil)
+            out["opened_tab_ids"] = popups.ids
+            out["opened_tabs"] = popups.tabs
         }
 
         // Guard oversized Chrome outputs via spill-to-file truncation + untrusted taint envelope.
         if action == "extract_page" || action == "dom_snapshot" || action == "eval" || action == "network_body" || action == "headless_scrape" {
-            if action == "extract_page" || action == "dom_snapshot" || action == "headless_scrape" {
+            if action == "extract_page" || action == "dom_snapshot" || action == "headless_scrape" || action == "network_body" {
                 OutputGuard.attachTaintMetadata(&out, source: "chrome_\(action)")
             }
             for key in ["text", "raw", "result", "body"] {

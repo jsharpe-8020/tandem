@@ -3098,6 +3098,27 @@ public final class ChromeBridge {
         """
     }
 
+    public static func filterDomSnapshotElements(_ elements: [[String: Any]], query: String) -> [[String: Any]] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return elements }
+        let textKeys = ["label", "text", "aria_label", "placeholder", "role", "tag", "name", "id", "href", "type"]
+        return elements.filter { el in
+            for key in textKeys {
+                if let val = el[key] as? String, !val.isEmpty, val.lowercased().contains(needle) {
+                    return true
+                }
+            }
+            if (el["is_secret"] as? Bool) != true,
+               let val = el["value"] as? String,
+               !val.isEmpty,
+               val != "<REDACTED>",
+               val.lowercased().contains(needle) {
+                return true
+            }
+            return false
+        }
+    }
+
     public func domSnapshot(
         maxElements: Int = 120,
         windowIndex: Int? = nil,
@@ -3105,7 +3126,8 @@ public final class ChromeBridge {
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
         compact: Bool = false,
-        delta: Bool = false
+        delta: Bool = false,
+        query: String? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
         let js = ChromeBridge.domSnapshotScript(maxElements: maxElements)
@@ -3145,6 +3167,12 @@ public final class ChromeBridge {
                 } else {
                     outputElems = annotated.elements.filter { ($0["is_new"] as? Bool) == true }
                 }
+            }
+            if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                parsed["query"] = q
+                parsed["scanned_count"] = outputElems.count
+                outputElems = ChromeBridge.filterDomSnapshotElements(outputElems, query: q)
+                parsed["matched_count"] = outputElems.count
             }
             if compact {
                 parsed.removeValue(forKey: "elements")
@@ -6225,11 +6253,73 @@ public final class ChromeBridge {
         ]
     }
 
+    public static func formatNetworkBodyResponse(
+        rawBody: String,
+        base64Encoded: Bool,
+        url: String,
+        requestId: String,
+        backend: String,
+        maxBytes: Int? = nil,
+        strictLimit: Bool = false
+    ) -> [String: Any] {
+        if let maxBytes, maxBytes <= 0 {
+            return [
+                "ok": false,
+                "action": "network_body",
+                "backend": backend,
+                "error_code": CUErrorCode.invalidParams.rawValue,
+                "message": "network_body max_bytes must be > 0 (got \(maxBytes))."
+            ]
+        }
+        let defaultCap = ChromeBridge.defaultMaxResponseBytes
+        let hardCeiling = maxBytes.map { min($0, defaultCap) } ?? defaultCap
+        if rawBody.utf8.count > defaultCap || (strictLimit && rawBody.utf8.count > hardCeiling) {
+            let cap = strictLimit ? hardCeiling : defaultCap
+            return [
+                "ok": false,
+                "action": "network_body",
+                "backend": backend,
+                "error_code": CUErrorCode.responseTooLarge.rawValue,
+                "message": "network_body payload exceeded \(cap)-byte cap (\(rawBody.utf8.count) bytes).",
+                "details": [
+                    "source": "network_body",
+                    "max_bytes": cap,
+                    "actual_bytes": rawBody.utf8.count
+                ]
+            ]
+        }
+        let truncated = rawBody.utf8.count > hardCeiling
+        let bodyOut: String = {
+            guard truncated else { return rawBody }
+            var end = rawBody.startIndex
+            var bytes = 0
+            while end < rawBody.endIndex {
+                let next = rawBody.index(after: end)
+                let step = rawBody[end..<next].utf8.count
+                if bytes + step > hardCeiling { break }
+                bytes += step
+                end = next
+            }
+            return String(rawBody[..<end])
+        }()
+        return [
+            "ok": true,
+            "action": "network_body",
+            "backend": backend,
+            "url": url,
+            "request_id": requestId,
+            "base64_encoded": base64Encoded,
+            "truncated": truncated,
+            "body_bytes": rawBody.utf8.count,
+            "body": bodyOut
+        ]
+    }
+
     public func networkBody(
         requestId: String,
         urlContains: String? = nil,
         port: Int = ChromeCDPClient.defaultPort,
-        maxBytes: Int = 65_536,
+        maxBytes: Int? = nil,
         strictLimit: Bool = false
     ) -> [String: Any] {
         guard !requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -6283,58 +6373,16 @@ public final class ChromeBridge {
                 "message": res.errorMessage ?? "Failed to read CDP response body."
             ]
         }
-        guard maxBytes > 0 else {
-            return [
-                "ok": false,
-                "action": "network_body",
-                "backend": cdpClient.lastWSBackend,
-                "error_code": CUErrorCode.invalidParams.rawValue,
-                "message": "network_body max_bytes must be > 0 (got \(maxBytes))."
-            ]
-        }
         let rawBody = res.body ?? ""
-        let defaultCap = ChromeBridge.defaultMaxResponseBytes
-        let hardCeiling = min(maxBytes, defaultCap)
-        if rawBody.utf8.count > defaultCap || (strictLimit && rawBody.utf8.count > hardCeiling) {
-            let cap = strictLimit ? hardCeiling : defaultCap
-            return [
-                "ok": false,
-                "action": "network_body",
-                "backend": cdpClient.lastWSBackend,
-                "error_code": CUErrorCode.responseTooLarge.rawValue,
-                "message": "network_body payload exceeded \(cap)-byte cap (\(rawBody.utf8.count) bytes).",
-                "details": [
-                    "source": "network_body",
-                    "max_bytes": cap,
-                    "actual_bytes": rawBody.utf8.count
-                ]
-            ]
-        }
-        let truncated = rawBody.utf8.count > hardCeiling
-        let bodyOut: String = {
-            guard truncated else { return rawBody }
-            var end = rawBody.startIndex
-            var bytes = 0
-            while end < rawBody.endIndex {
-                let next = rawBody.index(after: end)
-                let step = rawBody[end..<next].utf8.count
-                if bytes + step > hardCeiling { break }
-                bytes += step
-                end = next
-            }
-            return String(rawBody[..<end])
-        }()
-        return [
-            "ok": true,
-            "action": "network_body",
-            "backend": cdpClient.lastWSBackend,
-            "url": resolved.url,
-            "request_id": requestId,
-            "base64_encoded": res.base64Encoded,
-            "truncated": truncated,
-            "body_bytes": rawBody.utf8.count,
-            "body": bodyOut
-        ]
+        return ChromeBridge.formatNetworkBodyResponse(
+            rawBody: rawBody,
+            base64Encoded: res.base64Encoded,
+            url: resolved.url,
+            requestId: requestId,
+            backend: cdpClient.lastWSBackend,
+            maxBytes: maxBytes,
+            strictLimit: strictLimit
+        )
     }
 
     public func headlessScrape(

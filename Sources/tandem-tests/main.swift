@@ -6146,4 +6146,102 @@ private func runV35MagicScraperLessonsTests() async throws {
           (strArgsPayload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
           ((strArgsPayload["message"] as? String)?.contains("must be a JSON object") == true),
           "Review #12: non-object MCP arguments rejected immediately with INVALID_PARAMS")
+
+    // --- 2026-12-31 autopilot pass: async hints flush, #10 network_body 2 MiB spill/taint, #11 popup diff, dom_snapshot query ---
+    let tmpAsyncDir = "/private/tmp/tandem-async-hints-\(UUID().uuidString.prefix(8))"
+    try? fm.createDirectory(atPath: tmpAsyncDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpAsyncDir) }
+    let asyncEventsPath = "\(tmpAsyncDir)/events.jsonl"
+    let asyncHintsPath = "\(tmpAsyncDir)/latest_rl_hints.json"
+    let asyncStore = TelemetryStore(storePath: asyncEventsPath, hintsPath: asyncHintsPath, sessionId: "async1", distinctId: "test")
+    for i in 0..<3 {
+        asyncStore.recordToolCall(tool: "cu_chrome", action: "eval", ok: true, timingMs: Double(10 + i), backend: "direct_ae", version: "3.4.0")
+    }
+    asyncStore.recordSessionSummary(reason: "release", version: "3.4.0")
+    asyncStore.flush(timeoutSec: 1.5, includeHints: false)
+    let rawAsyncEvents = (try? String(contentsOfFile: asyncEventsPath, encoding: .utf8)) ?? ""
+    check(rawAsyncEvents.contains("\"event\":\"session_summary\""),
+          "TelemetryStore.flush(includeHints: false) flushes session_summary JSONL line immediately")
+    asyncStore.flush(timeoutSec: 2.0, includeHints: true)
+    check(fm.fileExists(atPath: asyncHintsPath),
+          "TelemetryStore.flush(includeHints: true) waits for background hintsQueue to write latest_rl_hints.json")
+
+    // #10: network_body default 2 MiB cap preserves >64 KB payload for SpillStore + taint metadata
+    let bigBody = String(repeating: "A", count: 100_000)
+    var nbBig = ChromeBridge.formatNetworkBodyResponse(
+        rawBody: bigBody,
+        base64Encoded: false,
+        url: "https://api.example.test/large.json",
+        requestId: "req-100k",
+        backend: "direct_ws",
+        maxBytes: nil,
+        strictLimit: false
+    )
+    check((nbBig["ok"] as? Bool) == true &&
+          (nbBig["truncated"] as? Bool) == false &&
+          (nbBig["body_bytes"] as? Int) == 100_000 &&
+          ((nbBig["body"] as? String)?.utf8.count == 100_000),
+          "Finding #10: formatNetworkBodyResponse(maxBytes: nil) preserves 100 KB payload without 64 KB slicing")
+    OutputGuard.attachTaintMetadata(&nbBig, source: "chrome_network_body")
+    let nbSpillStore = OutputGuard.SpillStore(maxEntries: 4, outputsDir: tmpSpillDir)
+    let nbTr = OutputGuard.truncateIfNeeded((nbBig["body"] as? String) ?? "", maxBytes: 49_152, label: "chrome-network_body-body", outputsDir: tmpSpillDir, spillStore: nbSpillStore)
+    if let sid = nbTr.spillId {
+        let nbTail = try nbSpillStore.read(spillId: sid, offset: 90_000, limit: 100)
+        check(nbTr.truncated &&
+              (nbBig["content_trust"] as? String) == "untrusted_external" &&
+              nbBig["taint_boundary"] != nil &&
+              ((nbTail["content"] as? String)?.count == 100),
+              "Finding #10: network_body >64 KB spills intact to SpillStore with taint metadata and seeks past 64 KB")
+    } else {
+        check(false, "Finding #10: expected SpillStore receipt for 100 KB network_body")
+    }
+    let nbStrict = ChromeBridge.formatNetworkBodyResponse(
+        rawBody: bigBody,
+        base64Encoded: false,
+        url: "https://api.example.test/large.json",
+        requestId: "req-strict",
+        backend: "direct_ws",
+        maxBytes: 1024,
+        strictLimit: true
+    )
+    check((nbStrict["ok"] as? Bool) == false &&
+          (nbStrict["error_code"] as? String) == CUErrorCode.responseTooLarge.rawValue,
+          "Finding #10: explicit strict_limit maxBytes still returns RESPONSE_TOO_LARGE")
+
+    // #11: diffOpenedPopupTabs isolates newly opened tab IDs and metadata
+    let popupDiff = CUSession.diffOpenedPopupTabs(
+        beforeTabIds: [101, 102],
+        afterWindows: [
+            [
+                "chrome_window_id": 9001,
+                "tabs": [
+                    ["tab_id": 101, "url": "https://a.example", "title": "A"],
+                    ["tab_id": 203, "url": "https://popup.example/auth", "title": "Popup Auth"]
+                ]
+            ]
+        ]
+    )
+    check(popupDiff.ids == [203] &&
+          popupDiff.tabs.count == 1 &&
+          (popupDiff.tabs[0]["chrome_window_id"] as? Int) == 9001 &&
+          (popupDiff.tabs[0]["url"] as? String) == "https://popup.example/auth",
+          "Finding #11: diffOpenedPopupTabs returns newly opened tab IDs and metadata")
+
+    // dom_snapshot query filter: case-insensitive, preserves original index, skips redacted/secret values
+    let sampleEls: [[String: Any]] = [
+        ["index": 0, "tag": "a", "role": "link", "label": "Home", "href": "https://site.example/"],
+        ["index": 4, "tag": "button", "role": "button", "label": "Submit Application", "placeholder": ""],
+        ["index": 7, "tag": "input", "role": "textbox", "label": "Token", "value": "secret-needle", "is_secret": true],
+        ["index": 9, "tag": "input", "role": "textbox", "label": "Notes", "value": "<REDACTED>"]
+    ]
+    let matchedSubmit = ChromeBridge.filterDomSnapshotElements(sampleEls, query: "  submit ")
+    let matchedSecret = ChromeBridge.filterDomSnapshotElements(sampleEls, query: "secret-needle")
+    let matchedRedacted = ChromeBridge.filterDomSnapshotElements(sampleEls, query: "REDACTED")
+    let queryArgCheck = MCPServer.validateToolArguments(toolName: "cu_chrome", args: ["action": "dom_snapshot", "query": "submit"])
+    check(matchedSubmit.count == 1 &&
+          (matchedSubmit[0]["index"] as? Int) == 4 &&
+          matchedSecret.isEmpty &&
+          matchedRedacted.isEmpty &&
+          queryArgCheck.ok,
+          "dom_snapshot query filters case-insensitively, preserves index, skips secret/redacted values, and validates in MCP schema")
 }

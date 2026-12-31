@@ -40,6 +40,8 @@ public final class TelemetryStore: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let writeQueue = DispatchQueue(label: "tandem.telemetry", qos: .utility)
+    private let hintsQueue = DispatchQueue(label: "tandem.telemetry.hints", qos: .background)
+    private var hintsRefreshQueued: Bool = false
     private let isoFormatter: ISO8601DateFormatter
 
     // Per-session in-memory rollup state for O(1) session_summary emission.
@@ -316,30 +318,51 @@ public final class TelemetryStore: @unchecked Sendable {
 
         if s.shouldWriteHints, let hPath = hintsPath {
             let sourcePath = path
+            // Run on writeQueue first so the session_summary JSONL append finishes before hintsQueue reads events.jsonl.
             writeQueue.async {
-                let insights = Self.computeInsights(fromPath: sourcePath)
-                let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
-                let hintsObj: [String: Any] = [
-                    "schema": "tandem-rl-hints-v1",
-                    "updated_at": s.ts,
-                    "version": version,
-                    "last_session_id": self.sessionId,
-                    "last_session_calls": s.calls,
-                    "kpis": (insights["kpis"] as? [String: Any]) ?? [:],
-                    "recommendations": Array(recs.prefix(8))
-                ]
-                Self.writeFileAtomic(JSONCodec.stringify(hintsObj, pretty: true) + "\n", to: hPath)
+                let shouldEnqueue = self.stateLock.withLock { () -> Bool in
+                    if self.hintsRefreshQueued { return false }
+                    self.hintsRefreshQueued = true
+                    return true
+                }
+                guard shouldEnqueue else { return }
+                self.hintsQueue.async {
+                    self.stateLock.withLock { self.hintsRefreshQueued = false }
+                    let insights = Self.computeInsights(fromPath: sourcePath)
+                    let recs = (insights["recommendations"] as? [[String: Any]]) ?? []
+                    let hintsObj: [String: Any] = [
+                        "schema": "tandem-rl-hints-v1",
+                        "updated_at": s.ts,
+                        "version": version,
+                        "last_session_id": self.sessionId,
+                        "last_session_calls": s.calls,
+                        "kpis": (insights["kpis"] as? [String: Any]) ?? [:],
+                        "recommendations": Array(recs.prefix(8))
+                    ]
+                    Self.writeFileAtomic(JSONCodec.stringify(hintsObj, pretty: true) + "\n", to: hPath)
+                }
             }
         }
     }
 
     /// Block briefly until queued telemetry writes hit disk (called during `cu_release`/shutdown).
-    public func flush(timeoutSec: Double = 1.5) {
-        let sem = DispatchSemaphore(value: 0)
+    /// When `includeHints` is false, returns as soon as the JSONL append finishes without blocking on full-history insights parsing.
+    public func flush(timeoutSec: Double = 1.5, includeHints: Bool = true) {
+        let totalBudget = max(0.1, min(5.0, timeoutSec))
+        let start = CFAbsoluteTimeGetCurrent()
+        let writeSem = DispatchSemaphore(value: 0)
         writeQueue.async {
-            sem.signal()
+            writeSem.signal()
         }
-        _ = sem.wait(timeout: .now() + max(0.1, min(5.0, timeoutSec)))
+        _ = writeSem.wait(timeout: .now() + totalBudget)
+        guard includeHints else { return }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let remaining = max(0.05, totalBudget - elapsed)
+        let hintsSem = DispatchSemaphore(value: 0)
+        hintsQueue.async {
+            hintsSem.signal()
+        }
+        _ = hintsSem.wait(timeout: .now() + remaining)
     }
 
     private func enqueueAppend(_ event: [String: Any], to path: String) {
