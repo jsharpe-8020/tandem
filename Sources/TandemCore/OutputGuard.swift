@@ -289,6 +289,7 @@ public enum SafeFileSink {
                 written += n
             }
         }
+        _ = Darwin.fchmod(fd, mode)
         _ = Darwin.close(fd)
         guard writeOK else {
             _ = Darwin.unlink(tmp)
@@ -298,7 +299,6 @@ public enum SafeFileSink {
             _ = Darwin.unlink(tmp)
             throw CUError(.actionFailed, "Atomic rename failed for '\(sanitizePathForError(validated))'.")
         }
-        _ = Darwin.chmod(validated, mode)
     }
 }
 

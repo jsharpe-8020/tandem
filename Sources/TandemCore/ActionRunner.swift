@@ -230,7 +230,7 @@ public final class ActionRunner {
                 finalEpoch: currentEpoch,
                 finalSnapshot: latestSnap,
                 hardKilled: error.code == .sessionReleased,
-                intermediateStateChanged: false
+                intermediateStateChanged: intermediateStateChanged || !stepResults.isEmpty
             )
         }
 

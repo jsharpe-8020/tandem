@@ -3967,8 +3967,11 @@ public final class ChromeBridge {
     /// Enforce an explicit UTF-8 byte ceiling, throwing `CUError(.responseTooLarge, ...)` instead of silently truncating.
     @discardableResult
     public static func enforceByteLimit(_ text: String, maxBytes: Int, source: String) throws -> String {
+        guard maxBytes > 0 else {
+            throw CUError(.invalidParams, "\(source) max_bytes must be > 0 (got \(maxBytes)).", details: ["source": source, "max_bytes": maxBytes])
+        }
         let actual = text.utf8.count
-        if maxBytes > 0 && actual > maxBytes {
+        if actual > maxBytes {
             throw CUError(
                 .responseTooLarge,
                 "\(source) payload exceeded \(maxBytes)-byte cap (\(actual) bytes).",
@@ -5541,10 +5544,20 @@ public final class ChromeBridge {
                 "message": res.errorMessage ?? "Failed to read CDP response body."
             ]
         }
+        guard maxBytes > 0 else {
+            return [
+                "ok": false,
+                "action": "network_body",
+                "backend": cdpClient.lastWSBackend,
+                "error_code": CUErrorCode.invalidParams.rawValue,
+                "message": "network_body max_bytes must be > 0 (got \(maxBytes))."
+            ]
+        }
         let rawBody = res.body ?? ""
-        let hardCeiling = max(maxBytes, ChromeBridge.defaultMaxResponseBytes)
-        if rawBody.utf8.count > hardCeiling || (strictLimit && rawBody.utf8.count > maxBytes) {
-            let cap = strictLimit ? maxBytes : hardCeiling
+        let defaultCap = ChromeBridge.defaultMaxResponseBytes
+        let hardCeiling = min(maxBytes, defaultCap)
+        if rawBody.utf8.count > defaultCap || (strictLimit && rawBody.utf8.count > hardCeiling) {
+            let cap = strictLimit ? hardCeiling : defaultCap
             return [
                 "ok": false,
                 "action": "network_body",
@@ -5558,8 +5571,20 @@ public final class ChromeBridge {
                 ]
             ]
         }
-        let truncated = rawBody.utf8.count > maxBytes
-        let bodyOut = truncated ? String(rawBody.prefix(maxBytes)) : rawBody
+        let truncated = rawBody.utf8.count > hardCeiling
+        let bodyOut: String = {
+            guard truncated else { return rawBody }
+            var end = rawBody.startIndex
+            var bytes = 0
+            while end < rawBody.endIndex {
+                let next = rawBody.index(after: end)
+                let step = rawBody[end..<next].utf8.count
+                if bytes + step > hardCeiling { break }
+                bytes += step
+                end = next
+            }
+            return String(rawBody[..<end])
+        }()
         return [
             "ok": true,
             "action": "network_body",

@@ -711,6 +711,31 @@ public final class CUSession {
                 source: (args["telemetry_source"] as? String)
             )
         }
+        let isReadOnlyActive = stateLock.withLock { sessionReadOnly } || Self.isReadOnlyEnvEnabled || ((args["read_only"] as? Bool) == true)
+        let isReadOnlyBlockedCall: Bool = {
+            guard isReadOnlyActive else { return false }
+            if isMutating { return true }
+            if name == "cu_apps" {
+                let act = ((args["action"] as? String) ?? "list").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return act != "list"
+            }
+            if name == "cu_system" {
+                let act = ((args["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return act != "volume_get" && act != "dark_mode_get"
+            }
+            return false
+        }()
+        if isReadOnlyBlockedCall {
+            let err = CUError(
+                .readOnlyBlocked,
+                "Read-only mode is active; mutating tool '\(name)' is blocked.",
+                details: ["read_only": true, "tool": name]
+            )
+            var errDict = err.toDictionary()
+            if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
+            emitTelemetry(ok: false, errorCode: err.code.rawValue, phases: timer.snapshot(), payload: errDict)
+            return ToolResponse(payload: errDict, isError: true)
+        }
         let idemKey: String? = {
             guard isEffectiveMut, let raw = args["idempotency_key"] as? String else { return nil }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -812,17 +837,6 @@ public final class CUSession {
             }
         }
 
-        let isReadOnlyActive = stateLock.withLock { sessionReadOnly } || Self.isReadOnlyEnvEnabled || ((args["read_only"] as? Bool) == true)
-        if isMutating && isReadOnlyActive {
-            let err = CUError(
-                .readOnlyBlocked,
-                "Read-only mode is active; mutating tool '\(name)' is blocked.",
-                details: ["read_only": true, "tool": name]
-            )
-            var errDict = err.toDictionary()
-            if isEffectiveMut { errDict["dispatch_status"] = DispatchStatus.notDispatched.rawValue }
-            return ToolResponse(payload: errDict, isError: true)
-        }
         let knownDeadEnd = (isMutating && !curBundleId.isEmpty && !preStateHash.isEmpty)
             ? stuckDetector.lookupDeadEnd(bundleId: curBundleId, stateHash: preStateHash, tool: name, targetKey: targetKey)
             : nil
@@ -1485,8 +1499,8 @@ public final class CUSession {
         scopedAXWindow = resolved.axWindow
         scopedBackground = background
         scopedWebOnly = false
-        if let ro = args["read_only"] as? Bool {
-            sessionReadOnly = ro
+        if let ro = args["read_only"] as? Bool, ro {
+            sessionReadOnly = true
         }
         watchdogTripped = false
         sessionReleasedByHardKill = false
@@ -4022,6 +4036,9 @@ public final class CUSession {
         case "extract_page":
             let cleanMode = (args["clean"] as? Bool) ?? true
             let maxBytes = try parseStrictInt(args["max_bytes"])
+            if let mb = maxBytes, mb < 1 {
+                throw CUError(.invalidParams, "cu_chrome(action:'extract_page') max_bytes must be >= 1.")
+            }
             out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode, maxBytes: maxBytes)
             var pageParts: [String] = []
             if let title = out["title"] as? String { pageParts.append(title) }
@@ -4269,6 +4286,9 @@ public final class CUSession {
             let urlContains = args["url_contains"] as? String
             let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
             let maxBytes = (try parseStrictInt(args["max_bytes"])) ?? 65_536
+            if maxBytes < 1 {
+                throw CUError(.invalidParams, "cu_chrome(action:'network_body') max_bytes must be >= 1.")
+            }
             let strictLimit = (args["strict_limit"] as? Bool) ?? false
             out = chromeBridge.networkBody(requestId: reqId, urlContains: urlContains, port: port, maxBytes: maxBytes, strictLimit: strictLimit)
             if let bodyStr = out["body"] as? String, !bodyStr.isEmpty {

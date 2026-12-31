@@ -5481,6 +5481,18 @@ func runRecursiveRadarHardeningTests() async throws {
     var capCode: CUErrorCode?
     do { try ChromeBridge.enforceByteLimit("hello!", maxBytes: 5, source: "extract_page") } catch let err as CUError { capCode = err.code }
     check(capCode == .responseTooLarge, "Radar #5a: enforceByteLimit throws RESPONSE_TOO_LARGE at cap+1")
+    var zeroCapCode: CUErrorCode?
+    do { try ChromeBridge.enforceByteLimit("hi", maxBytes: 0, source: "extract_page") } catch let err as CUError { zeroCapCode = err.code }
+    check(zeroCapCode == .invalidParams, "Radar #5a: enforceByteLimit rejects non-positive max_bytes")
+
+    for finLabel in ["Full refund", "Instant payout", "Bank transfer", "Manual debit", "Save & charge", "Yes, I want to refund $120"] {
+        check(SecurityPolicy.destructiveActionReason(label: finLabel, keyCombo: nil) != nil,
+              "Radar #2: SecurityPolicy catches non-first-word financial label '\(finLabel)'")
+    }
+    for cue in ["Confirm to withdraw.", "Settle balance now", "Remit payment", "Charge.", "Pay:"] {
+        check(SecurityPolicy.destructiveActionReason(label: "Confirm", keyCombo: nil, dialogContext: cue) != nil,
+              "Radar #2: SecurityPolicy catches dialog cue '\(cue)'")
+    }
 
     // 5. Telemetry self_check tagging and exclusion (#7b)
     let telPath = (tmpBase as NSString).appendingPathComponent("events.jsonl")

@@ -807,7 +807,7 @@ public final class SecurityPolicy: @unchecked Sendable {
     }
 
     private static let anywhereStrongActionRegex = try? NSRegularExpression(
-        pattern: #"(?i)\b(?:uninstall|factory reset|go live|unsubscribe|unfriend|deactivate|issue\s+refund|process\s+refund|send\s+payout|initiate\s+payout|release\s+payout|process\s+payout|wire\s+transfer|transfer\s+funds|charge\s+card|charge\s+customer|debit\s+account|authorize\s+payment|close (?:my |your |the )?account|cancel (?:my |your |the )?(?:subscription|membership|plan|order|account|booking)|sign out|log out|shut ?down|overwrite|replace all|move to trash)\b"#
+        pattern: #"(?i)\b(?:uninstall|factory reset|go live|unsubscribe|unfriend|deactivate|refund|payout|wire\s+transfer|transfer\s+funds|bank\s+transfer|debit|disburse|reimburse|withdraw|settle|remit|charge\s+card|charge\s+customer|authorize\s+payment|issue\s+refund|process\s+refund|send\s+payout|initiate\s+payout|release\s+payout|process\s+payout|save\s*&\s*charge|manual\s+charge|charge\s+now|close (?:my |your |the )?account|cancel (?:my |your |the )?(?:subscription|membership|plan|order|account|booking)|sign out|log out|shut ?down|overwrite|replace all|move to trash)\b"#
     )
 
     private static let firstWordActionRegex = try? NSRegularExpression(
@@ -819,11 +819,15 @@ public final class SecurityPolicy: @unchecked Sendable {
         "move to trash", "empty trash", "replace existing", "overwrite",
         "factory reset", "uninstall", "unsubscribe", "allow access",
         "delete", "remove", "erase", "format", "wipe",
-        "pay ", "payment", "checkout", "charge ", "purchase", "send ", "publish",
+        "payment", "checkout", "purchase", "send ", "publish",
         "refund", "payout", "wire", "transfer", "debit", "disburse", "reimburse",
-        "billing", "invoice", "$",
+        "withdraw", "settle", "remit", "billing", "invoice", "$",
         "sign out", "log out", "grant "
     ]
+
+    private static let dialogRiskCueWordRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:pay|charge)\b"#
+    )
 
     /// Detect high-risk destructive / financial / external-send actions requiring explicit human confirmation.
     public static func destructiveActionReason(
@@ -884,6 +888,13 @@ public final class SecurityPolicy: @unchecked Sendable {
                 .replacingOccurrences(of: "\u{2018}", with: "'")
             for phrase in dialogRiskCuePhrases where normCtx.contains(phrase) {
                 return "Generic confirmation button '\(rawLabel)' sits inside a destructive/external-commit dialog ('\(phrase.trimmingCharacters(in: .whitespaces))')."
+            }
+            if let wordRegex = dialogRiskCueWordRegex {
+                let ctxRange = NSRange(normCtx.startIndex..<normCtx.endIndex, in: normCtx)
+                if let match = wordRegex.firstMatch(in: normCtx, options: [], range: ctxRange),
+                   let r = Range(match.range, in: normCtx) {
+                    return "Generic confirmation button '\(rawLabel)' sits inside a destructive/external-commit dialog ('\(normCtx[r])')."
+                }
             }
         }
         return nil
