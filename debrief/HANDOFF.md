@@ -24,7 +24,7 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
   Verified: `make test` **`813/813 passed, 0 failed`**, `scripts/install.sh`, `tandem --cli doctor`,
   pushed `98b611f..3f91b86` (alongside peer `cfa0602`). See
   `debrief/sessions/2026-12-31-orphan-headless-chrome-fix.md`.
-- Backup zip: pending Step 5 clean-worktree backup.
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1139-3d66d86.zip` (`2369 KB`, `119 files`, `HEAD 3d66d86`, clean detached worktree, `--no-drive`).
 - Round-2 hardening (`2026-12-30`, `796b3d1`, `803/803`): see `debrief/sessions/2026-12-30-radar-hardening-2.md`.
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`, pushed to `origin/main`)
