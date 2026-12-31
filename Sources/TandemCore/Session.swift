@@ -342,7 +342,7 @@ public final class CUSession {
     ]
 
     private static let readOnlyChromeActions: Set<String> = [
-        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "network_responses", "network_body", "webmcp_list", "audit_layout"
+        "tabs", "extract_page", "dom_snapshot", "console_errors", "network_errors", "network_responses", "network_body", "webmcp_list", "audit_layout", "read_spill", "downloads"
     ]
 
     /// True when `TANDEM_READ_ONLY` (or legacy `AGY_CU_READ_ONLY`) enables hard read-only mode.
@@ -589,6 +589,7 @@ public final class CUSession {
         tabReaperTimer = nil
 
         StoragePaths.deleteFiles(pathsToDelete)
+        OutputGuard.SpillStore.shared.clear()
         input.releaseAllHeldInputs()
         scriptEngine.reset()
         clearScope(markHardKilled: hardKilled)
@@ -2885,6 +2886,7 @@ public final class CUSession {
         }
         let deletedCount = pathsToDelete.count
         StoragePaths.deleteFiles(pathsToDelete)
+        OutputGuard.SpillStore.shared.clear()
 
         var closedTabIds: [Int] = []
         var skippedTabs: [[String: Any]] = []
@@ -3851,6 +3853,24 @@ public final class CUSession {
 
         let expectedDomHash = args["expected_dom_hash"] as? String
         let expectSpec = try ChromeBridge.ChromeExpectSpec.parse(args["expect"])
+        let trackPopups = (args["track_popups"] as? Bool) ?? false
+        let actionSeq: Int? = ["navigate", "click_index", "type_index", "fill_fields", "eval", "webmcp_call"].contains(action)
+            ? chromeBridge.cdpClient.beginAction(action)
+            : nil
+        var beforePopupTabIds: Set<Int>?
+        if trackPopups && (action == "click_index" || action == "eval") {
+            if let snap = try? chromeBridge.tabs(), let wins = snap["windows"] as? [[String: Any]] {
+                var ids = Set<Int>()
+                for w in wins {
+                    if let ts = w["tabs"] as? [[String: Any]] {
+                        for t in ts {
+                            if let tid = t["tab_id"] as? Int { ids.insert(tid) }
+                        }
+                    }
+                }
+                beforePopupTabIds = ids
+            }
+        }
 
         let resolvedLeaseTabId: Int? = {
             if let lt = leaseTable, Self.mutatingChromeActions.contains(action), action != "new_tab", action != "new_window", action != "close_window" {
@@ -4038,11 +4058,12 @@ public final class CUSession {
             }
         case "extract_page":
             let cleanMode = (args["clean"] as? Bool) ?? true
+            let structuredMode = (args["structured"] as? Bool) ?? false
             let maxBytes = try parseStrictInt(args["max_bytes"])
             if let mb = maxBytes, mb < 1 {
                 throw CUError(.invalidParams, "cu_chrome(action:'extract_page') max_bytes must be >= 1.")
             }
-            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode, maxBytes: maxBytes)
+            out = try chromeBridge.extractPage(windowIndex: wIdx, tabIndex: tIdx, tabId: tabId, expectedUrlContains: expectedUrlContains, clean: cleanMode, structured: structuredMode, maxBytes: maxBytes)
             var pageParts: [String] = []
             if let title = out["title"] as? String { pageParts.append(title) }
             if let h1 = out["h1"] as? String { pageParts.append(h1) }
@@ -4056,6 +4077,15 @@ public final class CUSession {
             if let pageText = out["text"] as? String {
                 recordScreenSecrets(from: pageText, replace: true)
                 pageParts.append(pageText)
+            }
+            if structuredMode {
+                if let hyd = out["hydration_state"] {
+                    let s = (hyd as? String) ?? JSONCodec.stringify(hyd, pretty: false)
+                    if !s.isEmpty { pageParts.append(s) }
+                }
+                if let tbls = out["tables"] {
+                    pageParts.append(JSONCodec.stringify(tbls, pretty: false))
+                }
             }
             let hits = OutputGuard.annotateInjectionSignals(&out, text: pageParts.joined(separator: " "))
             if !hits.isEmpty {
@@ -4280,8 +4310,9 @@ public final class CUSession {
         case "network_responses":
             let urlContains = args["url_contains"] as? String
             let filterURL = args["filter_url"] as? String
+            let sinceActionSeq = try parseStrictInt(args["since_action_seq"])
             let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
-            out = chromeBridge.networkResponses(urlContains: urlContains, filterURL: filterURL, port: port)
+            out = chromeBridge.networkResponses(urlContains: urlContains, filterURL: filterURL, sinceActionSeq: sinceActionSeq, port: port)
         case "network_body":
             guard let reqId = args["request_id"] as? String else {
                 throw CUError(.invalidParams, "cu_chrome(action:'network_body') requires request_id.")
@@ -4306,13 +4337,23 @@ public final class CUSession {
             }
             let js = args["js"] as? String
             let captureNetwork = (args["capture_network"] as? Bool) ?? true
+            let structuredMode = (args["structured"] as? Bool) ?? false
             let waitMs = (try parseStrictInt(args["timeout_ms"])) ?? 4000
             let port = (try parseStrictInt(args["cdp_port"])) ?? 9223
-            out = try chromeBridge.headlessScrape(url: url, js: js, captureNetwork: captureNetwork, waitMs: waitMs, port: port)
+            out = try chromeBridge.headlessScrape(url: url, js: js, captureNetwork: captureNetwork, structured: structuredMode, waitMs: waitMs, port: port)
             var scanParts: [String] = []
             if let resObj = out["result"] as? [String: Any] {
                 if let t = resObj["text"] as? String { scanParts.append(t) }
                 if let h = resObj["h1"] as? String { scanParts.append(h) }
+                if structuredMode {
+                    if let hyd = resObj["hydration_state"] {
+                        let s = (hyd as? String) ?? JSONCodec.stringify(hyd, pretty: false)
+                        if !s.isEmpty { scanParts.append(s) }
+                    }
+                    if let tbls = resObj["tables"] {
+                        scanParts.append(JSONCodec.stringify(tbls, pretty: false))
+                    }
+                }
             } else if let resStr = out["result"] as? String {
                 scanParts.append(resStr)
             }
@@ -4322,6 +4363,35 @@ public final class CUSession {
                     recordPromptInjectionTaint(origin: CUSession.originOfURL(out["url"] as? String), signals: hits)
                 }
             }
+        case "read_spill":
+            guard let spillId = args["spill_id"] as? String else {
+                throw CUError(.invalidParams, "cu_chrome(action:'read_spill') requires spill_id.")
+            }
+            let ptr = args["json_pointer"] as? String
+            let contains = args["contains"] as? String
+            let offset = (try parseStrictInt(args["offset"])) ?? 0
+            let limit = (try parseStrictInt(args["limit"])) ?? 12_000
+            out = try OutputGuard.SpillStore.shared.read(spillId: spillId, jsonPointer: ptr, contains: contains, offset: offset, limit: limit)
+            OutputGuard.attachTaintMetadata(&out, source: "chrome_read_spill")
+            var spillScan = ""
+            if let c = out["content"] as? String { spillScan = c }
+            else if let rows = out["rows"] { spillScan = JSONCodec.stringify(rows, pretty: false) }
+            if !spillScan.isEmpty {
+                let hits = OutputGuard.annotateInjectionSignals(&out, text: spillScan)
+                if !hits.isEmpty {
+                    recordPromptInjectionTaint(origin: nil, signals: hits)
+                }
+            }
+        case "downloads":
+            let path = args["path"] as? String
+            let expectedFormat = args["expected_format"] as? String
+            let enable = args["enable"] as? Bool
+            if readOnly && enable == true && (path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                throw CUError(.readOnlyBlocked, "Read-only mode is active; enabling CDP download tracking is blocked.", details: ["read_only": true, "action": "downloads", "enable": true])
+            }
+            let urlContains = args["url_contains"] as? String
+            let port = (try parseStrictInt(args["cdp_port"])) ?? ChromeCDPClient.defaultPort
+            out = try chromeBridge.downloads(path: path, expectedFormat: expectedFormat, enable: enable, urlContains: urlContains, port: port)
         case "send_to_back":
             out = try chromeBridge.sendWindowToBack(
                 chromeWindowId: chromeWinIdParam,
@@ -4330,7 +4400,10 @@ public final class CUSession {
                 fallbackPromoteApp: chromeProc.map { proc in { self.ax.sendWindowToBack(targetPid: proc.pid, targetWindowId: nil, policy: self.policy) } }
             )
         default:
-            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|send_to_back|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors|network_responses|network_body|headless_scrape.")
+            throw CUError(.invalidParams, "Unsupported cu_chrome action '\(action)'. Expected tabs|focus_tab|send_to_back|new_tab|new_window|navigate|dom_snapshot|extract_page|eval|click_index|type_index|fill_fields|webmcp_list|webmcp_call|audit_layout|upload_file|close_tab|close_window|console_errors|network_errors|network_responses|network_body|headless_scrape|read_spill|downloads.")
+        }
+        if let actionSeq, out["action_seq"] == nil {
+            out["action_seq"] = actionSeq
         }
         if let preActionTuckResult {
             out["send_to_back"] = preActionTuckResult
@@ -4355,12 +4428,38 @@ public final class CUSession {
             }
         }
 
+        if let beforePopupTabIds {
+            if expectSpec == nil {
+                Thread.sleep(forTimeInterval: 0.12)
+            }
+            var openedIds: [Int] = []
+            var openedTabs: [[String: Any]] = []
+            if let afterSnap = try? chromeBridge.tabs(), let wins = afterSnap["windows"] as? [[String: Any]] {
+                for w in wins {
+                    if let ts = w["tabs"] as? [[String: Any]] {
+                        for t in ts {
+                            if let tid = t["tab_id"] as? Int, !beforePopupTabIds.contains(tid) {
+                                openedIds.append(tid)
+                                var entry: [String: Any] = ["tab_id": tid]
+                                if let cw = w["chrome_window_id"] { entry["chrome_window_id"] = cw }
+                                if let u = t["url"] { entry["url"] = u }
+                                if let ti = t["title"] { entry["title"] = ti }
+                                openedTabs.append(entry)
+                            }
+                        }
+                    }
+                }
+            }
+            out["opened_tab_ids"] = openedIds
+            out["opened_tabs"] = openedTabs
+        }
+
         // Guard oversized Chrome outputs via spill-to-file truncation + untrusted taint envelope.
-        if action == "extract_page" || action == "dom_snapshot" || action == "eval" {
-            if action == "extract_page" || action == "dom_snapshot" {
+        if action == "extract_page" || action == "dom_snapshot" || action == "eval" || action == "network_body" || action == "headless_scrape" {
+            if action == "extract_page" || action == "dom_snapshot" || action == "headless_scrape" {
                 OutputGuard.attachTaintMetadata(&out, source: "chrome_\(action)")
             }
-            for key in ["text", "raw", "result"] {
+            for key in ["text", "raw", "result", "body"] {
                 if let s = out[key] as? String {
                     let tr = OutputGuard.truncateIfNeeded(s, label: "chrome-\(action)-\(key)")
                     if tr.truncated {
@@ -4368,6 +4467,21 @@ public final class CUSession {
                         out["truncated"] = true
                         out["total_bytes"] = tr.totalBytes
                         if let fp = tr.fullPath { out["full_output_path"] = fp }
+                        if let sid = tr.spillId { out["spill_id"] = sid }
+                        if let sh = tr.sha256 { out["spill_sha256"] = sh }
+                    }
+                } else if (key == "result") && (action == "headless_scrape" || action == "eval"),
+                          let obj = out[key], !(obj is NSNull),
+                          JSONSerialization.isValidJSONObject(obj) {
+                    let encoded = JSONCodec.stringify(obj, pretty: false)
+                    let tr = OutputGuard.truncateIfNeeded(encoded, label: "chrome-\(action)-\(key)")
+                    if tr.truncated {
+                        out[key] = tr.text
+                        out["truncated"] = true
+                        out["total_bytes"] = tr.totalBytes
+                        if let fp = tr.fullPath { out["full_output_path"] = fp }
+                        if let sid = tr.spillId { out["spill_id"] = sid }
+                        if let sh = tr.sha256 { out["spill_sha256"] = sh }
                     }
                 }
             }

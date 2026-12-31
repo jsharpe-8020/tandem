@@ -1,4 +1,4 @@
-.PHONY: build test bench-quick bench bench-energy install app dmg clean
+.PHONY: build test bench-quick bench bench-energy bench-soak install app dmg clean
 
 build:
 	swift build -c release
@@ -14,6 +14,9 @@ bench: build
 
 bench-energy: build
 	python3 benchmarks/bench_energy.py --daemon-idle --seconds 10 --interval 2
+
+bench-soak: build
+	python3 benchmarks/mcp_soak_recovery.py
 
 install:
 	bash scripts/install.sh

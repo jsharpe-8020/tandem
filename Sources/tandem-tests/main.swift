@@ -5387,6 +5387,7 @@ struct TandemTestsRunner {
             runCTandemFastTests()
             try await runRecursiveRadarHardeningTests()
             runHeadlessOrphanFixTests()
+            try await runV35MagicScraperLessonsTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")
@@ -5674,4 +5675,264 @@ private func runHeadlessOrphanFixTests() {
     let myArgs = ProcessAttribution.processArguments(of: getpid())
     check((myArgs?.isEmpty == false) && (myArgs?.first?.contains("tandem-tests") == true),
           "Headless: ProcessAttribution.processArguments reads live argv for current process")
+}
+
+private func runV35MagicScraperLessonsTests() async throws {
+    // 1. Strict unknown-argument validation + Levenshtein suggestions + MCP invariants
+    let okRes = MCPServer.validateToolArguments(toolName: "cu_chrome", args: ["action": "tabs", "telemetry_source": "test"])
+    check(okRes.ok && okRes.unknownKeys.isEmpty, "MagicScraper #1: valid args + telemetry_source accepted")
+
+    let runRecipeOk = MCPServer.validateToolArguments(toolName: "cu_run", args: ["recipe": "demo", "recipe_save": "demo2", "params": ["k": "v"]])
+    check(runRecipeOk.ok, "MagicScraper #1: cu_run accepts recipe, recipe_save, and params")
+
+    let typoRes = MCPServer.validateToolArguments(toolName: "cu_chrome", args: ["action": "extract_page", "expected_url": "example.com", "timeout": 1000, "bogus_zzz": 1])
+    check(!typoRes.ok &&
+          typoRes.unknownKeys == ["bogus_zzz", "expected_url", "timeout"] &&
+          typoRes.suggestions["expected_url"] == "expected_url_contains" &&
+          typoRes.suggestions["timeout"] == "timeout_ms",
+          "MagicScraper #1: unknown args rejected with closest-key typo suggestions (got \(typoRes.suggestions))")
+
+    let server = MCPServer(session: CUSession(startEventTap: false), profile: .full)
+    let badLine = #"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"cu_chrome","arguments":{"action":"tabs","expected_url":"foo"}}}"#
+    let badRespStr = await server.handleJSONLine(badLine) ?? ""
+    let badResp = JSONCodec.parseObject(Data(badRespStr.utf8)) ?? [:]
+    let badResult = (badResp["result"] as? [String: Any]) ?? [:]
+    let badText = (((badResult["content"] as? [[String: Any]])?.first)?["text"] as? String) ?? "{}"
+    let badPayload = JSONCodec.parseObject(Data(badText.utf8)) ?? [:]
+    check((badResult["isError"] as? Bool) == true &&
+          (badPayload["error_code"] as? String) == CUErrorCode.invalidParams.rawValue &&
+          ((badPayload["suggestions"] as? [String: Any])?["expected_url"] as? String) == "expected_url_contains",
+          "MagicScraper #1: handleJSONLine rejects unknown arg with isError=true and INVALID_PARAMS")
+
+    let allDefs = MCPServer.toolDefinitions(profile: .full)
+    let minDefs = MCPServer.toolDefinitions(profile: .minimal)
+    let fullBytes = JSONCodec.stringify(allDefs).utf8.count
+    let minBytes = JSONCodec.stringify(minDefs).utf8.count
+    let reduction = 1.0 - (Double(minBytes) / Double(fullBytes))
+    let chromeProps = ((allDefs.first { ($0["name"] as? String) == "cu_chrome" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+    let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
+    check(MCPServer.serverVersion == "3.4.0" &&
+          allDefs.count == 16 && minDefs.count == 4 &&
+          reduction >= 0.70 &&
+          chromeActions.contains("read_spill") &&
+          chromeActions.contains("downloads") &&
+          chromeProps["track_popups"] != nil &&
+          chromeProps["structured"] != nil &&
+          chromeProps["since_action_seq"] != nil &&
+          MCPServer.serverInstructions.utf8.count < 2048,
+          "MagicScraper #1 invariants: v3.4.0, 16/4 tools, >=70% reduction (\(Int(reduction * 100))%), new cu_chrome schema, instructions <2KB")
+
+    // 2. Soft-block / silent HTTP-200 classification (Swift + JSContext)
+    let chalCls = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></head><body>Checking browser</body></html>")
+    check(chalCls.status == "challenge" && chalCls.signals.contains("cloudflare_challenge_script"),
+          "MagicScraper #2: Cloudflare challenge HTML classified as challenge")
+
+    let loginCls = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Sign in</title></head><body><form><input type=\"email\"><input type=\"password\"></form></body></html>")
+    check(loginCls.status == "login_wall" && loginCls.signals.contains("visible_password_input"),
+          "MagicScraper #2: visible password form classified as login_wall")
+
+    let emptyCls = ChromeBridge.classifyHTMLPageStatus("<html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>")
+    check(emptyCls.status == "empty_shell",
+          "MagicScraper #2: empty SPA root classified as empty_shell")
+
+    let docsCls = ChromeBridge.classifyHTMLPageStatus("<html><head><title>Cloudflare Docs</title></head><body><h1>Handling Challenges</h1><p>This technical documentation explains how challenge pages work in automated browsers with plenty of helpful text.</p><pre><code>&lt;title&gt;Just a moment...&lt;/title&gt; /cdn-cgi/challenge-platform/ &lt;input type=&quot;password&quot;&gt;</code></pre></body></html>")
+    check(docsCls.status == "ok",
+          "MagicScraper #2: technical docs with inert <pre><code> snippets classify as ok (zero false positive)")
+
+    // 3. Mutation-settle expect spec & action_seq filtering
+    let settleSpec = try ChromeBridge.ChromeExpectSpec.parse(["settle_ms": 200])
+    check(settleSpec?.settleMs == 200 && (settleSpec?.timeoutMs ?? 0) >= 2000,
+          "MagicScraper #3a: settle_ms accepted as sole predicate with default timeout")
+
+    var settleTooSmall = false
+    do { _ = try ChromeBridge.ChromeExpectSpec.parse(["settle_ms": 10]) } catch { settleTooSmall = true }
+    check(settleTooSmall, "MagicScraper #3a: settle_ms < 50 rejected")
+
+    if let ctx = JSContext(), let spec = settleSpec {
+        let mockJS = """
+        const location = { href: 'https://example.com/' };
+        const document = {
+          title: 'Demo',
+          body: { innerText: 'Ready' },
+          documentElement: {},
+          querySelectorAll: () => []
+        };
+        const window = { __tandemLastMutation: 100 };
+        const performance = { now: () => 150 };
+        """
+        ctx.evaluateScript(mockJS)
+        let beforeStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec))?.toString() ?? "{}"
+        let beforeObj = JSONCodec.parseObject(Data(beforeStr.utf8)) ?? [:]
+        ctx.evaluateScript("performance.now = () => 400;")
+        let afterStr = ctx.evaluateScript(ChromeBridge.buildExpectVerificationJS(spec))?.toString() ?? "{}"
+        let afterObj = JSONCodec.parseObject(Data(afterStr.utf8)) ?? [:]
+        check((beforeObj["ok"] as? Bool) == false &&
+              ((beforeObj["failed_checks"] as? [String])?.contains("settle_ms") == true) &&
+              (afterObj["ok"] as? Bool) == true &&
+              (((afterObj["evidence"] as? [String: Any])?["mutation_idle_ms"] as? NSNumber)?.intValue ?? 0) >= 200,
+              "MagicScraper #3a: buildExpectVerificationJS enforces mutation_idle_ms before/after settle")
+    }
+
+    let cdp = ChromeCDPClient()
+    let seq1 = cdp.beginAction("navigate")
+    let seq2 = cdp.beginAction("click_index")
+    let sampleResps: [[String: Any]] = [
+        ["url": "https://a.example/init", "action_seq": seq1],
+        ["url": "https://a.example/after", "action_seq": seq2]
+    ]
+    let filteredResps = ChromeCDPClient.filterNetworkResponses(sampleResps, sinceActionSeq: seq2)
+    check(seq2 == seq1 + 1 && filteredResps.count == 1 && (filteredResps[0]["url"] as? String) == "https://a.example/after",
+          "MagicScraper #3c: action_seq increments and filters CDP network_responses")
+
+    // 4. Hash-verified seekable SpillStore (JSON Pointer, ~1/~0 unescaping, contains, tamper check, read_only, clear)
+    let tmpSpillDir = "/private/tmp/tandem-spill-test-\(UUID().uuidString.prefix(8))"
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: tmpSpillDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(atPath: tmpSpillDir) }
+
+    let spillStore = OutputGuard.SpillStore(maxEntries: 8, outputsDir: tmpSpillDir)
+    let jsonObj: [String: Any] = [
+        "props": [
+            "a/b": ["t~0": "escaped-ok"],
+            "items": (0..<10).map { ["id": $0, "name": $0 == 7 ? "needle-target" : "row-\($0)"] }
+        ]
+    ]
+    let jsonStr = JSONCodec.stringify(jsonObj, pretty: false)
+    let paddedJSON = String(repeating: " ", count: 0) + jsonStr
+    let trunc = OutputGuard.truncateIfNeeded(paddedJSON, maxBytes: 256, label: "unit-json", outputsDir: tmpSpillDir, spillStore: spillStore)
+    if let sid = trunc.spillId, let fp = trunc.fullPath {
+        let arrPage = try spillStore.read(spillId: sid, jsonPointer: "/props/items", offset: 2, limit: 3)
+        let filtPage = try spillStore.read(spillId: sid, jsonPointer: "/props/items", contains: "needle-target")
+        let escPage = try spillStore.read(spillId: sid, jsonPointer: "/props/a~1b/t~00")
+        let linePage = try spillStore.read(spillId: sid, contains: "needle-target", limit: 2000)
+        check(trunc.truncated &&
+              (arrPage["sha256_verified"] as? Bool) == true &&
+              (arrPage["total_rows"] as? Int) == 10 &&
+              (arrPage["rows"] as? [[String: Any]])?.count == 3 &&
+              (arrPage["has_more"] as? Bool) == true &&
+              (filtPage["total_rows"] as? Int) == 1 &&
+              (escPage["content"] as? String) == "escaped-ok" &&
+              ((linePage["content"] as? String)?.contains("needle-target") == true),
+              "MagicScraper #4: SpillStore round-trip, RFC 6901 ~1/~0, array slice, and contains verified")
+
+        // Tamper backing file and ensure SHA-256 mismatch fails closed
+        try? Data("{\"tampered\":true}".utf8).write(to: URL(fileURLWithPath: fp))
+        var tamperErr: String?
+        do { _ = try spillStore.read(spillId: sid) } catch let e as CUError {
+            tamperErr = e.details["error"] as? String
+        }
+        check(tamperErr == "SPILL_INTEGRITY_FAILED",
+              "MagicScraper #4: tampered spill file fails closed with SPILL_INTEGRITY_FAILED")
+
+        spillStore.clear()
+        var staleCode: CUErrorCode?
+        do { _ = try spillStore.read(spillId: sid) } catch let e as CUError { staleCode = e.code }
+        check(staleCode == .staleRef, "MagicScraper #4: clear() evicts spill receipts (STALE_REF)")
+    } else {
+        check(false, "MagicScraper #4: expected SpillStore receipt from truncateIfNeeded")
+    }
+
+    var roSpillThrew = false
+    do { try CUSession.validateReadOnlyChromeAction("read_spill", readOnly: true) } catch { roSpillThrew = true }
+    check(!roSpillThrew, "MagicScraper #4: read_only permits read_spill")
+
+    // 5. Hydration-first structured extraction (secret key scrubbing, microdata leading-zero SKU, visible tables)
+    if let ctx = JSContext() {
+        let structuredMock = """
+        const location = { href: 'https://shop.example/mug' };
+        const window = { __INITIAL_STATE__: { cartCount: 2, sessionCookie: 'secret-val' }, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', fontSize: '14px', color: 'rgb(0,0,0)', backgroundColor: 'rgb(255,255,255)', backgroundImage: 'none', clip: 'auto', overflow: 'visible' }) };
+        const nextEl = { id: '__NEXT_DATA__', textContent: JSON.stringify({ props: { sku: '00427', authToken: 'tok_secret', password: 'pw', price: '18.50' } }) };
+        const mdSku = { getAttribute: (k) => k === 'itemprop' ? 'sku' : (k === 'content' ? '00427' : ''), innerText: '00427', closest: () => mdItem };
+        const mdItem = { nodeType: 1, tagName: 'DIV', getAttribute: (k) => k === 'itemtype' ? 'https://schema.org/Product' : '', parentElement: null, querySelectorAll: (s) => s === '[itemprop]' ? [mdSku] : [] };
+        const makeCell = (t) => ({ innerText: t, textContent: t });
+        const tr0 = { querySelectorAll: (s) => s === 'th' ? [makeCell('Name'), makeCell('Price')] : [makeCell('Name'), makeCell('Price')] };
+        const tr1 = { querySelectorAll: (s) => s === 'th' ? [] : [makeCell('Mug'), makeCell('18.50')] };
+        const visTable = { nodeType: 1, tagName: 'TABLE', parentElement: null, querySelectorAll: (s) => s === 'tr' ? [tr0, tr1] : [] };
+        const hiddenTable = { nodeType: 1, tagName: 'TABLE', hidden: true, parentElement: null, querySelectorAll: () => [] };
+        const body = { innerText: 'Tidepool Mug 00427 18.50', children: [], ownerDocument: null };
+        const document = {
+          title: 'Tidepool Mug',
+          body,
+          querySelector: (s) => s === 'script#__NEXT_DATA__' ? nextEl : null,
+          querySelectorAll: (s) => {
+            if (s === 'script[type="application/json"][id]') return [nextEl];
+            if (s === '[itemscope][itemtype]') return [mdItem];
+            if (s === 'table') return [visTable, hiddenTable];
+            if (s === 'script') return [nextEl];
+            return [];
+          }
+        };
+        body.ownerDocument = document;
+        """
+        ctx.evaluateScript(structuredMock)
+        let sOut = ctx.evaluateScript(ChromeBridge.extractPageScript(clean: true, structured: true))?.toString() ?? "{}"
+        let sObj = JSONCodec.parseObject(Data(sOut.utf8)) ?? [:]
+        let hyd = (sObj["hydration_state"] as? [String: Any]) ?? [:]
+        let nextProps = (((hyd["__NEXT_DATA__"] as? [String: Any])?["props"]) as? [String: Any]) ?? [:]
+        let initState = (hyd["__INITIAL_STATE__"] as? [String: Any]) ?? [:]
+        let mdArr = (sObj["microdata"] as? [[String: Any]]) ?? []
+        let mdProps = (mdArr.first?["props"] as? [String: Any]) ?? [:]
+        let tblArr = (sObj["tables"] as? [[String: Any]]) ?? []
+        let tiers = (sObj["source_tiers"] as? [String]) ?? []
+        check((sObj["page_status"] as? String) == "ok" &&
+              (nextProps["sku"] as? String) == "00427" &&
+              nextProps["authToken"] == nil &&
+              nextProps["password"] == nil &&
+              initState["sessionCookie"] == nil &&
+              (initState["cartCount"] as? Int) == 2 &&
+              (mdProps["sku"] as? String) == "00427" &&
+              tblArr.count == 1 &&
+              tiers.contains("hydration_state") &&
+              tiers.contains("microdata") &&
+              tiers.contains("table"),
+              "MagicScraper #5: structured extraction captures hydration (secrets redacted), leading-zero microdata, visible tables, and source_tiers")
+    }
+
+    // 6. Download magic-byte inspection & HTML-interstitial quarantine
+    let tmpDlDir = "/private/tmp/tandem-dl-test-\(UUID().uuidString.prefix(8))"
+    try? fm.createDirectory(atPath: tmpDlDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(atPath: tmpDlDir) }
+
+    let goodCSV = "\(tmpDlDir)/data.csv"
+    try? Data("id,name,price\n1,Mug,18.50\n".utf8).write(to: URL(fileURLWithPath: goodCSV))
+    let csvRec = try ChromeBridge.inspectDownloadedFile(path: goodCSV)
+    check((csvRec["detected_format"] as? String) == "csv" && (csvRec["quarantined"] as? Bool) == false && ((csvRec["sha256"] as? String)?.count == 64),
+          "MagicScraper #6: valid CSV passes with SHA-256 receipt")
+
+    let badCSV = "\(tmpDlDir)/report.csv"
+    try? Data("<!doctype html><html><head><title>Sign in</title></head><body><form><input type=\"password\"></form></body></html>".utf8).write(to: URL(fileURLWithPath: badCSV))
+    let badCsvRec = try ChromeBridge.inspectDownloadedFile(path: badCSV)
+    check((badCsvRec["detected_format"] as? String) == "html" &&
+          (badCsvRec["format_mismatch"] as? Bool) == true &&
+          (badCsvRec["quarantined"] as? Bool) == true &&
+          (badCsvRec["page_status"] as? String) == "login_wall",
+          "MagicScraper #6: HTML login page saved as .csv is quarantined")
+
+    let goodPDF = "\(tmpDlDir)/doc.pdf"
+    try? Data("%PDF-1.7\n%mock\n".utf8).write(to: URL(fileURLWithPath: goodPDF))
+    let pdfRec = try ChromeBridge.inspectDownloadedFile(path: goodPDF)
+    check((pdfRec["detected_format"] as? String) == "pdf" && (pdfRec["quarantined"] as? Bool) == false,
+          "MagicScraper #6: %PDF-1.7 magic bytes verified")
+
+    let fakePDF = "\(tmpDlDir)/fake.pdf"
+    try? Data("not really a pdf".utf8).write(to: URL(fileURLWithPath: fakePDF))
+    let fakePdfRec = try ChromeBridge.inspectDownloadedFile(path: fakePDF)
+    check((fakePdfRec["quarantined"] as? Bool) == true && (fakePdfRec["format_mismatch"] as? Bool) == true,
+          "MagicScraper #6: non-PDF bytes named .pdf are quarantined")
+
+    let symPath = "\(tmpDlDir)/link.csv"
+    try? fm.createSymbolicLink(atPath: symPath, withDestinationPath: goodCSV)
+    var symThrew = false
+    do { _ = try ChromeBridge.inspectDownloadedFile(path: symPath) } catch { symThrew = true }
+    check(symThrew, "MagicScraper #6: symlink rejected by inspectDownloadedFile")
+
+    var sshCode: CUErrorCode?
+    do { _ = try ChromeBridge.inspectDownloadedFile(path: "~/.ssh/id_rsa") } catch let e as CUError { sshCode = e.code }
+    check(sshCode == .needsHuman, "MagicScraper #6: sensitive ~/.ssh/id_rsa blocked with NEEDS_HUMAN")
+
+    let roSess = CUSession(startEventTap: false)
+    let roInspect = await roSess.callTool(name: "cu_chrome", args: ["action": "downloads", "path": goodCSV, "read_only": true])
+    let roEnable = await roSess.callTool(name: "cu_chrome", args: ["action": "downloads", "enable": true, "read_only": true])
+    check(!roInspect.isError && roEnable.isError && (roEnable.payload["error_code"] as? String) == CUErrorCode.readOnlyBlocked.rawValue,
+          "MagicScraper #6: read_only permits downloads(path:) inspection and blocks downloads(enable:true)")
 }

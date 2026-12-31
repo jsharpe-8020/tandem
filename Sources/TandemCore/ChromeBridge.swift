@@ -2596,6 +2596,7 @@ public final class ChromeBridge {
         public let selectorCountMax: Int?
         public let textContains: String?
         public let textAbsent: String?
+        public let settleMs: Int?
         public let timeoutMs: Int
 
         public init(
@@ -2609,6 +2610,7 @@ public final class ChromeBridge {
             selectorCountMax: Int? = nil,
             textContains: String? = nil,
             textAbsent: String? = nil,
+            settleMs: Int? = nil,
             timeoutMs: Int = 0
         ) {
             self.urlContains = urlContains
@@ -2621,7 +2623,9 @@ public final class ChromeBridge {
             self.selectorCountMax = selectorCountMax
             self.textContains = textContains
             self.textAbsent = textAbsent
-            self.timeoutMs = max(0, min(15_000, timeoutMs))
+            self.settleMs = settleMs.map { max(50, min(10_000, $0)) }
+            let defaultTimeout = self.settleMs.map { min(15_000, max(2_000, $0 * 4)) } ?? 0
+            self.timeoutMs = max(0, min(15_000, timeoutMs > 0 ? timeoutMs : defaultTimeout))
         }
 
         public static func parse(_ raw: Any?) throws -> ChromeExpectSpec? {
@@ -2678,11 +2682,16 @@ public final class ChromeBridge {
                     throw CUError(.invalidParams, "expect.selector_count requires at least one of 'exact', 'min', or 'max'.")
                 }
             }
+            let settleMs = try optInt("settle_ms")
+            if let s = settleMs, s < 50 {
+                throw CUError(.invalidParams, "expect.settle_ms must be >= 50 (got \(s)).")
+            }
             let timeoutMs = try optInt("timeout_ms") ?? 0
             let hasAny = (urlContains != nil || titleContains != nil || selectorExists != nil ||
-                          selectorAbsent != nil || countSel != nil || textContains != nil || textAbsent != nil)
+                          selectorAbsent != nil || countSel != nil || textContains != nil || textAbsent != nil ||
+                          settleMs != nil)
             guard hasAny else {
-                throw CUError(.invalidParams, "cu_chrome 'expect' must specify at least one predicate (url_contains, title_contains, selector_exists, selector_absent, selector_count, text_contains, text_absent).")
+                throw CUError(.invalidParams, "cu_chrome 'expect' must specify at least one predicate (url_contains, title_contains, selector_exists, selector_absent, selector_count, text_contains, text_absent, settle_ms).")
             }
             return ChromeExpectSpec(
                 urlContains: urlContains,
@@ -2695,6 +2704,7 @@ public final class ChromeBridge {
                 selectorCountMax: countMax,
                 textContains: textContains,
                 textAbsent: textAbsent,
+                settleMs: settleMs,
                 timeoutMs: timeoutMs
             )
         }
@@ -3731,11 +3741,132 @@ public final class ChromeBridge {
         return parsed
     }
 
-    public static func extractPageScript(clean: Bool = true) -> String {
+    /// Structured soft-block classification result for HTTP-200 pages that may actually be
+    /// challenges, login walls, or empty SPA shells.
+    public struct PageStatusClassification: Sendable {
+        public let status: String
+        public let signals: [String]
+        public let recoveryHint: String?
+
+        public init(status: String, signals: [String], recoveryHint: String?) {
+            self.status = status
+            self.signals = signals
+            self.recoveryHint = recoveryHint
+        }
+    }
+
+    /// Classify raw HTML for challenge interstitials, login walls, or empty SPA shells while
+    /// ignoring inert/code containers (`<pre>`, `<code>`, `<template>`, `<noscript>`, `<textarea>`, `<style>`)
+    /// so technical docs mentioning Cloudflare/login do not false-positive.
+    public static func classifyHTMLPageStatus(_ html: String, url: String = "", title: String = "") -> PageStatusClassification {
+        func replaceRegex(_ input: String, _ pattern: String, with replacement: String = " ") -> String {
+            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+                return input
+            }
+            let range = NSRange(input.startIndex..., in: input)
+            return rx.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: replacement)
+        }
+        func matchesRegex(_ input: String, _ pattern: String) -> Bool {
+            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+                return false
+            }
+            return rx.firstMatch(in: input, options: [], range: NSRange(input.startIndex..., in: input)) != nil
+        }
+
+        // Remove HTML comments and inert blocks first.
+        var active = replaceRegex(html, #"<!--.*?-->"#)
+        for tag in ["pre", "code", "template", "noscript", "textarea", "style"] {
+            active = replaceRegex(active, "<\(tag)\\b[^>]*>.*?</\(tag)>")
+        }
+
+        // Preserve <script src="..."> URLs before stripping script body text.
+        var scriptSrcs: [String] = []
+        if let rx = try? NSRegularExpression(pattern: #"<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#, options: [.caseInsensitive]) {
+            let range = NSRange(active.startIndex..., in: active)
+            for m in rx.matches(in: active, options: [], range: range) where m.numberOfRanges > 1 {
+                if let r = Range(m.range(at: 1), in: active) {
+                    scriptSrcs.append(String(active[r]).lowercased())
+                }
+            }
+        }
+        active = replaceRegex(active, #"<script\b[^>]*>.*?</script>"#)
+
+        var pageTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pageTitle.isEmpty, let rx = try? NSRegularExpression(pattern: #"<title\b[^>]*>(.*?)</title>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
+            if let m = rx.firstMatch(in: active, options: [], range: NSRange(active.startIndex..., in: active)),
+               m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: active) {
+                pageTitle = String(active[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let lowerTitle = pageTitle.lowercased()
+        let lowerActive = active.lowercased()
+        let visibleText = replaceRegex(replaceRegex(active, #"<[^>]+>"#), #"\s+"#).trimmingCharacters(in: .whitespacesAndNewlines)
+        let textLen = visibleText.count
+
+        // 1. Challenge interstitial detection
+        var challengeSignals: [String] = []
+        if scriptSrcs.contains(where: { $0.contains("/cdn-cgi/challenge-platform/") || $0.contains("challenges.cloudflare.com") }) {
+            challengeSignals.append("cloudflare_challenge_script")
+        }
+        if matchesRegex(lowerActive, #"id\s*=\s*["']challenge-form["']"#) || lowerActive.contains("/cdn-cgi/challenge-platform/") {
+            challengeSignals.append("challenge_form")
+        }
+        if scriptSrcs.contains(where: { $0.contains("hcaptcha.com") || $0.contains("google.com/recaptcha") }) && textLen < 1200 {
+            challengeSignals.append("captcha_script")
+        }
+        let challengeTitleHit = ["just a moment", "attention required", "verify you are human", "access denied"].contains { lowerTitle.contains($0) }
+        if challengeTitleHit && textLen < 1200 {
+            challengeSignals.append("challenge_title")
+        }
+        if !challengeSignals.isEmpty {
+            return PageStatusClassification(
+                status: "challenge",
+                signals: challengeSignals,
+                recoveryHint: "Bot/verification challenge detected. Stop and hand off to the human (NEEDS_HUMAN)."
+            )
+        }
+
+        // 2. Login wall detection
+        let hasPasswordInput = matchesRegex(active, #"<input\b(?![^>]*\bhidden\b)[^>]*\btype\s*=\s*["']?password["']?"#)
+        let hasEmailOrUserInput = matchesRegex(active, #"<input\b(?![^>]*\bhidden\b)[^>]*\btype\s*=\s*["']?(?:email|text)["']?"#)
+        let loginTitleHit = ["sign in", "log in", "login", "session expired"].contains { lowerTitle.contains($0) }
+        var loginSignals: [String] = []
+        if hasPasswordInput && textLen < 2000 {
+            loginSignals.append("visible_password_input")
+        }
+        if loginTitleHit && textLen < 2000 && (hasPasswordInput || hasEmailOrUserInput) {
+            loginSignals.append("login_title_with_auth_input")
+        }
+        if !loginSignals.isEmpty {
+            return PageStatusClassification(
+                status: "login_wall",
+                signals: loginSignals,
+                recoveryHint: "Authentication/login wall detected. Stop and ask the human to sign in (NEEDS_HUMAN)."
+            )
+        }
+
+        // 3. Empty SPA shell detection
+        let hasSPARoot = matchesRegex(lowerActive, #"\bid\s*=\s*["'](?:root|app|__next)["']"#)
+        let hasScripts = html.lowercased().contains("<script")
+        let hasContentElements = matchesRegex(lowerActive, #"<(?:h[1-3]|table|article)\b|<a\b[^>]*\bhref="#)
+        if textLen < 40 && !hasContentElements && (hasSPARoot || hasScripts) {
+            return PageStatusClassification(
+                status: "empty_shell",
+                signals: hasSPARoot ? ["empty_spa_root"] : ["short_text_with_script"],
+                recoveryHint: "Page appears to be an empty/unrendered SPA shell. Retry with wait_ready or higher timeout_ms / settle_ms."
+            )
+        }
+
+        return PageStatusClassification(status: "ok", signals: [], recoveryHint: nil)
+    }
+
+    public static func extractPageScript(clean: Bool = true, structured: Bool = false) -> String {
         let cleanFlag = clean ? "true" : "false"
+        let structuredFlag = structured ? "true" : "false"
         return """
         (() => {
           const CLEAN_MODE = \(cleanFlag);
+          const STRUCTURED_MODE = \(structuredFlag);
           const href = (location.href || '').toLowerCase();
           if (!href.startsWith('http://') && !href.startsWith('https://')) {
             return JSON.stringify({ error: 'BLOCKED_SCHEME' });
@@ -3970,7 +4101,62 @@ public final class ChromeBridge {
             .filter(x => x.href && (x.href.startsWith('http://') || x.href.startsWith('https://')))
             .slice(0, 40);
           const text = extractDeepText(root, 12000);
-          return JSON.stringify({
+          function isInertElement(el) {
+            let cur = el;
+            let depth = 0;
+            while (cur && cur.nodeType === 1 && depth < 32) {
+              const t = (cur.tagName || '').toUpperCase();
+              if (t === 'PRE' || t === 'CODE' || t === 'TEMPLATE' || t === 'NOSCRIPT' || t === 'TEXTAREA' || t === 'SCRIPT' || t === 'STYLE') return true;
+              cur = cur.parentElement;
+              depth++;
+            }
+            return false;
+          }
+          function classifyPageStatus() {
+            const titleLower = String(document.title || '').toLowerCase();
+            const textLen = text.trim().length;
+            const scriptSrcs = (typeof document.querySelectorAll === 'function')
+              ? [...document.querySelectorAll('script[src]')].filter(s => !isInertElement(s.parentElement)).map(s => String(s.getAttribute('src') || '').toLowerCase())
+              : [];
+            const challengeSignals = [];
+            if (scriptSrcs.some(s => s.includes('/cdn-cgi/challenge-platform/') || s.includes('challenges.cloudflare.com'))) {
+              challengeSignals.push('cloudflare_challenge_script');
+            }
+            const chalForm = (typeof document.querySelector === 'function') ? document.querySelector('#challenge-form') : null;
+            if (chalForm && !isInertElement(chalForm) && !hasHiddenAncestor(chalForm)) {
+              challengeSignals.push('challenge_form');
+            }
+            if (textLen < 1200 && scriptSrcs.some(s => s.includes('hcaptcha.com') || s.includes('google.com/recaptcha'))) {
+              challengeSignals.push('captcha_script');
+            }
+            if (textLen < 1200 && ['just a moment', 'attention required', 'verify you are human', 'access denied'].some(k => titleLower.includes(k))) {
+              challengeSignals.push('challenge_title');
+            }
+            if (challengeSignals.length > 0) {
+              return { page_status: 'challenge', page_status_signals: challengeSignals, recovery_hint: 'Bot/verification challenge detected. Stop and hand off to the human (NEEDS_HUMAN).' };
+            }
+            const pwInputs = (typeof document.querySelectorAll === 'function')
+              ? [...document.querySelectorAll('input[type="password"]')].filter(el => !isInertElement(el) && !hasHiddenAncestor(el))
+              : [];
+            const authInputs = (typeof document.querySelectorAll === 'function')
+              ? [...document.querySelectorAll('input[type="email"], input[type="password"], input[type="text"]')].filter(el => !isInertElement(el) && !hasHiddenAncestor(el))
+              : [];
+            const loginTitle = ['sign in', 'log in', 'login', 'session expired'].some(k => titleLower.includes(k));
+            const loginSignals = [];
+            if (pwInputs.length > 0 && textLen < 2000) loginSignals.push('visible_password_input');
+            if (loginTitle && textLen < 2000 && authInputs.length > 0) loginSignals.push('login_title_with_auth_input');
+            if (loginSignals.length > 0) {
+              return { page_status: 'login_wall', page_status_signals: loginSignals, recovery_hint: 'Authentication/login wall detected. Stop and ask the human to sign in (NEEDS_HUMAN).' };
+            }
+            const hasSpaRoot = (typeof document.querySelector === 'function') && Boolean(document.querySelector('#root, #app, #__next'));
+            const hasScripts = (typeof document.querySelectorAll === 'function') && document.querySelectorAll('script').length > 0;
+            const tableCount = (typeof document.querySelectorAll === 'function') ? document.querySelectorAll('table').length : 0;
+            if (textLen < 40 && headings.length === 0 && links.length === 0 && tableCount === 0 && (hasSpaRoot || hasScripts)) {
+              return { page_status: 'empty_shell', page_status_signals: [hasSpaRoot ? 'empty_spa_root' : 'short_text_with_script'], recovery_hint: 'Page appears to be an empty/unrendered SPA shell. Retry with wait_ready or settle_ms.' };
+            }
+            return { page_status: 'ok' };
+          }
+          const outObj = {
             url: location.href || '',
             title: document.title || '',
             h1,
@@ -3980,8 +4166,111 @@ public final class ChromeBridge {
             headings,
             links,
             hidden_nodes_stripped: hiddenNodesStripped,
-            text
-          });
+            text,
+            ...classifyPageStatus()
+          };
+          if (STRUCTURED_MODE) {
+            const secretKeyRx = /(token|secret|password|passwd|auth|cookie|session|apikey|api_key|credential|private_key)/i;
+            const redactSecrets = (val, depth = 0) => {
+              if (depth > 8 || val === null || val === undefined) return val;
+              if (typeof val !== 'object') return val;
+              if (Array.isArray(val)) return val.slice(0, 50).map(v => redactSecrets(v, depth + 1));
+              const cleanObj = {};
+              const keys = Object.keys(val);
+              for (let i = 0; i < keys.length && i < 80; i++) {
+                const k = keys[i];
+                if (secretKeyRx.test(k)) continue;
+                cleanObj[k] = redactSecrets(val[k], depth + 1);
+              }
+              return cleanObj;
+            };
+            let hydrationState = null;
+            let hydrationTruncated = false;
+            const hydParts = {};
+            try {
+              const nextEl = document.querySelector && document.querySelector('script#__NEXT_DATA__');
+              if (nextEl && nextEl.textContent) {
+                hydParts.__NEXT_DATA__ = redactSecrets(JSON.parse(nextEl.textContent));
+              }
+            } catch (_) {}
+            try {
+              const jsonScripts = document.querySelectorAll ? [...document.querySelectorAll('script[type="application/json"][id]')] : [];
+              let extra = 0;
+              for (const sc of jsonScripts) {
+                if (extra >= 3 || sc.id === '__NEXT_DATA__') continue;
+                if (sc.textContent && sc.textContent.trim()) {
+                  hydParts[sc.id] = redactSecrets(JSON.parse(sc.textContent));
+                  extra++;
+                }
+              }
+            } catch (_) {}
+            try {
+              if (typeof window !== 'undefined') {
+                if (window.__NUXT__ && typeof window.__NUXT__ === 'object') hydParts.__NUXT__ = redactSecrets(window.__NUXT__);
+                if (window.__INITIAL_STATE__ && typeof window.__INITIAL_STATE__ === 'object') hydParts.__INITIAL_STATE__ = redactSecrets(window.__INITIAL_STATE__);
+              }
+            } catch (_) {}
+            if (Object.keys(hydParts).length > 0) {
+              const rawHyd = JSON.stringify(hydParts);
+              if (rawHyd.length <= 16000) {
+                hydrationState = hydParts;
+              } else {
+                hydrationState = rawHyd.slice(0, 16000);
+                hydrationTruncated = true;
+              }
+            }
+            const microdata = [];
+            const mdItems = document.querySelectorAll ? [...document.querySelectorAll('[itemscope][itemtype]')] : [];
+            for (let i = 0; i < mdItems.length && microdata.length < 10; i++) {
+              const it = mdItems[i];
+              if (hasHiddenAncestor(it) || hasBoilerplateAncestor(it)) continue;
+              const props = {};
+              const propEls = it.querySelectorAll ? [...it.querySelectorAll('[itemprop]')] : [];
+              for (const pe of propEls) {
+                if (pe.closest && pe.closest('[itemscope]') !== it) continue;
+                const name = (pe.getAttribute && pe.getAttribute('itemprop')) || '';
+                if (!name) continue;
+                const v = (pe.getAttribute && (pe.getAttribute('content') || pe.getAttribute('datetime') || pe.getAttribute('href'))) || (pe.innerText || pe.textContent || '').trim();
+                if (v !== '' && props[name] === undefined) props[name] = String(v).slice(0, 300);
+              }
+              if (Object.keys(props).length > 0) {
+                microdata.push({ type: String(it.getAttribute('itemtype') || '').slice(0, 120), props });
+              }
+            }
+            const tables = [];
+            const tblEls = document.querySelectorAll ? [...document.querySelectorAll('table')] : [];
+            for (let i = 0; i < tblEls.length && tables.length < 5; i++) {
+              const tb = tblEls[i];
+              if (hasHiddenAncestor(tb) || hasBoilerplateAncestor(tb)) continue;
+              const trEls = tb.querySelectorAll ? [...tb.querySelectorAll('tr')] : [];
+              if (trEls.length === 0) continue;
+              const firstCells = trEls[0].querySelectorAll ? [...trEls[0].querySelectorAll('th,td')] : [];
+              const hasTh = trEls[0].querySelectorAll ? trEls[0].querySelectorAll('th').length > 0 : false;
+              const headers = hasTh ? firstCells.slice(0, 16).map(c => (c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80)) : [];
+              const dataRows = [];
+              const startRow = hasTh ? 1 : 0;
+              for (let r = startRow; r < trEls.length && dataRows.length < 25; r++) {
+                const cells = trEls[r].querySelectorAll ? [...trEls[r].querySelectorAll('td,th')] : [];
+                if (cells.length === 0) continue;
+                dataRows.push(cells.slice(0, 16).map(c => (c.innerText || c.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200)));
+              }
+              if (headers.length > 0 || dataRows.length > 0) {
+                tables.push({ headers, rows: dataRows, row_count: Math.max(0, trEls.length - startRow) });
+              }
+            }
+            const tiers = [];
+            if (hydrationState !== null) tiers.push('hydration_state');
+            if (jsonLd.length > 0) tiers.push('json_ld');
+            if (microdata.length > 0) tiers.push('microdata');
+            if (tables.length > 0) tiers.push('table');
+            if (text.trim().length > 0) tiers.push('text_only');
+            outObj.hydration_state = hydrationState;
+            if (hydrationTruncated) outObj.hydration_truncated = true;
+            outObj.microdata = microdata;
+            outObj.tables = tables;
+            outObj.source_tiers = tiers;
+          }
+          return JSON.stringify(outObj);
         })()
         """
     }
@@ -4019,10 +4308,11 @@ public final class ChromeBridge {
         tabId: Int? = nil,
         expectedUrlContains: String? = nil,
         clean: Bool = true,
+        structured: Bool = false,
         maxBytes: Int? = nil
     ) throws -> [String: Any] {
         try ChromeBridge.validatePositiveIndices(windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId)
-        let js = ChromeBridge.extractPageScript(clean: clean)
+        let js = ChromeBridge.extractPageScript(clean: clean, structured: structured)
         let execResult = try executeAtomicJS(js, windowIndex: windowIndex, tabIndex: tabIndex, tabId: tabId, expectedUrlContains: expectedUrlContains)
         let limit = maxBytes ?? ChromeBridge.defaultMaxResponseBytes
         try ChromeBridge.enforceByteLimit(execResult.payload, maxBytes: limit, source: "extract_page")
@@ -4185,6 +4475,7 @@ public final class ChromeBridge {
         let selCountMax = spec.selectorCountMax.map(String.init) ?? "null"
         let textContains = ChromeBridge.jsStringLiteral(spec.textContains ?? "")
         let textAbsent = ChromeBridge.jsStringLiteral(spec.textAbsent ?? "")
+        let settleMsJS = spec.settleMs.map(String.init) ?? "null"
         return """
         (() => {
           const href = (typeof location !== 'undefined' && location.href ? location.href : '').toLowerCase();
@@ -4264,6 +4555,25 @@ public final class ChromeBridge {
               const found = bodyText.toLowerCase().includes(textAbsent.toLowerCase());
               evidence.text_absent = !found;
               if (found) failed.push('text_absent');
+            }
+            const settleMs = \(settleMsJS);
+            if (settleMs !== null && typeof window !== 'undefined') {
+              const nowPerf = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+              if (!window.__tandemMutationObs && typeof MutationObserver !== 'undefined' && document.documentElement) {
+                window.__tandemLastMutation = nowPerf;
+                try {
+                  const obs = new MutationObserver(() => {
+                    window.__tandemLastMutation = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+                  });
+                  obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-expanded', 'aria-busy', 'disabled', 'data-state'] });
+                  window.__tandemMutationObs = obs;
+                } catch (_) {}
+              } else if (typeof window.__tandemLastMutation !== 'number') {
+                window.__tandemLastMutation = nowPerf;
+              }
+              const idleMs = Math.max(0, Math.round(nowPerf - window.__tandemLastMutation));
+              evidence.mutation_idle_ms = idleMs;
+              if (idleMs < settleMs) failed.push('settle_ms');
             }
             return JSON.stringify({ ok: failed.length === 0, failed_checks: failed, evidence });
           } catch (__e) {
@@ -5470,6 +5780,7 @@ public final class ChromeBridge {
     public func networkResponses(
         urlContains: String? = nil,
         filterURL: String? = nil,
+        sinceActionSeq: Int? = nil,
         port: Int = ChromeCDPClient.defaultPort
     ) -> [String: Any] {
         guard let targets = cdpClient.listTargets(port: port) else {
@@ -5507,14 +5818,202 @@ public final class ChromeBridge {
                 "message": "Target Chrome tab looks sensitive; refusing CDP network read."
             ]
         }
-        let resps = cdpClient.recentNetworkResponses(for: resolved, urlContains: filterURL)
-        return [
+        let resps = cdpClient.recentNetworkResponses(for: resolved, urlContains: filterURL, sinceActionSeq: sinceActionSeq)
+        var result: [String: Any] = [
             "ok": true,
             "action": "network_responses",
             "backend": cdpClient.lastWSBackend,
             "url": resolved.url,
+            "current_action_seq": cdpClient.currentActionSeq(),
             "count": resps.count,
             "responses": resps
+        ]
+        if let sinceActionSeq { result["since_action_seq"] = sinceActionSeq }
+        return result
+    }
+
+    /// Inspect a downloaded local file using magic bytes, SHA-256 receipt, and HTML-interstitial quarantine.
+    public static func inspectDownloadedFile(path rawPath: String, expectedFormat: String? = nil) throws -> [String: Any] {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        if let reason = SecurityPolicy.isSensitiveFilePath(expanded) {
+            throw CUError(.needsHuman, "Refusing to inspect sensitive local path '\(SafeFileSink.sanitizePathForError(expanded))': \(reason)")
+        }
+        let validatedPath = try SafeFileSink.validateReadPath(expanded)
+        let fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: validatedPath))
+        defer { try? fh.close() }
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: validatedPath)) ?? [:]
+        let totalBytes = (attrs[.size] as? NSNumber)?.intValue ?? 0
+
+        let headData = (try? fh.read(upToCount: 65_536)) ?? Data()
+        var hasher = SHA256()
+        hasher.update(data: headData)
+        var hashedBytes = headData.count
+        var shaPartial = false
+        let hashLimit = ChromeBridge.maxUploadBytes
+        while hashedBytes < hashLimit {
+            let chunk = (try? fh.read(upToCount: min(65_536, hashLimit - hashedBytes))) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            hashedBytes += chunk.count
+        }
+        if hashedBytes < totalBytes {
+            shaPartial = true
+        }
+        let shaHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+
+        let ext = URL(fileURLWithPath: validatedPath).pathExtension.lowercased()
+        let bytes = [UInt8](headData)
+        let headStr = String(decoding: headData, as: UTF8.self)
+        let trimmedLower = headStr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let detected: String = {
+            if bytes.count >= 5 && bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46 && bytes[4] == 0x2D {
+                return "pdf"
+            }
+            if bytes.count >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04 {
+                if ext == "xlsx" || ext == "docx" { return ext }
+                return "zip"
+            }
+            if bytes.count >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+                return "gzip"
+            }
+            if bytes.count >= 8 && Array(bytes[0..<8]) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+                return "png"
+            }
+            if bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+                return "jpeg"
+            }
+            if bytes.count >= 4 && bytes[0] == 0x50 && bytes[1] == 0x41 && bytes[2] == 0x52 && bytes[3] == 0x31 {
+                return "parquet"
+            }
+            if trimmedLower.hasPrefix("<!doctype html") || trimmedLower.hasPrefix("<html") || trimmedLower.hasPrefix("<head") || trimmedLower.hasPrefix("<body") ||
+               (trimmedLower.contains("<form") && trimmedLower.contains("<input")) {
+                return "html"
+            }
+            if (trimmedLower.hasPrefix("{") || trimmedLower.hasPrefix("[")) && totalBytes <= 2_097_152 {
+                let fullData = (try? Data(contentsOf: URL(fileURLWithPath: validatedPath))) ?? headData
+                if (try? JSONSerialization.jsonObject(with: fullData, options: [])) != nil {
+                    return "json"
+                }
+            } else if trimmedLower.hasPrefix("{") || trimmedLower.hasPrefix("[") {
+                return "json"
+            }
+            if !bytes.contains(0x00) {
+                if let firstLine = headStr.components(separatedBy: .newlines).first, firstLine.contains(",") {
+                    return "csv"
+                }
+                return "text"
+            }
+            return "binary"
+        }()
+
+        let normExpectedRaw = (expectedFormat?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? ext
+        let normExpected: String = {
+            switch normExpectedRaw {
+            case "jpg": return "jpeg"
+            case "gz": return "gzip"
+            default: return normExpectedRaw
+            }
+        }()
+
+        let nonHTMLFormats: Set<String> = ["csv", "tsv", "json", "jsonl", "pdf", "xlsx", "xls", "docx", "zip", "gzip", "parquet", "png", "jpeg", "webp", "xml"]
+        let magicBinaryFormats: Set<String> = ["pdf", "png", "jpeg", "zip", "xlsx", "docx", "gzip", "parquet"]
+
+        var formatMismatch = false
+        var quarantined = false
+        var quarantineReason: String?
+        var pageStatus: String?
+        var pageStatusSignals: [String]?
+
+        if detected == "html" && nonHTMLFormats.contains(normExpected) {
+            let cls = ChromeBridge.classifyHTMLPageStatus(headStr)
+            formatMismatch = true
+            quarantined = true
+            quarantineReason = "html_interstitial_in_\(normExpected)"
+            pageStatus = cls.status
+            pageStatusSignals = cls.signals
+        } else if magicBinaryFormats.contains(normExpected) && detected != normExpected && !(normExpected == "zip" && (detected == "xlsx" || detected == "docx")) {
+            formatMismatch = true
+            quarantined = true
+            quarantineReason = "magic_bytes_mismatch_\(detected)_for_\(normExpected)"
+        }
+
+        var receipt: [String: Any] = [
+            "ok": true,
+            "action": "downloads",
+            "path": SafeFileSink.sanitizePathForError(validatedPath),
+            "bytes": totalBytes,
+            "sha256": shaHex,
+            "detected_format": detected,
+            "expected_format": normExpected,
+            "format_mismatch": formatMismatch,
+            "quarantined": quarantined
+        ]
+        if shaPartial { receipt["sha256_partial"] = true }
+        if let quarantineReason { receipt["quarantine_reason"] = quarantineReason }
+        if let pageStatus { receipt["page_status"] = pageStatus }
+        if let pageStatusSignals, !pageStatusSignals.isEmpty { receipt["page_status_signals"] = pageStatusSignals }
+        return receipt
+    }
+
+    public func downloads(
+        path: String? = nil,
+        expectedFormat: String? = nil,
+        enable: Bool? = nil,
+        urlContains: String? = nil,
+        port: Int = ChromeCDPClient.defaultPort
+    ) throws -> [String: Any] {
+        if let p = path?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return try ChromeBridge.inspectDownloadedFile(path: p, expectedFormat: expectedFormat)
+        }
+        guard let targets = cdpClient.listTargets(port: port) else {
+            return [
+                "ok": true,
+                "action": "downloads",
+                "cdp_required": true,
+                "downloads": [] as [[String: Any]],
+                "hint": "Pass path: to inspect any downloaded file offline, or launch Chrome with --remote-debugging-port=\(port) for live CDP download events."
+            ]
+        }
+        let target: ChromeCDPClient.TargetInfo?
+        if let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines), !needle.isEmpty {
+            let matches = targets.filter { Self.cdpURLMatchesNeedle(url: $0.url, needle: needle) || $0.title.localizedCaseInsensitiveContains(needle) }
+            target = matches.count == 1 ? matches[0] : nil
+        } else if targets.count == 1 {
+            target = targets[0]
+        } else {
+            target = nil
+        }
+        guard let resolved = target else {
+            return [
+                "ok": true,
+                "action": "downloads",
+                "cdp_required": false,
+                "ambiguous": true,
+                "downloads": [] as [[String: Any]],
+                "hint": "Pass url_contains to target a specific CDP tab, or path: to inspect a downloaded file."
+            ]
+        }
+        if enable == true {
+            StoragePaths.ensureDirectories()
+            let res = cdpClient.enableDownloadBehavior(target: resolved, downloadDir: StoragePaths.downloadsDir)
+            return [
+                "ok": res.ok,
+                "action": "downloads",
+                "backend": cdpClient.lastWSBackend,
+                "enabled": res.ok,
+                "download_dir": StoragePaths.downloadsDir,
+                "message": res.errorMessage ?? "CDP download tracking enabled."
+            ]
+        }
+        let items = cdpClient.recentDownloads(for: resolved)
+        return [
+            "ok": true,
+            "action": "downloads",
+            "backend": cdpClient.lastWSBackend,
+            "url": resolved.url,
+            "count": items.count,
+            "downloads": items
         ]
     }
 
@@ -5634,6 +6133,7 @@ public final class ChromeBridge {
         url: String,
         js: String? = nil,
         captureNetwork: Bool = true,
+        structured: Bool = false,
         waitMs: Int = 4000,
         port: Int = 9223
     ) throws -> [String: Any] {
@@ -5692,7 +6192,7 @@ public final class ChromeBridge {
         _ = cdpClient.waitForNetworkIdle(target: target, idleMs: 300.0, timeoutMs: min(2500.0, Double(boundedMs)))
         try enforceTabSafety(title: finalTitle, url: finalURL)
 
-        let expr = trimmedJS.isEmpty ? ChromeBridge.extractPageScript(clean: true) : ChromeBridge.evalWrapperJS(trimmedJS)
+        let expr = trimmedJS.isEmpty ? ChromeBridge.extractPageScript(clean: true, structured: structured) : ChromeBridge.evalWrapperJS(trimmedJS)
         let evalRes = cdpClient.evaluate(target: target, expression: expr, timeoutSec: 6.0)
         let transportMs = cdpClient.lastTransportMs
         let backend = cdpClient.lastWSBackend

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -10,6 +11,264 @@ public enum OutputGuard {
         public let truncated: Bool
         public let fullPath: String?
         public let totalBytes: Int
+        public let spillId: String?
+        public let sha256: String?
+
+        public init(
+            text: String,
+            truncated: Bool,
+            fullPath: String?,
+            totalBytes: Int,
+            spillId: String? = nil,
+            sha256: String? = nil
+        ) {
+            self.text = text
+            self.truncated = truncated
+            self.fullPath = fullPath
+            self.totalBytes = totalBytes
+            self.spillId = spillId
+            self.sha256 = sha256
+        }
+    }
+
+    /// Hash-verified, seekable LRU store for oversized payloads spilled to disk.
+    public final class SpillStore: @unchecked Sendable {
+        public static let shared = SpillStore()
+
+        public struct Entry: Sendable {
+            public let id: String
+            public let path: String
+            public let sha256: String
+            public let totalBytes: Int
+            public let label: String
+            public let createdAt: CFAbsoluteTime
+        }
+
+        private let lock = NSLock()
+        private let maxEntries: Int
+        private let outputsDir: String
+        private var entriesById: [String: Entry] = [:]
+        private var order: [String] = []
+
+        public init(maxEntries: Int = 32, outputsDir: String = StoragePaths.outputsDir) {
+            self.maxEntries = max(1, maxEntries)
+            self.outputsDir = outputsDir
+        }
+
+        public static func sha256Hex(_ data: Data) -> String {
+            let digest = SHA256.hash(data: data)
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+
+        @discardableResult
+        public func register(data: Data, path: String, label: String) -> (spillId: String, sha256: String) {
+            let hash = Self.sha256Hex(data)
+            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
+            let spillId = String(id)
+            let entry = Entry(
+                id: spillId,
+                path: path,
+                sha256: hash,
+                totalBytes: data.count,
+                label: label,
+                createdAt: CFAbsoluteTimeGetCurrent()
+            )
+            lock.lock()
+            entriesById[spillId] = entry
+            order.removeAll { $0 == spillId }
+            order.append(spillId)
+            while order.count > maxEntries {
+                let evicted = order.removeFirst()
+                entriesById.removeValue(forKey: evicted)
+            }
+            lock.unlock()
+            return (spillId, hash)
+        }
+
+        public func entry(for spillId: String) -> Entry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entriesById[spillId]
+        }
+
+        public func clear() {
+            lock.lock()
+            entriesById.removeAll()
+            order.removeAll()
+            lock.unlock()
+        }
+
+        private static func resolveJSONPointer(_ pointer: String, in root: Any) -> (found: Bool, value: Any?) {
+            if pointer.isEmpty || pointer == "/" {
+                return (true, root)
+            }
+            guard pointer.hasPrefix("/") else {
+                return (false, nil)
+            }
+            let rawTokens = pointer.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            var current: Any = root
+            for rawTok in rawTokens {
+                let token = String(rawTok)
+                    .replacingOccurrences(of: "~1", with: "/")
+                    .replacingOccurrences(of: "~0", with: "~")
+                if let dict = current as? [String: Any] {
+                    guard let next = dict[token] else { return (false, nil) }
+                    current = next
+                } else if let arr = current as? [Any] {
+                    guard let idx = Int(token), idx >= 0, idx < arr.count else { return (false, nil) }
+                    current = arr[idx]
+                } else {
+                    return (false, nil)
+                }
+            }
+            return (true, current)
+        }
+
+        private static func serializeCompactJSON(_ value: Any?) -> String {
+            guard let value, !(value is NSNull) else { return "null" }
+            if let s = value as? String { return s }
+            if JSONSerialization.isValidJSONObject(value),
+               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+               let str = String(data: data, encoding: .utf8) {
+                return str
+            }
+            return "\(value)"
+        }
+
+        private static func sliceChars(_ text: String, offset: Int, limit: Int) -> (slice: String, nextOffset: Int, hasMore: Bool, totalChars: Int) {
+            let total = text.count
+            let clampedOffset = max(0, min(offset, total))
+            let startIdx = text.index(text.startIndex, offsetBy: clampedOffset)
+            let take = max(0, min(limit, total - clampedOffset))
+            let endIdx = text.index(startIdx, offsetBy: take)
+            let slice = String(text[startIdx..<endIdx])
+            let next = clampedOffset + take
+            return (slice, next, next < total, total)
+        }
+
+        public func read(
+            spillId: String,
+            jsonPointer: String? = nil,
+            contains: String? = nil,
+            offset: Int = 0,
+            limit: Int = 12_000
+        ) throws -> [String: Any] {
+            let trimmedId = spillId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmedId.isEmpty else {
+                throw CUError(.invalidParams, "read_spill requires a non-empty spill_id.")
+            }
+            let entry: Entry? = lock.withLock {
+                guard let e = entriesById[trimmedId] else { return nil }
+                order.removeAll { $0 == trimmedId }
+                order.append(trimmedId)
+                return e
+            }
+            guard let entry else {
+                throw CUError(.staleRef, "Unknown or expired spill_id '\(trimmedId)'.")
+            }
+
+            let safePath = try SafeFileSink.validateReadPath(entry.path, allowedRoots: [outputsDir])
+            guard let data = FileManager.default.contents(atPath: safePath) else {
+                throw CUError(.staleRef, "Spill backing file is no longer available for spill_id '\(trimmedId)'.")
+            }
+            let actualHash = Self.sha256Hex(data)
+            guard actualHash == entry.sha256 else {
+                throw CUError(
+                    .actionFailed,
+                    "Spill integrity check failed (SHA-256 mismatch) for spill_id '\(trimmedId)'.",
+                    details: ["error": "SPILL_INTEGRITY_FAILED", "spill_id": trimmedId]
+                )
+            }
+
+            let clampedOffset = max(0, offset)
+            let clampedLimit = max(1, min(48_000, limit))
+            let needle = contains?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            if let ptrRaw = jsonPointer?.trimmingCharacters(in: .whitespacesAndNewlines), !ptrRaw.isEmpty {
+                guard let rootObj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                    throw CUError(.invalidParams, "Spill '\(trimmedId)' is not valid JSON for json_pointer '\(ptrRaw)'.")
+                }
+                guard ptrRaw.hasPrefix("/") else {
+                    throw CUError(.invalidParams, "json_pointer must start with '/' (RFC 6901), got '\(ptrRaw)'.")
+                }
+                let resolved = Self.resolveJSONPointer(ptrRaw, in: rootObj)
+                guard resolved.found else {
+                    throw CUError(.staleRef, "json_pointer '\(ptrRaw)' not found in spill_id '\(trimmedId)'.")
+                }
+                if let arr = resolved.value as? [Any] {
+                    let filtered: [Any]
+                    if needle.isEmpty {
+                        filtered = arr
+                    } else {
+                        let lower = needle.lowercased()
+                        filtered = arr.filter { Self.serializeCompactJSON($0).lowercased().contains(lower) }
+                    }
+                    let totalRows = filtered.count
+                    let startRow = min(clampedOffset, totalRows)
+                    let endRow = min(startRow + min(clampedLimit, 200), totalRows)
+                    let pageRows = Array(filtered[startRow..<endRow])
+                    let hasMore = endRow < totalRows
+                    return [
+                        "ok": true,
+                        "action": "read_spill",
+                        "spill_id": trimmedId,
+                        "sha256": entry.sha256,
+                        "sha256_verified": true,
+                        "total_bytes": entry.totalBytes,
+                        "json_pointer": ptrRaw,
+                        "total_rows": totalRows,
+                        "offset": startRow,
+                        "next_offset": endRow,
+                        "has_more": hasMore,
+                        "rows": pageRows
+                    ]
+                }
+                let text = Self.serializeCompactJSON(resolved.value)
+                let sliced = Self.sliceChars(text, offset: clampedOffset, limit: clampedLimit)
+                return [
+                    "ok": true,
+                    "action": "read_spill",
+                    "spill_id": trimmedId,
+                    "sha256": entry.sha256,
+                    "sha256_verified": true,
+                    "total_bytes": entry.totalBytes,
+                    "json_pointer": ptrRaw,
+                    "total_chars": sliced.totalChars,
+                    "offset": clampedOffset,
+                    "next_offset": sliced.nextOffset,
+                    "has_more": sliced.hasMore,
+                    "content": sliced.slice
+                ]
+            }
+
+            let fullText = String(decoding: data, as: UTF8.self)
+            let targetText: String
+            if !needle.isEmpty {
+                let lower = needle.lowercased()
+                let lines = fullText.components(separatedBy: "\n").filter { $0.lowercased().contains(lower) }
+                targetText = lines.joined(separator: "\n")
+            } else {
+                targetText = fullText
+            }
+            let sliced = Self.sliceChars(targetText, offset: clampedOffset, limit: clampedLimit)
+            var res: [String: Any] = [
+                "ok": true,
+                "action": "read_spill",
+                "spill_id": trimmedId,
+                "sha256": entry.sha256,
+                "sha256_verified": true,
+                "total_bytes": entry.totalBytes,
+                "total_chars": sliced.totalChars,
+                "offset": clampedOffset,
+                "next_offset": sliced.nextOffset,
+                "has_more": sliced.hasMore,
+                "content": sliced.slice
+            ]
+            if !needle.isEmpty {
+                res["contains"] = needle
+            }
+            return res
+        }
     }
 
     public static var defaultMaxBytes: Int {
@@ -24,7 +283,8 @@ public enum OutputGuard {
         _ text: String,
         maxBytes: Int = OutputGuard.defaultMaxBytes,
         label: String = "output",
-        outputsDir: String = StoragePaths.outputsDir
+        outputsDir: String = StoragePaths.outputsDir,
+        spillStore: SpillStore? = SpillStore.shared
     ) -> TruncateResult {
         let data = Data(text.utf8)
         let total = data.count
@@ -41,9 +301,16 @@ public enum OutputGuard {
         let fullPath = (outputsDir as NSString).appendingPathComponent(fileName)
 
         var savedPath: String?
+        var spillId: String?
+        var spillHash: String?
         if let safePath = try? SafeFileSink.validateWritePath(fullPath, allowedRoots: [outputsDir]) {
             if (try? SafeFileSink.writeFileSafe(data: data, to: safePath, mode: 0o600, allowedRoots: [outputsDir])) != nil {
                 savedPath = safePath
+                if let spillStore {
+                    let receipt = spillStore.register(data: data, path: safePath, label: prefixName)
+                    spillId = receipt.spillId
+                    spillHash = receipt.sha256
+                }
             }
         }
 
@@ -52,9 +319,10 @@ public enum OutputGuard {
         let head = decodeUTF8Prefix(data, limit: headBytes)
         let tail = decodeUTF8Suffix(data, limit: tailBytes)
         let omitted = max(0, total - head.utf8.count - tail.utf8.count)
-        let locNote = savedPath.map { " Full output saved to \($0)" } ?? ""
+        let spillNote = spillId.map { " spill_id=\($0)" } ?? ""
+        let locNote = savedPath.map { " Full output saved to \($0).\((spillNote.isEmpty ? "" : " Use cu_chrome(action:'read_spill',\(spillNote.trimmingCharacters(in: .whitespaces))) to seek."))" } ?? ""
         let preview = "\(head)\n\n... [TRUNCATED \(omitted) of \(total) bytes.\(locNote)] ...\n\n\(tail)"
-        return TruncateResult(text: preview, truncated: true, fullPath: savedPath, totalBytes: total)
+        return TruncateResult(text: preview, truncated: true, fullPath: savedPath, totalBytes: total, spillId: spillId, sha256: spillHash)
     }
 
     private static func decodeUTF8Prefix(_ data: Data, limit: Int) -> String {

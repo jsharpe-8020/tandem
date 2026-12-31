@@ -7,11 +7,12 @@ public enum StoragePaths {
     public static let rootDir = "/tmp/tandem"
     public static let capturesDir = "/tmp/tandem/captures"
     public static let outputsDir = "/tmp/tandem/outputs"
+    public static let downloadsDir = "/tmp/tandem/downloads"
     public static let auditLogPath = "/tmp/tandem/audit.jsonl"
 
     public static func ensureDirectories() {
         let fm = FileManager.default
-        for dir in [rootDir, capturesDir, outputsDir] {
+        for dir in [rootDir, capturesDir, outputsDir, downloadsDir] {
             if !fm.fileExists(atPath: dir) {
                 try? fm.createDirectory(
                     atPath: dir,
@@ -29,7 +30,7 @@ public enum StoragePaths {
         ensureDirectories()
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
-        for dir in [capturesDir, outputsDir] {
+        for dir in [capturesDir, outputsDir, downloadsDir] {
             guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for name in entries {
                 let full = (dir as NSString).appendingPathComponent(name)

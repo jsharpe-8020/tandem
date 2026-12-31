@@ -132,6 +132,10 @@ public final class ChromeCDPClient: @unchecked Sendable {
         let networkErrors = CDPErrorRingBuffer(capacity: 50, maxStringLength: 500)
         let networkResponses = CDPErrorRingBuffer(capacity: 64, maxStringLength: 500)
         let networkTracker = CDPNetworkTracker()
+        var requestActionMeta: [String: (seq: Int, action: String, method: String)] = [:]
+        var requestActionOrder: [String] = []
+        var downloadByGuid: [String: [String: Any]] = [:]
+        var downloadOrder: [String] = []
 
         init(targetId: String, wsURL: URL, task: URLSessionWebSocketTask?, cppHandle: UnsafeMutableRawPointer? = nil) {
             self.targetId = targetId
@@ -167,6 +171,29 @@ public final class ChromeCDPClient: @unchecked Sendable {
     private var connections: [String: Connection] = [:]
     private let session: URLSession
     private var reachableCache: (port: Int, reachable: Bool, checkedAt: CFAbsoluteTime)?
+    private var actionSeq: Int = 0
+    private var currentActionName: String = ""
+
+    @discardableResult
+    public func beginAction(_ action: String) -> Int {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        actionSeq += 1
+        currentActionName = action
+        return actionSeq
+    }
+
+    public func currentActionSeq() -> Int {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        return actionSeq
+    }
+
+    private func currentActionSnapshot() -> (seq: Int, action: String) {
+        poolLock.lock()
+        defer { poolLock.unlock() }
+        return (actionSeq, currentActionName)
+    }
 
     public init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -413,14 +440,55 @@ public final class ChromeCDPClient: @unchecked Sendable {
         return conn.networkTracker.idleDurationMs() >= idleMs
     }
 
-    public func recentNetworkResponses(for target: TargetInfo, urlContains: String? = nil) -> [[String: Any]] {
+    public func recentNetworkResponses(for target: TargetInfo, urlContains: String? = nil, sinceActionSeq: Int? = nil) -> [[String: Any]] {
         guard let conn = getOrCreateConnection(target: target) else { return [] }
         ensurePassiveDomains(conn)
-        let snap = conn.networkResponses.snapshot()
+        var snap = conn.networkResponses.snapshot()
+        if let minSeq = sinceActionSeq {
+            snap = snap.filter { (($0["action_seq"] as? Int) ?? 0) >= minSeq }
+        }
         guard let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty else {
             return snap
         }
         return snap.filter { (($0["url"] as? String) ?? "").lowercased().contains(needle) }
+    }
+
+    public func recentDownloads(for target: TargetInfo) -> [[String: Any]] {
+        guard let conn = getOrCreateConnection(target: target) else { return [] }
+        ensurePassiveDomains(conn)
+        conn.lock.lock()
+        defer { conn.lock.unlock() }
+        return conn.downloadOrder.compactMap { conn.downloadByGuid[$0] }
+    }
+
+    public func enableDownloadBehavior(target: TargetInfo, downloadDir: String, timeoutSec: Double = 3.0) -> (ok: Bool, errorMessage: String?) {
+        guard let conn = getOrCreateConnection(target: target) else {
+            return (false, "CDP WebSocket unavailable")
+        }
+        ensurePassiveDomains(conn)
+        let params: [String: Any] = [
+            "behavior": "allowAndName",
+            "downloadPath": downloadDir,
+            "eventsEnabled": true
+        ]
+        guard let resp = send(conn, method: "Browser.setDownloadBehavior", params: params, timeoutSec: timeoutSec) else {
+            return (false, "Browser.setDownloadBehavior timed out")
+        }
+        if let err = setRespError(resp) {
+            return (false, err)
+        }
+        return (true, nil)
+    }
+
+    public static func filterNetworkResponses(_ entries: [[String: Any]], urlContains: String? = nil, sinceActionSeq: Int? = nil) -> [[String: Any]] {
+        var out = entries
+        if let minSeq = sinceActionSeq {
+            out = out.filter { (($0["action_seq"] as? Int) ?? 0) >= minSeq }
+        }
+        guard let needle = urlContains?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty else {
+            return out
+        }
+        return out.filter { (($0["url"] as? String) ?? "").lowercased().contains(needle) }
     }
 
     public func getResponseBody(target: TargetInfo, requestId: String, timeoutSec: Double = 5.0) -> (ok: Bool, body: String?, base64Encoded: Bool, errorMessage: String?) {
@@ -774,10 +842,26 @@ public final class ChromeCDPClient: @unchecked Sendable {
         case "Network.requestWillBeSent":
             if let reqId = params["requestId"] as? String {
                 conn.networkTracker.onRequestStarted(requestId: reqId)
+                let snap = currentActionSnapshot()
+                let method = (params["request"] as? [String: Any])?["method"] as? String ?? "GET"
+                conn.lock.lock()
+                if conn.requestActionMeta[reqId] == nil {
+                    conn.requestActionMeta[reqId] = (seq: snap.seq, action: snap.action, method: method)
+                    conn.requestActionOrder.append(reqId)
+                    while conn.requestActionOrder.count > 256 {
+                        let evicted = conn.requestActionOrder.removeFirst()
+                        conn.requestActionMeta.removeValue(forKey: evicted)
+                    }
+                }
+                conn.lock.unlock()
             }
         case "Network.loadingFinished":
             if let reqId = params["requestId"] as? String {
                 conn.networkTracker.onRequestEnded(requestId: reqId)
+                conn.lock.lock()
+                conn.requestActionMeta.removeValue(forKey: reqId)
+                conn.requestActionOrder.removeAll { $0 == reqId }
+                conn.lock.unlock()
             }
         case "Network.responseReceived":
             let resp = params["response"] as? [String: Any] ?? [:]
@@ -785,15 +869,24 @@ public final class ChromeCDPClient: @unchecked Sendable {
             let rawURL = resp["url"] as? String ?? ""
             let reqId = params["requestId"] as? String ?? ""
             let mime = resp["mimeType"] as? String ?? ""
+            let meta: (seq: Int, action: String, method: String)? = conn.lock.withLock {
+                conn.requestActionMeta[reqId]
+            }
             if !reqId.isEmpty && status >= 200 && status < 400 {
                 let lowerMime = mime.lowercased()
                 if lowerMime.contains("json") || lowerMime.contains("html") || lowerMime.contains("text") {
-                    conn.networkResponses.append([
+                    var rec: [String: Any] = [
                         "request_id": reqId,
                         "status": status,
                         "mime_type": mime,
                         "url": Self.sanitizeNetworkURL(rawURL)
-                    ])
+                    ]
+                    if let meta {
+                        rec["action_seq"] = meta.seq
+                        if !meta.action.isEmpty { rec["action"] = meta.action }
+                        rec["method"] = meta.method
+                    }
+                    conn.networkResponses.append(rec)
                 }
             }
             guard status >= 400 else { return }
@@ -806,6 +899,10 @@ public final class ChromeCDPClient: @unchecked Sendable {
         case "Network.loadingFailed":
             if let reqId = params["requestId"] as? String {
                 conn.networkTracker.onRequestEnded(requestId: reqId)
+                conn.lock.lock()
+                conn.requestActionMeta.removeValue(forKey: reqId)
+                conn.requestActionOrder.removeAll { $0 == reqId }
+                conn.lock.unlock()
             }
             conn.networkErrors.append([
                 "kind": "load_failed",
@@ -813,6 +910,39 @@ public final class ChromeCDPClient: @unchecked Sendable {
                 "canceled": params["canceled"] as? Bool ?? false,
                 "type": params["type"] as? String ?? ""
             ])
+        case "Browser.downloadWillBegin", "Page.downloadWillBegin":
+            let guid = (params["guid"] as? String) ?? ""
+            guard !guid.isEmpty else { return }
+            let snap = currentActionSnapshot()
+            let rec: [String: Any] = [
+                "guid": guid,
+                "url": Self.sanitizeNetworkURL((params["url"] as? String) ?? ""),
+                "suggested_filename": (params["suggestedFilename"] as? String) ?? "",
+                "state": "inProgress",
+                "action_seq": snap.seq,
+                "action": snap.action
+            ]
+            conn.lock.lock()
+            conn.downloadByGuid[guid] = rec
+            conn.downloadOrder.removeAll { $0 == guid }
+            conn.downloadOrder.append(guid)
+            while conn.downloadOrder.count > 32 {
+                let evicted = conn.downloadOrder.removeFirst()
+                conn.downloadByGuid.removeValue(forKey: evicted)
+            }
+            conn.lock.unlock()
+        case "Browser.downloadProgress", "Page.downloadProgress":
+            let guid = (params["guid"] as? String) ?? ""
+            guard !guid.isEmpty else { return }
+            conn.lock.lock()
+            if var rec = conn.downloadByGuid[guid] {
+                if let state = params["state"] as? String { rec["state"] = state }
+                if let received = params["receivedBytes"] as? NSNumber { rec["received_bytes"] = received.intValue }
+                if let total = params["totalBytes"] as? NSNumber { rec["total_bytes"] = total.intValue }
+                if let fp = params["filePath"] as? String, !fp.isEmpty { rec["file_path"] = fp }
+                conn.downloadByGuid[guid] = rec
+            }
+            conn.lock.unlock()
         default:
             break
         }

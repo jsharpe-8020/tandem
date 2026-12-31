@@ -308,6 +308,9 @@ public final class MCPServer: @unchecked Sendable {
                     "properties": [
                         "goal": ["type": "string", "description": "Optional goal label for speculative plan caching/replay."],
                         "cache_mode": ["type": "string", "enum": ["auto", "replay_only", "bypass"], "description": "Plan cache policy (default 'auto')."],
+                        "recipe": ["type": "string", "description": "Optional saved recipe name to expand into steps."],
+                        "recipe_save": ["type": "string", "description": "Optional recipe name to persist on successful execution."],
+                        "params": ["type": "object", "description": "Optional template parameters for recipe expansion/saving."],
                         "include_menus": ["type": "boolean", "description": "Also walk the application's native macOS AXMenuBar items during cu_run (auto-enabled when any step targets MenuBarItem or MenuItem)."],
                         "expected_state_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if UI state_hash drifted."],
                         "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
@@ -367,7 +370,7 @@ public final class MCPServer: @unchecked Sendable {
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "send_to_back", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors", "network_responses", "network_body", "headless_scrape"], "description": "Chrome bridge action."],
+                        "action": ["type": "string", "enum": ["tabs", "focus_tab", "send_to_back", "new_tab", "new_window", "navigate", "dom_snapshot", "extract_page", "eval", "click_index", "type_index", "fill_fields", "webmcp_list", "webmcp_call", "audit_layout", "upload_file", "close_tab", "close_window", "console_errors", "network_errors", "network_responses", "network_body", "headless_scrape", "read_spill", "downloads"], "description": "Chrome bridge action."],
                         "window_index": ["type": "integer", "minimum": 1, "description": "1-based Chrome window index (works across focus_tab, new_tab, navigate, dom_snapshot, extract_page, eval, upload_file to avoid stealing focus)."],
                         "tab_index": ["type": "integer", "minimum": 1, "description": "1-based tab index within window (works across focus_tab, navigate, dom_snapshot, extract_page, eval, upload_file without switching active tab)."],
                         "tab_id": ["type": "integer", "minimum": 1, "description": "Persistent Chrome tab_id from tabs/new_tab/new_window (immune to window z-order shifts or tab insertions). For close_tab, defaults to most recent owned tab when omitted."],
@@ -412,8 +415,18 @@ public final class MCPServer: @unchecked Sendable {
                         "drop_selector": ["type": "string", "description": "Optional CSS selector for a drag-and-drop upload zone to receive synthetic dragenter/dragover/drop events with a File DataTransfer."],
                         "expected_dom_hash": ["type": "string", "description": "Fail closed (STATE_MISMATCH) if Chrome dom_hash changed before eval/upload_file."],
                         "args": ["description": "Optional JSON data (object, array, string, number, bool; max 128 KB) bound as 'args' inside cu_chrome(action:'eval') without triggering JS token filters on prose/text."],
-                        "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, timeout_ms)."],
+                        "expect": ["type": "object", "description": "Optional postcondition receipt (url_contains, title_contains, selector_exists, selector_absent, selector_count {selector, exact?, min?, max?}, text_contains, text_absent, settle_ms, timeout_ms)."],
                         "clean": ["type": "boolean", "description": "For extract_page: strip nav/header/footer/chat widgets and extract og_title/json_ld (default true)."],
+                        "structured": ["type": "boolean", "description": "For extract_page/headless_scrape: extract hydration state, microdata, and visible tables with source tiers."],
+                        "track_popups": ["type": "boolean", "description": "For click_index/eval: diff tabs before/after and emit opened_tab_ids/opened_tabs."],
+                        "since_action_seq": ["type": "integer", "minimum": 0, "description": "For network_responses: filter to requests started at or after action_seq."],
+                        "spill_id": ["type": "string", "description": "For read_spill: spill receipt ID from a truncated payload."],
+                        "json_pointer": ["type": "string", "description": "For read_spill: RFC 6901 JSON Pointer (e.g. /props/items)."],
+                        "contains": ["type": "string", "description": "For read_spill: case-insensitive filter string."],
+                        "offset": ["type": "integer", "minimum": 0, "description": "For read_spill: char or row offset."],
+                        "limit": ["type": "integer", "minimum": 1, "description": "For read_spill: max chars or rows to return."],
+                        "expected_format": ["type": "string", "description": "For downloads: expected format (csv, pdf, json, etc.) for mismatch quarantine."],
+                        "enable": ["type": "boolean", "description": "For downloads: enable CDP download tracking into /tmp/tandem/downloads."],
                         "max_bytes": ["type": "integer", "minimum": 1, "description": "Optional explicit byte cap for extract_page/network_body; throws RESPONSE_TOO_LARGE when exceeded."],
                         "strict_limit": ["type": "boolean", "description": "For network_body: when true, fail with RESPONSE_TOO_LARGE instead of truncating beyond max_bytes."],
                         "read_only": ["type": "boolean", "description": "Hard read-only mode: permits only inspection actions (tabs, extract_page, dom_snapshot, console_errors, network_errors, network_responses, network_body, webmcp_list, audit_layout)."],
@@ -549,6 +562,25 @@ public final class MCPServer: @unchecked Sendable {
                 return makeErrorResponse(id: id, code: -32602, message: "Missing tool name in tools/call")
             }
             let toolArgs = (params["arguments"] as? [String: Any]) ?? [:]
+            let argCheck = Self.validateToolArguments(toolName: toolName, args: toolArgs)
+            if !argCheck.ok {
+                let errPayload: [String: Any] = [
+                    "ok": false,
+                    "error_code": CUErrorCode.invalidParams.rawValue,
+                    "message": argCheck.message ?? "Unknown argument(s) for \(toolName).",
+                    "unknown_arguments": argCheck.unknownKeys,
+                    "suggestions": argCheck.suggestions
+                ]
+                return makeSuccessResponse(id: id, result: [
+                    "content": [
+                        [
+                            "type": "text",
+                            "text": JSONCodec.stringify(errPayload, pretty: false)
+                        ]
+                    ],
+                    "isError": true
+                ])
+            }
             let reqKey = Self.requestKey(for: id)
             let workTask = Task<CUSession.ToolResponse, Never> {
                 await self.session.callTool(name: toolName, args: toolArgs)
@@ -582,6 +614,85 @@ public final class MCPServer: @unchecked Sendable {
         default:
             return makeErrorResponse(id: id, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    private static let allowedPropertiesByTool: [String: Set<String>] = {
+        var map: [String: Set<String>] = [:]
+        for def in toolDefinitions {
+            guard let name = def["name"] as? String,
+                  let schema = def["inputSchema"] as? [String: Any],
+                  let props = schema["properties"] as? [String: Any] else {
+                continue
+            }
+            map[name] = Set(props.keys)
+        }
+        return map
+    }()
+
+    private static func levenshteinDistance(_ a: String, _ b: String) -> Int {
+        let s = Array(a)
+        let t = Array(b)
+        if s.isEmpty { return t.count }
+        if t.isEmpty { return s.count }
+        var prev = Array(0...t.count)
+        for i in 1...s.count {
+            var cur = [Int](repeating: 0, count: t.count + 1)
+            cur[0] = i
+            for j in 1...t.count {
+                let cost = (s[i - 1] == t[j - 1]) ? 0 : 1
+                cur[j] = min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+            }
+            prev = cur
+        }
+        return prev[t.count]
+    }
+
+    /// Reject unknown top-level tool arguments before dispatch, with closest-key typo suggestions.
+    public static func validateToolArguments(
+        toolName: String,
+        args: [String: Any]
+    ) -> (ok: Bool, unknownKeys: [String], suggestions: [String: String], message: String?) {
+        guard let allowed = allowedPropertiesByTool[toolName] else {
+            return (true, [], [:], nil)
+        }
+        let unknown = args.keys.filter { $0 != "telemetry_source" && !allowed.contains($0) }.sorted()
+        guard !unknown.isEmpty else {
+            return (true, [], [:], nil)
+        }
+        var suggestions: [String: String] = [:]
+        var parts: [String] = []
+        for bad in unknown {
+            let badLower = bad.lowercased()
+            var bestKey: String?
+            var bestDist = Int.max
+            for cand in allowed.sorted() {
+                let candLower = cand.lowercased()
+                let dist = levenshteinDistance(badLower, candLower)
+                if dist <= 3 && dist < bestDist {
+                    bestDist = dist
+                    bestKey = cand
+                }
+            }
+            if bestKey == nil {
+                let cands = allowed.sorted()
+                bestKey = cands
+                    .filter { $0.lowercased().hasPrefix(badLower) }
+                    .min { abs($0.count - badLower.count) < abs($1.count - badLower.count) }
+                    ?? cands
+                        .filter { $0.lowercased().contains(badLower) }
+                        .min { abs($0.count - badLower.count) < abs($1.count - badLower.count) }
+                    ?? cands
+                        .filter { badLower.hasPrefix($0.lowercased()) || badLower.contains($0.lowercased()) }
+                        .max { $0.count < $1.count }
+            }
+            if let s = bestKey {
+                suggestions[bad] = s
+                parts.append("\(bad) (did you mean '\(s)'?)")
+            } else {
+                parts.append(bad)
+            }
+        }
+        return (false, unknown, suggestions, "Unknown argument(s) for \(toolName): \(parts.joined(separator: ", ")).")
     }
 
     private func makeSuccessResponse(id: Any, result: Any) -> String {
