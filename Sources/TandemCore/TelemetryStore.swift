@@ -442,35 +442,102 @@ public final class TelemetryStore: @unchecked Sendable {
         var evalStreakCalls = 0
     }
 
-    /// Conservative, transparent net-savings calculation over rolling 24h / 7d / 30d windows.
-    /// Caps individual call durations at `120s` so bad/hung outliers never distort time spent.
-    public static func computeNetSavings(
-        fromPath path: String = TelemetryStore.defaultEventsPath,
-        now: Date = Date(),
-        includeSelfCheck: Bool = false
-    ) -> [String: Any] {
-        let maxCallMs = 120_000.0
-        let obsCreditShare = 0.50
-        let obsTokensSaved = 1200.0
-        let obsSecondsSaved = 2.2
-        let batchCreditShare = 0.60
-        let batchTokensSaved = 350.0
-        let batchSecondsSaved = 5.0
-        let directAESecondsSaved = 0.20
-        let charsPerToken = 4.0
+    private final class ISODateParser: @unchecked Sendable {
+        static let shared = ISODateParser()
+        private let lock = NSLock()
+        private let frac: ISO8601DateFormatter
+        private let plain: ISO8601DateFormatter
 
-        let modelMeta: [String: Any] = [
-            "max_call_ms": maxCallMs,
-            "chars_per_token": charsPerToken,
-            "obs_ax_credit_share": obsCreditShare,
-            "obs_ax_tokens": obsTokensSaved,
-            "obs_ax_seconds": obsSecondsSaved,
-            "batch_credit_share": batchCreditShare,
-            "batch_tokens": batchTokensSaved,
-            "batch_seconds": batchSecondsSaved,
-            "direct_ae_seconds": directAESecondsSaved
+        private init() {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.frac = f
+            let p = ISO8601DateFormatter()
+            p.formatOptions = [.withInternetDateTime]
+            self.plain = p
+        }
+
+        func parse(_ raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return frac.date(from: raw) ?? plain.date(from: raw)
+        }
+    }
+
+    private struct SavingsRow: Sendable {
+        let sid: String
+        let ts: Date
+        let toolAction: String
+        let ok: Bool
+        let timingMs: Double
+        let respBytes: Int
+        let backend: String?
+        let explicitInScript: Bool
+        let hasGapIsIdle: Bool
+        var isNested: Bool
+    }
+
+    private struct SavingsCacheKey: Hashable, Sendable {
+        let path: String
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+        let includeSelfCheck: Bool
+    }
+
+    private final class SavingsCache: @unchecked Sendable {
+        static let shared = SavingsCache()
+        private let lock = NSLock()
+        private var entries: [SavingsCacheKey: [SavingsRow]] = [:]
+        private var order: [SavingsCacheKey] = []
+        private let maxEntries = 8
+
+        func get(_ key: SavingsCacheKey) -> [SavingsRow]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ key: SavingsCacheKey, rows: [SavingsRow]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                order.append(key)
+                while order.count > maxEntries {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[key] = rows
+        }
+    }
+
+    private static let savingsMaxCallMs = 120_000.0
+    private static let savingsObsCreditShare = 0.50
+    private static let savingsObsTokensSaved = 1200.0
+    private static let savingsObsSecondsSaved = 2.2
+    private static let savingsBatchCreditShare = 0.60
+    private static let savingsBatchTokensSaved = 350.0
+    private static let savingsBatchSecondsSaved = 5.0
+    private static let savingsDirectAESecondsSaved = 0.20
+    private static let savingsCharsPerToken = 4.0
+
+    private static func savingsModelMeta() -> [String: Any] {
+        [
+            "max_call_ms": savingsMaxCallMs,
+            "chars_per_token": savingsCharsPerToken,
+            "obs_ax_credit_share": savingsObsCreditShare,
+            "obs_ax_tokens": savingsObsTokensSaved,
+            "obs_ax_seconds": savingsObsSecondsSaved,
+            "batch_credit_share": savingsBatchCreditShare,
+            "batch_tokens": savingsBatchTokensSaved,
+            "batch_seconds": savingsBatchSecondsSaved,
+            "direct_ae_seconds": savingsDirectAESecondsSaved
         ]
+    }
 
+    private static func emptyNetSavings() -> [String: Any] {
         let emptyWindow: [String: Any] = [
             "calls": 0,
             "tokens_saved": 0,
@@ -480,73 +547,15 @@ public final class TelemetryStore: @unchecked Sendable {
             "seconds_spent": 0.0,
             "net_seconds": 0.0
         ]
+        return [
+            "day": emptyWindow,
+            "week": emptyWindow,
+            "month": emptyWindow,
+            "model": savingsModelMeta()
+        ]
+    }
 
-        var st = stat()
-        guard Darwin.lstat(path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size <= 128 * 1024 * 1024,
-              let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return [
-                "day": emptyWindow,
-                "week": emptyWindow,
-                "month": emptyWindow,
-                "model": modelMeta
-            ]
-        }
-
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        isoPlain.formatOptions = [.withInternetDateTime]
-
-        struct SavRow {
-            let sid: String
-            let ts: Date
-            let toolAction: String
-            let ok: Bool
-            let timingMs: Double
-            let respBytes: Int
-            let backend: String?
-            let explicitInScript: Bool
-            let hasGapIsIdle: Bool
-            var isNested: Bool
-        }
-
-        var rows: [SavRow] = []
-        var indicesBySession: [String: [Int]] = [:]
-        for line in raw.split(whereSeparator: \.isNewline) {
-            guard let data = line.data(using: .utf8),
-                  let obj = JSONCodec.parseObject(data),
-                  (obj["event"] as? String) == "tool_call",
-                  let props = obj["properties"] as? [String: Any],
-                  let tsRaw = obj["ts"] as? String,
-                  let dt = isoFrac.date(from: tsRaw) ?? isoPlain.date(from: tsRaw) else { continue }
-            if !includeSelfCheck && ((props["source"] as? String)?.lowercased() == "self_check") { continue }
-            let sid = (obj["session_id"] as? String) ?? "unknown"
-            let ta = (props["tool_action"] as? String) ?? (props["tool"] as? String) ?? "unknown"
-            let ok = (props["ok"] as? Bool) ?? true
-            let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
-            let timingMs = rawTiming.isFinite ? max(0, rawTiming) : 0
-            let respBytes = max(0, (props["response_bytes"] as? NSNumber)?.intValue ?? 0)
-            let backend = props["backend"] as? String
-            let inScript = (props["in_script"] as? Bool) == true
-            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
-            let idx = rows.count
-            rows.append(SavRow(
-                sid: sid,
-                ts: dt,
-                toolAction: ta,
-                ok: ok,
-                timingMs: timingMs,
-                respBytes: respBytes,
-                backend: backend,
-                explicitInScript: inScript,
-                hasGapIsIdle: hasGapIsIdle,
-                isNested: inScript
-            ))
-            indicesBySession[sid, default: []].append(idx)
-        }
-
+    private static func markLegacyNestedSavingsRows(_ rows: inout [SavingsRow], indicesBySession: [String: [Int]]) {
         // Exclude legacy v3.4.0 nested calls inside cu_script runs via timestamp overlap.
         for (_, idxs) in indicesBySession {
             for pos in 0..<idxs.count {
@@ -574,14 +583,16 @@ public final class TelemetryStore: @unchecked Sendable {
                 }
             }
         }
+    }
 
+    private static func finalizeNetSavings(rows: [SavingsRow], now: Date) -> [String: Any] {
         let windows: [(String, TimeInterval)] = [
             ("day", 86_400.0),
             ("week", 7.0 * 86_400.0),
             ("month", 30.0 * 86_400.0)
         ]
 
-        var out: [String: Any] = ["model": modelMeta]
+        var out: [String: Any] = ["model": savingsModelMeta()]
         for (name, secs) in windows {
             let cutoff = now.addingTimeInterval(-secs)
             var calls = 0
@@ -594,14 +605,14 @@ public final class TelemetryStore: @unchecked Sendable {
                 if r.isNested {
                     // Credit only successful nested script calls as avoided LLM round-trips.
                     if r.ok {
-                        tokSaved += batchCreditShare * batchTokensSaved
-                        secSaved += batchCreditShare * batchSecondsSaved
+                        tokSaved += savingsBatchCreditShare * savingsBatchTokensSaved
+                        secSaved += savingsBatchCreditShare * savingsBatchSecondsSaved
                     }
                     continue
                 }
                 calls += 1
-                tokSpent += Double(r.respBytes) / charsPerToken
-                secSpent += min(r.timingMs, maxCallMs) / 1000.0
+                tokSpent += Double(r.respBytes) / savingsCharsPerToken
+                secSpent += min(r.timingMs, savingsMaxCallMs) / 1000.0
 
                 if r.ok {
                     if r.toolAction == "cu_observe"
@@ -610,15 +621,15 @@ public final class TelemetryStore: @unchecked Sendable {
                         || r.toolAction == "cu_observe.expand_ref"
                         || r.toolAction == "cu_observe.inspect_ref"
                         || r.toolAction == "cu_observe.read_text_ref" {
-                        tokSaved += obsCreditShare * obsTokensSaved
-                        secSaved += obsCreditShare * obsSecondsSaved
+                        tokSaved += savingsObsCreditShare * savingsObsTokensSaved
+                        secSaved += savingsObsCreditShare * savingsObsSecondsSaved
                     }
                     if r.toolAction == "cu_chrome.fill_fields" || r.toolAction == "cu_run" {
-                        tokSaved += batchCreditShare * batchTokensSaved
-                        secSaved += batchCreditShare * batchSecondsSaved
+                        tokSaved += savingsBatchCreditShare * savingsBatchTokensSaved
+                        secSaved += savingsBatchCreditShare * savingsBatchSecondsSaved
                     }
                     if r.backend == "direct_ae" {
-                        secSaved += directAESecondsSaved
+                        secSaved += savingsDirectAESecondsSaved
                     }
                 }
             }
@@ -638,6 +649,76 @@ public final class TelemetryStore: @unchecked Sendable {
             ]
         }
         return out
+    }
+
+    /// Conservative, transparent net-savings calculation over rolling 24h / 7d / 30d windows.
+    /// Caps individual call durations at `120s` so bad/hung outliers never distort time spent.
+    public static func computeNetSavings(
+        fromPath path: String = TelemetryStore.defaultEventsPath,
+        now: Date = Date(),
+        includeSelfCheck: Bool = false
+    ) -> [String: Any] {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size <= 128 * 1024 * 1024 else {
+            return emptyNetSavings()
+        }
+
+        let cacheKey = SavingsCacheKey(
+            path: path,
+            ino: UInt64(st.st_ino),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: Int64(st.st_size),
+            includeSelfCheck: includeSelfCheck
+        )
+        if let cached = SavingsCache.shared.get(cacheKey) {
+            return finalizeNetSavings(rows: cached, now: now)
+        }
+
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return emptyNetSavings()
+        }
+
+        var rows: [SavingsRow] = []
+        var indicesBySession: [String: [Int]] = [:]
+        for line in raw.split(whereSeparator: \.isNewline) {
+            guard let data = line.data(using: .utf8),
+                  let obj = JSONCodec.parseObject(data),
+                  (obj["event"] as? String) == "tool_call",
+                  let props = obj["properties"] as? [String: Any],
+                  let tsRaw = obj["ts"] as? String,
+                  let dt = ISODateParser.shared.parse(tsRaw) else { continue }
+            if !includeSelfCheck && ((props["source"] as? String)?.lowercased() == "self_check") { continue }
+            let sid = (obj["session_id"] as? String) ?? "unknown"
+            let ta = (props["tool_action"] as? String) ?? (props["tool"] as? String) ?? "unknown"
+            let ok = (props["ok"] as? Bool) ?? true
+            let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
+            let timingMs = rawTiming.isFinite ? max(0, rawTiming) : 0
+            let respBytes = max(0, (props["response_bytes"] as? NSNumber)?.intValue ?? 0)
+            let backend = props["backend"] as? String
+            let inScript = (props["in_script"] as? Bool) == true
+            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
+            let idx = rows.count
+            rows.append(SavingsRow(
+                sid: sid,
+                ts: dt,
+                toolAction: ta,
+                ok: ok,
+                timingMs: timingMs,
+                respBytes: respBytes,
+                backend: backend,
+                explicitInScript: inScript,
+                hasGapIsIdle: hasGapIsIdle,
+                isNested: inScript
+            ))
+            indicesBySession[sid, default: []].append(idx)
+        }
+
+        markLegacyNestedSavingsRows(&rows, indicesBySession: indicesBySession)
+        SavingsCache.shared.set(cacheKey, rows: rows)
+        return finalizeNetSavings(rows: rows, now: now)
     }
 
     /// Aggregate `events.jsonl` into PostHog-style KPIs, per-action percentiles, N-grams,
@@ -674,14 +755,10 @@ public final class TelemetryStore: @unchecked Sendable {
                 "error_codes": [] as [[String: Any]],
                 "recommendations": [] as [[String: Any]],
                 "by_client": [] as [[String: Any]],
-                "net_savings": computeNetSavings(fromPath: path)
+                "net_savings": emptyNetSavings()
             ]
         }
 
-        let isoFrac = ISO8601DateFormatter()
-        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        isoPlain.formatOptions = [.withInternetDateTime]
         let cutoff = sinceSeconds.map { Date().addingTimeInterval(-$0) }
 
         var sessions = Set<String>()
@@ -727,6 +804,8 @@ public final class TelemetryStore: @unchecked Sendable {
 
         var parsedEvents: [ParsedEvent] = []
         var indicesBySession: [String: [Int]] = [:]
+        var savingsRows: [SavingsRow] = []
+        var savingsIndicesBySession: [String: [Int]] = [:]
 
         for line in raw.split(whereSeparator: \.isNewline) {
             guard let data = line.data(using: .utf8),
@@ -737,26 +816,44 @@ public final class TelemetryStore: @unchecked Sendable {
                 selfCheckExcluded += 1
                 continue
             }
-            let tsDate: Date? = (obj["ts"] as? String).flatMap { isoFrac.date(from: $0) ?? isoPlain.date(from: $0) }
-            if let cutoff {
-                guard let dt = tsDate, dt >= cutoff else { continue }
-            }
+            let tsDate: Date? = (obj["ts"] as? String).flatMap { ISODateParser.shared.parse($0) }
             let sid = (obj["session_id"] as? String) ?? "unknown"
-            let distinctId = (obj["distinct_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "local"
             let tool = (props["tool"] as? String) ?? "unknown"
             let ta = (props["tool_action"] as? String) ?? tool
             let ok = (props["ok"] as? Bool) ?? true
             let rawTiming = (props["timing_ms"] as? NSNumber)?.doubleValue ?? 0
             let timingMs = rawTiming.isFinite ? max(0, rawTiming) : 0
-            let rawQueue = (props["queue_wait_ms"] as? NSNumber)?.doubleValue ?? 0
-            let queueMs = rawQueue.isFinite ? max(0, rawQueue) : 0
             let respBytes = (props["response_bytes"] as? NSNumber)?.intValue ?? 0
             let backend = props["backend"] as? String
+            let explicitInScript = (props["in_script"] as? Bool) == true
+            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
+
+            if let dt = tsDate {
+                let savIdx = savingsRows.count
+                savingsRows.append(SavingsRow(
+                    sid: sid,
+                    ts: dt,
+                    toolAction: ta,
+                    ok: ok,
+                    timingMs: timingMs,
+                    respBytes: max(0, respBytes),
+                    backend: backend,
+                    explicitInScript: explicitInScript,
+                    hasGapIsIdle: hasGapIsIdle,
+                    isNested: explicitInScript
+                ))
+                savingsIndicesBySession[sid, default: []].append(savIdx)
+            }
+
+            if let cutoff {
+                guard let dt = tsDate, dt >= cutoff else { continue }
+            }
+            let distinctId = (obj["distinct_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "local"
+            let rawQueue = (props["queue_wait_ms"] as? NSNumber)?.doubleValue ?? 0
+            let queueMs = rawQueue.isFinite ? max(0, rawQueue) : 0
             let ec = props["error_code"] as? String
             let prevTA = props["prev_tool_action"] as? String
             let retry = (props["retry_of_error"] as? Bool) == true
-            let explicitInScript = (props["in_script"] as? Bool) == true
-            let hasGapIsIdle = (props["gap_is_idle"] as? Bool) == true
 
             let idx = parsedEvents.count
             parsedEvents.append(ParsedEvent(
@@ -1027,7 +1124,17 @@ public final class TelemetryStore: @unchecked Sendable {
                 ]
             }
 
-        let netSavings = computeNetSavings(fromPath: path, includeSelfCheck: includeSelfCheck)
+        markLegacyNestedSavingsRows(&savingsRows, indicesBySession: savingsIndicesBySession)
+        let cacheKey = SavingsCacheKey(
+            path: path,
+            ino: UInt64(st.st_ino),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: Int64(st.st_size),
+            includeSelfCheck: includeSelfCheck
+        )
+        SavingsCache.shared.set(cacheKey, rows: savingsRows)
+        let netSavings = finalizeNetSavings(rows: savingsRows, now: Date())
 
         return [
             "ok": true,

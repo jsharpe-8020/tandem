@@ -11,6 +11,9 @@ final class TandemMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let updater = TandemUpdater()
+    private let refreshQueue = DispatchQueue(label: "com.8020lab.tandem.menubar.refresh", qos: .utility)
+    private var refreshInFlight = false
+    private var refreshPending = false
     private var refreshTimer: Timer?
     private var daemonProcess: Process?
     private var lastStatus: [String: Any]?
@@ -52,20 +55,40 @@ final class TandemMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshState() {
-        let status = DaemonClient.sendControl(["tandem_control": "status"], timeoutSec: 0.6)
-        lastStatus = status
-        if let appList = status?["approvals"] as? [[String: Any]] {
-            lastApprovals = appList
-        } else {
-            lastApprovals = ExactApprovalStore().listPending().map { $0.toDict() }
+        if refreshInFlight {
+            refreshPending = true
+            return
         }
-        if let ns = status?["net_savings"] as? [String: Any] {
-            lastNetSavings = ns
-        } else {
-            lastNetSavings = TelemetryStore.computeNetSavings()
+        refreshInFlight = true
+        refreshPending = false
+        refreshQueue.async { [weak self] in
+            let status = DaemonClient.sendControl(["tandem_control": "status"], timeoutSec: 0.6)
+            let approvals: [[String: Any]]
+            if let appList = status?["approvals"] as? [[String: Any]] {
+                approvals = appList
+            } else {
+                approvals = ExactApprovalStore().listPending().map { $0.toDict() }
+            }
+            let netSavings: [String: Any]
+            if let ns = status?["net_savings"] as? [String: Any] {
+                netSavings = ns
+            } else {
+                netSavings = TelemetryStore.computeNetSavings()
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.lastStatus = status
+                self.lastApprovals = approvals
+                self.lastNetSavings = netSavings
+                self.updateStatusIcon()
+                self.rebuildMenu()
+                self.refreshInFlight = false
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.refreshState()
+                }
+            }
         }
-        updateStatusIcon()
-        rebuildMenu()
     }
 
     private func updateStatusIcon() {

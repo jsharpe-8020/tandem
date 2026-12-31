@@ -262,23 +262,6 @@ public final class ChromeCDPClient: @unchecked Sendable {
         return out
     }
 
-    /// Match a tab uniquely by exact URL (and optional title) among discovered CDP page targets.
-    /// Returns `nil` if ambiguous (multiple matching tabs) so we fail closed rather than targeting the wrong tab.
-    public func findUniqueTarget(matchingURL url: String, title: String? = nil, port: Int = ChromeCDPClient.defaultPort) -> TargetInfo? {
-        guard let targets = listTargets(port: port) else { return nil }
-        let byURL = targets.filter { $0.url == url }
-        if byURL.count == 1 {
-            return byURL[0]
-        }
-        if byURL.count > 1, let title, !title.isEmpty {
-            let byTitle = byURL.filter { $0.title == title }
-            if byTitle.count == 1 {
-                return byTitle[0]
-            }
-        }
-        return nil
-    }
-
     public func evaluate(target: TargetInfo, expression: String, timeoutSec: Double = 5.0) -> (ok: Bool, value: Any?, errorMessage: String?) {
         guard let conn = getOrCreateConnection(target: target) else {
             return (false, nil, "CDP WebSocket connection unavailable")
@@ -415,12 +398,6 @@ public final class ChromeCDPClient: @unchecked Sendable {
         guard let conn = getOrCreateConnection(target: target) else { return [] }
         ensurePassiveDomains(conn)
         return conn.networkErrors.snapshot()
-    }
-
-    public func inFlightRequestCount(for target: TargetInfo) -> Int {
-        guard let conn = getOrCreateConnection(target: target) else { return 0 }
-        ensurePassiveDomains(conn)
-        return conn.networkTracker.inFlightCount()
     }
 
     public func waitForNetworkIdle(target: TargetInfo, idleMs: Double = 300.0, timeoutMs: Double = 5000.0) -> Bool {
