@@ -264,41 +264,37 @@ public enum ProcessAttribution {
         return String(cString: buf)
     }
 
-    /// Reads the argv vector of a live process via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
-    /// Returns `nil` if the process has exited, is inaccessible, or yields malformed data.
-    public static func processArguments(of pid: pid_t) -> [String]? {
-        guard pid > 0 else { return nil }
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return nil
-        }
-        var buffer = [UInt8](repeating: 0, count: size)
-        let rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
-            sysctl(&mib, 3, raw.baseAddress, &size, nil, 0)
-        }
-        guard rc == 0, size > MemoryLayout<Int32>.size else {
-            return nil
-        }
-        let used = min(size, buffer.count)
+    /// Parses a raw `KERN_PROCARGS2` buffer into its argv vector, preserving empty strings
+    /// including `argv[0] == ""` by using XNU's pointer-size alignment boundary after `exec_path`.
+    public static func parseProcArgs2(_ buffer: [UInt8]) -> [String]? {
+        let headerSize = MemoryLayout<Int32>.size
+        guard buffer.count > headerSize else { return nil }
         let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        guard argc > 0, argc < 4096 else {
-            return nil
+        guard argc > 0, argc < 65_536 else { return nil }
+
+        var endExec = headerSize
+        while endExec < buffer.count && buffer[endExec] != 0 {
+            endExec += 1
         }
-        var idx = MemoryLayout<Int32>.size
-        // Skip null-terminated exec_path
-        while idx < used && buffer[idx] != 0 {
-            idx += 1
+        guard endExec < buffer.count else { return nil }
+
+        let execLen = endExec - headerSize
+        let align = MemoryLayout<Int>.size
+        let paddedExecLen = ((execLen / align) + 1) * align
+        var idx = headerSize + paddedExecLen
+        if idx > buffer.count || buffer[endExec..<idx].contains(where: { $0 != 0 }) {
+            // Fallback for non-8-byte alignment: skip NUL padding bytes.
+            idx = endExec
+            while idx < buffer.count && buffer[idx] == 0 {
+                idx += 1
+            }
         }
-        // Skip padding NUL bytes before argv[0]
-        while idx < used && buffer[idx] == 0 {
-            idx += 1
-        }
+
         var args: [String] = []
         args.reserveCapacity(Int(argc))
-        while idx < used && args.count < Int(argc) {
+        while idx < buffer.count && args.count < Int(argc) {
             let start = idx
-            while idx < used && buffer[idx] != 0 {
+            while idx < buffer.count && buffer[idx] != 0 {
                 idx += 1
             }
             if idx > start {
@@ -309,6 +305,44 @@ public enum ProcessAttribution {
             idx += 1
         }
         return args.isEmpty ? nil : args
+    }
+
+    /// Reads the argv vector of a live process via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
+    /// Retries on transient `ENOMEM` growth races and returns `nil` if inaccessible or malformed.
+    public static func processArguments(of pid: pid_t) -> [String]? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let maxBytes = 2 * 1024 * 1024
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size,
+              size <= maxBytes else {
+            return nil
+        }
+
+        for attempt in 0..<3 {
+            let allocSize = min(maxBytes, max(size, MemoryLayout<Int32>.size + 1))
+            var buffer = [UInt8](repeating: 0, count: allocSize)
+            var outSize = allocSize
+            let rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+                sysctl(&mib, 3, raw.baseAddress, &outSize, nil, 0)
+            }
+            if rc == 0, outSize > MemoryLayout<Int32>.size {
+                let used = min(outSize, buffer.count)
+                return parseProcArgs2(Array(buffer[0..<used]))
+            }
+            if rc == -1 && errno == ENOMEM && attempt < 2 {
+                var queried = 0
+                if sysctl(&mib, 3, nil, &queried, nil, 0) == 0 && queried > allocSize {
+                    size = min(maxBytes, queried)
+                } else {
+                    size = min(maxBytes, allocSize * 2)
+                }
+                continue
+            }
+            return nil
+        }
+        return nil
     }
 
     private static func processName(of pid: pid_t, fallbackPath: String) -> String {

@@ -1004,7 +1004,8 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
 
     public init(port: Int = 9223, profileDir: String? = nil) {
         self.port = port
-        self.profileDir = profileDir ?? ("\(Self.defaultTmpDir)/tandem-headless-\(getpid())-\(port)")
+        let instanceId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+        self.profileDir = profileDir ?? ("\(Self.defaultTmpDir)/tandem-headless-\(getpid())-\(port)-\(instanceId)")
     }
 
     deinit {
@@ -1016,7 +1017,14 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
         guard name.hasPrefix(prefix) else { return nil }
         let rest = name.dropFirst(prefix.count)
         let parts = rest.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
+        guard parts.count == 2 || parts.count == 3 else { return nil }
+        if parts.count == 3 {
+            let suffix = parts[2]
+            guard suffix.count == 8,
+                  suffix.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+                return nil
+            }
+        }
         let pidPart = parts[0]
         let portPart = parts[1]
         guard !pidPart.isEmpty,
@@ -1057,6 +1065,26 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
         return false
     }
 
+    private static func canonicalizeTempPath(_ path: String) -> String {
+        var norm = (path as NSString).standardizingPath
+        while norm.count > 1 && norm.hasSuffix("/") {
+            norm.removeLast()
+        }
+        if norm == "/private/tmp" {
+            return "/tmp"
+        }
+        if norm.hasPrefix("/private/tmp/") {
+            return "/tmp/" + norm.dropFirst("/private/tmp/".count)
+        }
+        if norm == "/private/var" {
+            return "/var"
+        }
+        if norm.hasPrefix("/private/var/") {
+            return "/var/" + norm.dropFirst("/private/var/".count)
+        }
+        return norm
+    }
+
     public static func matchesHeadlessProfileArgs(_ args: [String], profileDir: String) -> Bool {
         let hasHeadlessFlag = args.contains { arg in
             let lower = arg.lowercased()
@@ -1064,16 +1092,11 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
         }
         guard hasHeadlessFlag else { return false }
 
-        var candidates = Set<String>([profileDir])
-        if profileDir.hasPrefix("/private/tmp/") {
-            candidates.insert("/tmp/" + profileDir.dropFirst("/private/tmp/".count))
-        } else if profileDir.hasPrefix("/tmp/") {
-            candidates.insert("/private/tmp/" + profileDir.dropFirst("/tmp/".count))
-        }
+        let target = canonicalizeTempPath(profileDir)
         return args.contains { arg in
             guard arg.hasPrefix("--user-data-dir=") else { return false }
             let val = String(arg.dropFirst("--user-data-dir=".count))
-            return candidates.contains(val)
+            return canonicalizeTempPath(val) == target
         }
     }
 
@@ -1148,15 +1171,19 @@ public final class ManagedHeadlessChrome: @unchecked Sendable {
             if let dest = try? fm.destinationOfSymbolicLink(atPath: lockPath),
                let chromePid = parseSingletonLockTarget(dest),
                aliveFn(chromePid) {
-                let args = argsFn(chromePid) ?? []
-                if matchesHeadlessProfileArgs(args, profileDir: fullPath) {
-                    if !dryRun {
-                        if terminateFn(chromePid) {
-                            processesKilled += 1
-                        } else {
-                            stillRunning = true
+                if let args = argsFn(chromePid) {
+                    if matchesHeadlessProfileArgs(args, profileDir: fullPath) {
+                        if !dryRun {
+                            if terminateFn(chromePid) {
+                                processesKilled += 1
+                            } else {
+                                stillRunning = true
+                            }
                         }
                     }
+                } else {
+                    // Fail safe: live PID with unreadable argv may still own this profileDir.
+                    stillRunning = true
                 }
             }
 

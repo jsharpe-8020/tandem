@@ -77,6 +77,8 @@ public final class ChromeBridge {
     private let backendLock = NSLock()
     private let headlessLock = NSLock()
     private var headlessChrome: ManagedHeadlessChrome?
+    private var headlessInFlight: Int = 0
+    private var extraHeadlessWorkers: [ObjectIdentifier: ManagedHeadlessChrome] = [:]
     private var _lastAppleScriptBackend: String = "osa_worker"
     private var _osaExecAccumMs: Double = 0
     private var tabWindowCache: [Int: Int] = [:]
@@ -97,11 +99,17 @@ public final class ChromeBridge {
         return regular + other
     }
 
+    public var hasActiveHeadlessChrome: Bool {
+        headlessLock.withLock { headlessInFlight > 0 || !extraHeadlessWorkers.isEmpty }
+    }
+
     public func reapOrphanHeadlessChromeIfMultipleRunning() {
         let count = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
             .filter { !$0.isTerminated }.count
         guard count > 1 else { return }
-        stopHeadlessChrome()
+        if !hasActiveHeadlessChrome {
+            stopHeadlessChrome()
+        }
         _ = ManagedHeadlessChrome.reapOrphans()
         backendLock.lock()
         cachedChromePid = nil
@@ -110,44 +118,161 @@ public final class ChromeBridge {
 
     public func attachHeadlessChromeForTesting(_ worker: ManagedHeadlessChrome) {
         headlessLock.lock()
+        let old = headlessChrome
         headlessChrome = worker
+        headlessInFlight = 0
         headlessLock.unlock()
+        old?.stop()
     }
 
     public func ensureHeadlessChrome(port: Int = 9223) -> Int? {
         guard port > 0 && port <= 65535 else { return nil }
         _ = ManagedHeadlessChrome.reapOrphans()
+        var staleToStop: ManagedHeadlessChrome?
         headlessLock.lock()
-        if let existing = headlessChrome, existing.port == port {
-            headlessLock.unlock()
-            if cdpClient.isEndpointReachable(port: port) {
-                return port
+        if let existing = headlessChrome {
+            if existing.port == port {
+                headlessLock.unlock()
+                if cdpClient.isEndpointReachable(port: port) {
+                    return port
+                }
+                headlessLock.lock()
+                if headlessChrome === existing && headlessInFlight == 0 {
+                    headlessChrome = nil
+                    staleToStop = existing
+                } else if headlessInFlight > 0 {
+                    headlessLock.unlock()
+                    return nil
+                }
+            } else if headlessInFlight > 0 {
+                headlessLock.unlock()
+                return nil
+            } else {
+                headlessChrome = nil
+                staleToStop = existing
             }
-            headlessLock.lock()
-            existing.stop()
-            headlessChrome = nil
         }
+        headlessLock.unlock()
+        staleToStop?.stop()
+
         let worker = ManagedHeadlessChrome(port: port)
-        headlessChrome = worker
-        headlessLock.unlock()
-        if worker.start(timeoutSec: 8.0) {
-            return port
+        guard worker.start(timeoutSec: 8.0) else {
+            worker.stop()
+            return nil
         }
+        var superseded: ManagedHeadlessChrome?
         headlessLock.lock()
-        if headlessChrome === worker {
-            headlessChrome = nil
+        if headlessInFlight == 0 {
+            superseded = headlessChrome
+            headlessChrome = worker
+        } else if let existing = headlessChrome, existing.port == port {
+            headlessLock.unlock()
+            worker.stop()
+            return port
+        } else {
+            headlessLock.unlock()
+            worker.stop()
+            return nil
         }
         headlessLock.unlock()
-        worker.stop()
-        return nil
+        superseded?.stop()
+        return port
+    }
+
+    private func acquireHeadlessScrapeWorker(port: Int = 9223) -> (port: Int, worker: ManagedHeadlessChrome, isExtra: Bool)? {
+        guard port > 0 && port <= 65535 else { return nil }
+        _ = ManagedHeadlessChrome.reapOrphans()
+        var staleToStop: ManagedHeadlessChrome?
+        var spawnAsExtra = false
+
+        headlessLock.lock()
+        if let existing = headlessChrome {
+            if existing.port == port {
+                headlessInFlight += 1
+                headlessLock.unlock()
+                if cdpClient.isEndpointReachable(port: port) {
+                    return (port, existing, false)
+                }
+                headlessLock.lock()
+                headlessInFlight = max(0, headlessInFlight - 1)
+                if headlessChrome === existing && headlessInFlight == 0 {
+                    headlessChrome = nil
+                    staleToStop = existing
+                }
+            } else if headlessInFlight > 0 {
+                spawnAsExtra = true
+            } else {
+                headlessChrome = nil
+                staleToStop = existing
+            }
+        }
+        headlessLock.unlock()
+        staleToStop?.stop()
+
+        let worker = ManagedHeadlessChrome(port: port)
+        guard worker.start(timeoutSec: 8.0) else {
+            worker.stop()
+            return nil
+        }
+
+        if spawnAsExtra {
+            headlessLock.lock()
+            extraHeadlessWorkers[ObjectIdentifier(worker)] = worker
+            headlessLock.unlock()
+            return (port, worker, true)
+        }
+
+        var installedAsExtra = false
+        var idleReplaced: ManagedHeadlessChrome?
+        headlessLock.lock()
+        if headlessChrome == nil {
+            headlessChrome = worker
+            headlessInFlight += 1
+        } else if let existing = headlessChrome, existing.port == port {
+            extraHeadlessWorkers[ObjectIdentifier(worker)] = worker
+            installedAsExtra = true
+        } else if headlessInFlight > 0 {
+            extraHeadlessWorkers[ObjectIdentifier(worker)] = worker
+            installedAsExtra = true
+        } else {
+            idleReplaced = headlessChrome
+            headlessChrome = worker
+            headlessInFlight += 1
+        }
+        headlessLock.unlock()
+        idleReplaced?.stop()
+        return (port, worker, installedAsExtra)
+    }
+
+    private func releaseHeadlessScrapeWorker(_ worker: ManagedHeadlessChrome, isExtra: Bool) {
+        var toStop: ManagedHeadlessChrome?
+        headlessLock.lock()
+        if isExtra {
+            extraHeadlessWorkers.removeValue(forKey: ObjectIdentifier(worker))
+            toStop = worker
+        } else {
+            headlessInFlight = max(0, headlessInFlight - 1)
+            if headlessInFlight == 0 && headlessChrome === worker {
+                headlessChrome = nil
+                toStop = worker
+            }
+        }
+        headlessLock.unlock()
+        toStop?.stop()
     }
 
     public func stopHeadlessChrome() {
         headlessLock.lock()
-        let worker = headlessChrome
+        let primary = headlessChrome
         headlessChrome = nil
+        headlessInFlight = 0
+        let extras = Array(extraHeadlessWorkers.values)
+        extraHeadlessWorkers.removeAll()
         headlessLock.unlock()
-        worker?.stop()
+        primary?.stop()
+        for w in extras {
+            w.stop()
+        }
     }
 
     public static var isDirectAEEnabled: Bool {
@@ -6146,11 +6271,12 @@ public final class ChromeBridge {
                 throw err
             }
         }
-        guard let activePort = ensureHeadlessChrome(port: port) else {
+        guard let acquired = acquireHeadlessScrapeWorker(port: port) else {
             throw CUError(.actionFailed, "Failed to start isolated --headless=new Chrome worker on loopback port \(port).")
         }
+        let activePort = acquired.port
         defer {
-            stopHeadlessChrome()
+            releaseHeadlessScrapeWorker(acquired.worker, isExtra: acquired.isExtra)
         }
         guard let target = cdpClient.createTarget(url: "about:blank", port: activePort, timeoutSec: 3.0) else {
             throw CUError(.actionFailed, "Failed to open scratch tab on isolated headless Chrome worker (port \(activePort)).")

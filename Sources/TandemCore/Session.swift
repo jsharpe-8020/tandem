@@ -1254,6 +1254,9 @@ public final class CUSession {
             }
 
             let preRunningApps: [NSRunningApplication] = {
+                if resolvedBundleId.lowercased() == "com.google.chrome" {
+                    return ChromeBridge.runningGUIChromeApps()
+                }
                 if !resolvedBundleId.isEmpty {
                     return NSRunningApplication.runningApplications(withBundleIdentifier: resolvedBundleId).filter { !$0.isTerminated }
                 }
@@ -3108,6 +3111,9 @@ public final class CUSession {
                 return NSRunningApplication(processIdentifier: rec.pid)
             }
             if let bid = bundleId, !bid.isEmpty {
+                if bid.lowercased() == "com.google.chrome" {
+                    return ChromeBridge.runningGUIChromeApps().first
+                }
                 return NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated })
             }
             return nil
