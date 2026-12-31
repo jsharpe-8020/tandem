@@ -40,7 +40,7 @@ Follow-on log to [2026-12-30-pond-insights-upgrade.md](2026-12-30-pond-insights-
 | X top-level kept (`4/4`) | `2138006881016889380`, `2135111796101157170`, `2134166675033637291`, `2133718579862528297` (`HTTP 200`) |
 | Social repro script | `~/work/debrief/repros/verify-social-mit-sweep-2026-12-30.py`: green `ALL_PASS` (`0`), red `--check-id 2138006958292828443` caught `MIT hits=1` (`1`) |
 | Open 8th X reply | `2138006958292828443` (Dec 29, `0` likes, `13` views, `"MIT repo:"` below `"Show more"`) left untouched pending decision |
-| Backup zip | pending step 5 |
+| Backup zip | `/Users/johnsharpe/Backups/tandem/tandem-20261230-1604-176e4a7.zip` (`2243 KB`, `113 files`, `HEAD 176e4a7`, `--no-drive`) |
 
 ## Action log
 

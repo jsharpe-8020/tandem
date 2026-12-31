@@ -50,7 +50,7 @@ tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 - `mac/release.sh --dry-run`: built & ad-hoc signed `mac/build/Tandem.app` and `mac/build/Tandem.dmg` (gitignored, prior SHA `9f35c10`).
 - `tandem_hog.py --no-sync`: `calls=4281 (native=1439, backfill=2842)`, `ok=96.1%`, `p50=413.39ms`.
 - `visual-qa` on `dashboard.html` (`55cac37`): `0 finding(s) across 1 page(s)`.
-- Backup zip: pending step 5 (`31d3621`).
+- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261230-1604-176e4a7.zip` (`2243 KB`, `113 files`, `HEAD 176e4a7`, `--no-drive`).
 
 ## Known limits
 
