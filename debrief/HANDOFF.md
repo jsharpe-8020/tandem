@@ -13,19 +13,20 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny\|install\|uninstall` |
 | Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, conservative `net_savings` (120s outlier cap, overlap dedup), `by_client`, Warm Paper `dashboard.html`, whole-tree `ps`/`top` energy & memory bench |
 | Ecosystem manifests | `plugin.json`, `mcp.json`, `.claude-plugin/`, `glama.json`, `llms.txt` | Agent Plugin 1.0.0, Claude marketplace, Glama, and LLM index manifests |
-| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 813 deterministic checks (v3.4.0 + radar hardening + `runHeadlessOrphanFixTests`); saved repro harness `debrief/repros/2026-12-31-headless-r1/` |
+| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 840 deterministic checks (v3.4.0 + radar hardening + `3ac9582` + headless `#1`–`#6`); saved repro `debrief/repros/2026-12-31-headless-r1/` |
 
-## Latest pushed & installed commit (`3f91b86`, `origin/main`)
+## Latest pushed & installed commit (`e622e22`, `origin/main`)
 
-- Orphan headless Chrome fix (`2026-12-31`): `ProcessAttribution.processArguments(of:)`,
-  `ManagedHeadlessChrome.reapOrphans`, `defer { stopHeadlessChrome() }` in `headlessScrape`,
-  GUI-only `com.google.Chrome` filtering, unconditional `stopHeadlessChrome()` in `shutdownCleanup`
-  and `cu_release`, `SessionJournal.reapOrphanedSessions` integration, and `--cli doctor` update.
-  Verified: `make test` **`813/813 passed, 0 failed`**, `scripts/install.sh`, `tandem --cli doctor`,
-  pushed `98b611f..3f91b86` (alongside peer `cfa0602`). See
-  `debrief/sessions/2026-12-31-orphan-headless-chrome-fix.md`.
-- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1139-3d66d86.zip` (`2369 KB`, `119 files`, `HEAD 3d66d86`, clean detached worktree, `--no-drive`).
-- Round-2 hardening (`2026-12-30`, `796b3d1`, `803/803`): see `debrief/sessions/2026-12-30-radar-hardening-2.md`.
+- Headless Chrome review fixes `#1`–`#6` (`2026-12-31`): unique 8-hex `profileDir` suffix,
+  `headlessInFlight` refcount + `extraHeadlessWorkers` + `stop()` outside `headlessLock`,
+  `reapOrphans` fail-safe on `processArgs == nil`, `parseProcArgs2` XNU alignment + `ENOMEM` retry +
+  `argc < 65_536`, canonical temp-path matching, and GUI Chrome filtering in `openApp`/`closeAppSafely`.
+  Verified: `make test` **`840/840 passed, 0 failed`**, `run_probes.sh` RED -> GREEN,
+  `scripts/install.sh`, `tandem --cli doctor`. See
+  `debrief/sessions/2026-12-31-orphan-headless-chrome-fix-2.md`.
+- Backup zip: pending Step 6 backup.
+- Peer commit `3ac9582` (`2026-12-31`): strict arg validation, soft-block detection, `settle_ms`, spill store, structured extraction, download verification, soak harness.
+- Initial orphan headless Chrome fix (`2026-12-31`, `3f91b86`, `813/813`): see `debrief/sessions/2026-12-31-orphan-headless-chrome-fix.md`.
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`, pushed to `origin/main`)
 
@@ -50,13 +51,13 @@ tandem --cli doctor                        # AX, Screen, Input, detected host ap
 tandem --cli insights --since 1d           # KPIs, net_savings, by_client
 ```
 
-## Verification status (2026-12-31 PT, `3f91b86`)
+## Verification status (2026-12-31 PT, `e622e22`)
 
-- `TANDEM_TELEMETRY=0 .build/release/tandem-tests`: **`813/813 passed, 0 failed`**, exit `0`.
+- `make test` / `.build/release/tandem-tests`: **`840/840 passed, 0 failed`**, exit `0`.
+- `debrief/repros/2026-12-31-headless-r1/run_probes.sh`: all probes RED -> GREEN (`1a`, `1b`, `1c`, `2a`, `4e`, `4f`, `5d`).
 - `bash scripts/install.sh` + `tandem --cli doctor`: exit `0`, `overall_ready: true`, `chrome_running: true`.
 - `tandem --cli reap`: exit `0`, `ok: true`, `headless_orphans_found: 0`, `headless_dirs_removed: 0`.
 - Live Chrome state: GUI Chrome `PID 1271` only; zero `/private/tmp/tandem-headless-*` dirs or `headless=new` processes.
-- Repro harness copied to `debrief/repros/2026-12-31-headless-r1/` (`run_probes.sh`, `probe_3f91b86.swift`, `argv_helper.c`).
 - Prior `2026-12-30` release checks (`v3.4.0` `Tandem.dmg`, `v35-telemetry-parity.py`, `bench_energy.py`, `visual-qa`, `tandem_hog.py`) remain in `debrief/sessions/2026-12-30-installer-hardening-and-social-sweep.md`.
 
 ## Known limits

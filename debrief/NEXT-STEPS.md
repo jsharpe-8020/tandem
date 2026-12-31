@@ -1,17 +1,15 @@
 # Next steps: Tandem
 
-Updated 2026-12-31 PT. Commit `3f91b86` (`813/813`) is release-installed and pushed to `origin/main`.
+Updated 2026-12-31 PT. Commit `e622e22` (`840/840`) is release-installed; all headless review findings `#1`–`#6` closed.
 
 ## Do next
 
-1. **Fix deferred headless-Chrome review findings `#1`–`#3` after peer commits on `main` — Owner: Tandem maintainer.** Why: live peer `agy` session held uncommitted edits on `ChromeBridge.swift`, `ChromeCDPClient.swift`, `Session.swift`, and `tandem-tests/main.swift`. Scope: add instance UUID suffix to `ManagedHeadlessChrome.profileDir` (keep legacy 2-part parse in `parseProfileDirName`), add `headlessInFlight` refcount + move `stop()` outside `headlessLock` in `ChromeBridge`, and set `stillRunning = true` in `reapOrphans` when `processArgs` returns `nil` for a live `SingletonLock` PID. Repro: `debrief/repros/2026-12-31-headless-r1/run_probes.sh`.
-2. **Fix review findings `#4`–`#6` — Owner: Tandem maintainer.** Why: empty `argv[0]` leaks `envp[0]` and lacks `ENOMEM` retry/`argc >= 4096` handling (`ProcessAttribution.swift:273-310`); `matchesHeadlessProfileArgs` rejects trailing `/`, `//`, and `/var` alias (`ChromeCDPClient.swift:930-947`); `Session.swift:1257,3109` (`openApp`/`closeAppSafely`) still call unfiltered `com.google.Chrome` lookup. First action: replay `debrief/repros/2026-12-31-headless-r1/run_probes.sh` after `#1`–`#3`.
-3. **Restart open MCP host sessions to pick up installed `3f91b86` — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`, `chrome_running: true`).
-4. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` is freshly regenerated (`4,281` calls, `by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
+1. **Restart open MCP host sessions to pick up installed `e622e22` — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`, `chrome_running: true`).
+2. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` is freshly regenerated (`4,281` calls, `by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
 
-## Done (2026-12-31 orphan headless Chrome fix)
+## Done (2026-12-31 orphan headless Chrome fix + R2 review fixes)
 
-- Fixed `PID 27654` leak (`3f91b86`, pushed `98b611f..3f91b86`, `813/813`, installed via `scripts/install.sh`); closed Open Question #2 in `/Users/johnsharpe/work/cream-range-watch` (`d34477a`).
+- Fixed `PID 27654` leak (`3f91b86`, `813/813`) and all 6 adversarial review findings (`e622e22`, `840/840`, `run_probes.sh` RED -> GREEN, installed via `scripts/install.sh`); closed Open Question #2 in `/Users/johnsharpe/work/cream-range-watch` (`d34477a`).
 
 ## Done (2026-12-30 release & external copy sweep)
 
