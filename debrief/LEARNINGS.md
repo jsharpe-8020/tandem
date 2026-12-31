@@ -83,3 +83,7 @@ Durable facts, one line each, with the evidence that established them.
 - **Strict `--home`/`TANDEM_HOME` + `isRealHome()` `launchctl` guard:** missing `--home`, `--home=<path>`, `--home --flag`, and empty `TANDEM_HOME=""` must fail closed (exit `2`) rather than falling back to `NSHomeDirectory()`, and relative paths must resolve absolute before writing symlinks; guard `launchctl` with `isRealHome()` (`31d3621`).
 - **TOML/YAML parser traps found in round-2 review:** strip multiline `"""`/`'''` strings before scanning TOML headers, track active `[table]` + inline `{...}` keys, keep unclosed markers scoped to exact `["mcp_servers", expectedServer]` + `command`/`args`, strip inline `#` comments and restrict Hermes `command:` to direct child indent, reject quoted/sequence `mcp_servers`, and drop bare `mcp_servers:` only when `removedAny` (`31d3621`).
 - **X `display_text_range` auto-mentions & `"Show more"` replies:** `api.fxtwitter.com` includes leading auto-mentions (e.g. `@grok `) in `text` (`display_text_range: [6, ...]`), so omit them when typing into X's reply box. Scanning visible profile cards misses `"MIT"` below `"Show more"` (`2138006958292828443`); always finish reply sweeps with live search `from:<handle> <term> filter:replies`.
+
+## 2026-12-30 radar-hardening
+
+- On macOS, `URL(fileURLWithPath:).standardizedFileURL.path` rewrites `/private/tmp` -> `/tmp` and `/private/var` -> `/var`: always call `normalizeSystemRootAlias` *after* `.standardizedFileURL.path` inside `SafeFileSink` so `lstat` symlink checks and `allowedRoots` match.

@@ -13,7 +13,11 @@ Updated 2026-12-30 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny\|install\|uninstall` |
 | Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, conservative `net_savings` (120s outlier cap, overlap dedup), `by_client`, Warm Paper `dashboard.html`, whole-tree `ps`/`top` energy & memory bench |
 | Ecosystem manifests | `plugin.json`, `mcp.json`, `.claude-plugin/`, `glama.json`, `llms.txt` | Agent Plugin 1.0.0, Claude marketplace, Glama, and LLM index manifests |
-| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 751 deterministic checks (`runV35PondInsightsTests` + round-1 & round-2 installer hardening); parity probe uses `tempfile` & resolves repo root |
+| Native tests & repros | `Sources/tandem-tests/main.swift`, `debrief/repros/` | 791 deterministic checks (v3.4.0 + radar hardening `#1`, `#2`, `#3`, `#5a`, `#7b`); parity probe uses `tempfile` & resolves repo root |
+
+## Latest local commit (`013c7b7`, unpushed, `make install` deferred)
+
+- Radar hardening (`2026-12-30`): `READ_ONLY_BLOCKED` mode (`Session.swift`, `MCPProtocol.swift`), financial verbs + headless card context (`Policy.swift`, `ChromeBridge.swift`), `cu_run` `leftovers` (`ActionRunner.swift`), `SafeFileSink` CWE-22 hardening (`OutputGuard.swift`, `CaptureEngine.swift`, `PlanCache.swift`, `StuckDetector.swift`, `SessionJournal.swift`, `TelemetryStore.swift`), `RESPONSE_TOO_LARGE` caps (`ChromeBridge.swift`), `source: self_check` telemetry filter (`TelemetryStore.swift`). Verified: `make test` **`791/791 passed, 0 failed`** (exit `0`). See `debrief/sessions/2026-12-30-radar-hardening.md`.
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`, pushed to `origin/main`)
 

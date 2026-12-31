@@ -4,7 +4,7 @@ Updated 2026-12-30 PT. All local engineering items and round-2 review fixes (`31
 
 ## Do next
 
-1. **Restart open MCP host sessions — Owner: Founder.** Happening organically as open Antigravity, Claude Code, Gemini CLI, and VS Code sessions close; newly opened sessions load the restored release binary (`31d3621`) and `tandem` MCP entry.
+1. **Run `make install` and restart open MCP host sessions — Owner: Founder.** Why: radar hardening (`791/791`, local commit unpushed) is verified in `.build/release/` but not yet installed over the `v3.4.0` binary so live MCP sessions stayed uninterrupted. First action: run `make install` in `~/work/tandem` after open sessions close.
 2. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` is freshly regenerated (`4,281` calls, `by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
 
 ## Done (2026-12-30 release & external copy sweep)
