@@ -7,68 +7,53 @@ Updated 2026-12-31 PT. Read with `NEXT-STEPS.md` and `LEARNINGS.md` in this fold
 | component | path | purpose |
 |---|---|---|
 | Core library & safety | `Sources/TandemCore/`, `Sources/CTandemFast/` | Tandem v3.4.0: `direct_ae`, loopback CDP (`action_seq`, downloads), `ManagedHeadlessChrome`, `send_to_back`, `liveFrontmostApp()`, deferred JS `navigate`, eval `args`, `compactToolTrace` |
-| Magic-scraper controls | `MCPProtocol.swift`, `ChromeBridge.swift`, `OutputGuard.swift`, `AuditLog.swift` | Strict unknown-arg validation + typo suggestions, `classifyHTMLPageStatus` / `page_status`, `settle_ms` `MutationObserver`, `track_popups` (preserved on `expect` throw), `SpillStore` (`read_spill` + SHA-256 + RFC 6901), `structured: true` hydration/microdata/tables, `network_body` 2 MiB spill + taint, `dom_snapshot` `query` filter, `downloads` magic-byte & HTML quarantine |
-| Autopilot loop | `scripts/autopilot/`, `com.8020lab.tandem-autopilot.plist` | Twice-daily (`09:30`, `18:30` local) telemetry audit + daily GitHub idea scan (`collect_signals.py`, `run_autopilot.sh`), auto-commit/push/deploy when valuable; state/logs at `~/.local/share/tandem/autopilot/` |
-| Attribution & installer | `Sources/TandemCore/ProcessAttribution.swift`, `Installer.swift` | `proc_pidinfo` / `LOCAL_PEERPID` attribution, `TandemSemver`, `--home`/`TANDEM_HOME` multi-agent installer (Claude Code as `tandem`, hashed backups, hardened Codex TOML & Hermes YAML, `ProcessType: Standard` LaunchAgent) |
-| Daemon control & approvals | `Sources/TandemCore/DaemonServer.swift`, `ControlPlane.swift` | `ResourceLeaseTable` owner labels + `releaseAllClients()`, `ExactApprovalStore.deny(id:)`, session-free `tandem_control` (`status`, `approve`, `deny`, `release_all`) |
-| Menu bar & packaging | `Sources/TandemMenuBar/`, `mac/`, `scripts/download_install.sh` | Quiet `LSUIElement` companion (60s poll, live leases, 1-click approve/deny, net savings, Doctor, opt-in updater), `Tandem.app`, `Tandem.dmg` builder, remote installer |
-| Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny\|install\|uninstall` |
-| Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, conservative `net_savings` (120s outlier cap, overlap dedup), `by_client`, Warm Paper `dashboard.html`, whole-tree `ps`/`top` energy & memory bench |
-| Ecosystem manifests | `plugin.json`, `mcp.json`, `.claude-plugin/`, `glama.json`, `llms.txt` | Agent Plugin 1.0.0, Claude marketplace, Glama, and LLM index manifests |
-| Native tests & harnesses | `Sources/tandem-tests/main.swift`, `benchmarks/mcp_soak_recovery.py`, `debrief/repros/` | 853 deterministic checks + 50-call stdio-MCP soak/headless recovery harness (`make bench-soak`); saved repro `debrief/repros/2026-12-31-headless-r1/` |
+| Magic-scraper controls | `MCPProtocol.swift`, `ChromeBridge.swift`, `OutputGuard.swift`, `AuditLog.swift` | Strict arg validation, `page_status`, `settle_ms`, `track_popups` (kept on `expect` fail), `SpillStore` (`read_spill`, RFC 6901), `structured: true`, `network_body` 2 MiB spill + taint (`ok: true`), `dom_snapshot` `query` filter (`redacted: true` safe), `downloads` quarantine |
+| Attribution & installer | `ProcessAttribution.swift`, `Installer.swift` | `proc_pidinfo` / `LOCAL_PEERPID`, `--home`/`TANDEM_HOME` multi-agent installer, hashed backups, `ProcessType: Standard` LaunchAgent |
+| Daemon control & menu bar | `DaemonServer.swift`, `ControlPlane.swift`, `Sources/TandemMenuBar/` | `ResourceLeaseTable`, `ExactApprovalStore`, `tandem_control`, quiet `LSUIElement` companion |
+| Entrypoint & CLI | `Sources/tandem/main.swift` | `install`, `uninstall`, `--profile`, `--daemon`, `--connect`, `--osa-worker`, `--grip-helper`, `--cli status\|doctor\|apps\|reap\|replay\|export-fault\|export-trajectory\|insights\|dashboard\|recipes\|approvals\|approve\|deny` |
+| Telemetry & energy | `TelemetryStore.swift`, `scripts/tandem_hog.py`, `benchmarks/bench_energy.py` | Sanitized `tandem-event-v1` JSONL, coalesced async `hintsQueue` with latest-summary slot, conservative `net_savings`, Warm Paper `dashboard.html` |
+| Autopilot & post scheduler | `scripts/autopilot/`, `~/Library/LaunchAgents/com.8020lab.tandem-*.plist` | Twice-daily (`09:30`, `18:30`) log audit + daily sanitized GitHub scan (`collect_signals.py`, `run_autopilot.sh`, `test_autopilot.py`); one-shot delayed post drafter (`run_post_draft.sh`, `19:00` local, gated on `date >= 2027-01-02` & `shipped >= 2`) |
+| Native tests & harnesses | `Sources/tandem-tests/main.swift`, `benchmarks/mcp_soak_recovery.py`, `debrief/repros/` | 855 deterministic checks + 50-call stdio-MCP soak/headless harness (`make bench-soak`) + autopilot unit tests (`test_autopilot.py`) |
 
-## Latest installed changes (2026-12-31 autopilot pass, `main`)
+## Latest installed commit (`ba3fab9`, `main`)
 
-- **Async `latest_rl_hints.json` refresh (`TelemetryStore.swift`, `Session.swift`):** moved full-history `computeInsights(fromPath:)` off `writeQueue` onto a coalesced background `hintsQueue` and passed `includeHints: false` from `handleRelease` / `shutdownCleanup` so `cu_release` no longer blocks `648–1,538 ms` waiting on `events.jsonl` scanning.
-- **Deferred `#10` (`ChromeBridge.swift`, `Session.swift`):** removed the premature 64 KB cap in `network_body` (default `maxBytes: nil` -> 2 MiB `defaultMaxResponseBytes` via pure `formatNetworkBodyResponse`), attached `OutputGuard` taint metadata for `chrome_network_body`, and preserved `read_spill` seeking past 64 KB.
-- **Deferred `#11` (`Session.swift`):** extracted `diffOpenedPopupTabs` / `collectOpenedPopups` and populated `opened_tab_ids` / `opened_tabs` in both success and `verifyExpect` failure paths.
-- **`dom_snapshot` `query` filter (`ChromeBridge.swift`, `Session.swift`, `MCPProtocol.swift`):** added case-insensitive `query` filtering after delta tracking (preserving original `index`, `dom_hash`, and skipping secret/`<REDACTED>` values), inspired by `munim-computer-use` v0.21.0.
-- **Twice-daily autopilot (`scripts/autopilot/`, `~/Library/LaunchAgents/com.8020lab.tandem-autopilot.plist`):** runs at `09:30` and `18:30` local (`collect_signals.py` + `run_autopilot.sh`), scans GitHub daily, skips dirty worktrees or `NO_VALUE`, and verifies/deploys/commits/pushes automatically.
-
-- `magic-scraper` controls (`3ac9582`) + adversarial review fixes `#1`–`#9` and `#12` (`e350d2e`, `2026-12-31`):
-  fail-closed `redactSecrets` depth cap + expanded key regex + `WeakSet` cycle guard, microdata/preview
-  prompt-injection scan, `hydration_preview` preserving `hydration_state: null` >16 KB, leading-dot/BOM/comment/script
-  download quarantine, `classifyHTMLPageStatus` regex/ordering fixes, per-run `settle_ms` baseline reset + disconnect,
-  strict RFC 6901 `SpillStore` (`/` empty key, no `01`/`+0`), non-object MCP `arguments` rejection.
-  See `debrief/sessions/2026-12-31-magic-scraper-controls.md`.
-- Headless Chrome review fixes `#1`–`#6` (`2026-12-31`, `e622e22`, `origin/main`): unique 8-hex `profileDir`,
-  `headlessInFlight` refcount, `reapOrphans` fail-safe, `parseProcArgs2` XNU alignment, canonical temp-path matching,
-  GUI Chrome filtering. See `debrief/sessions/2026-12-31-orphan-headless-chrome-fix-2.md`.
-- Backup zip: `/Users/johnsharpe/Backups/tandem/tandem-20261231-1152-5d87d97.zip` (`2447 KB`, `122 files`, `HEAD 5d87d97`, `--no-drive`).
+- **Initial autopilot & telemetry pass (`fa7dffe`, `853/853`):** decoupled `latest_rl_hints.json` insights scan from `cu_release` / `shutdownCleanup` (`p50=648 ms`, `max=1,538 ms` before fix), resolved deferred `#10` (`network_body` 2 MiB `SpillStore` + taint) and `#11` (`track_popups` on `expect` throw), added `dom_snapshot` `query` filter (from `munim-computer-use` v0.21.0), and installed `com.8020lab.tandem-autopilot`.
+- **Adversarial review R1 fixes & delayed post drafter (`ba3fab9`, `855/855`):** closed findings `#1`–`#8`, `#10`–`#15` (`set -e` dead failure logging, sanitized `<untrusted-github-metadata>` + `Policy.swift`/`scripts/autopilot/` no-edit rule, retryable `gh` failures, `osascript` `on run argv`, `result.txt`-gated watermark, seen-only rendered cap, ISO-8601 timestamp parsing, `pendingHintsRequest` slot, `redacted: true` skip, `element_count`/`total_bytes`/error-taint accuracy, race-free `LOCK_DIR`, `--repo` + diverged-branch skip), added `test_autopilot.py`, and loaded `com.8020lab.tandem-recursive-post` (`19:00`, self-unloads after writing drafts HTML).
+- See `debrief/sessions/2026-12-31-tandem-autopilot-and-telemetry-fixes.md`.
 
 ## Key SHAs (`main`, `jsharpe-8020/tandem`)
 
-- `e350d2e`: review fixes `#1`–`#9`, `#12` (`846/846` tests, installed).
-- `7cd6291`: prior peer debrief commit (`origin/main` before this push).
-- `e622e22`: headless Chrome review fixes `#1`–`#6` (`840/840`).
-- `3ac9582`: initial 7 `magic-scraper`-inspired controls (`838/838`).
-- `3f91b86`: initial orphan headless Chrome fix (`813/813`).
-- `5e3b270`: round-2 debrief commit & `v3.4.0` GitHub release (`Tandem.dmg`, `2,952,921` bytes).
+- `ba3fab9`: R1 review fixes `#1`–`#8`, `#10`–`#15` + `run_post_draft.sh` + `test_autopilot.py` (`855/855`, installed).
+- `fa7dffe`: async hints flush, `#10`, `#11`, `dom_snapshot` `query`, twice-daily autopilot (`853/853`).
+- `a644e9a` / `e350d2e`: prior `magic-scraper` controls & R1 review fixes (`846/846`).
+- `e622e22` / `3f91b86`: headless Chrome orphan fix + R2 review fixes (`840/840`).
 
 ## Run and verify
 
 ```bash
-make test                                  # Release build + 846 unit checks
-TANDEM_TELEMETRY=0 .build/release/tandem-tests
-make bench-soak                            # Stdio-MCP profiles, 50-call soak, live headless fixtures
-bash scripts/install.sh                    # Install tandem + agy-cu + plugin files
-tandem --cli doctor                        # AX, Screen, Input, detected host app/PID
-tandem --cli insights --since 1d           # KPIs, net_savings, by_client
+make test                                       # Release build + 855 unit checks
+python3 scripts/autopilot/test_autopilot.py     # Autopilot + post-draft gate tests
+make bench-soak                                 # Profiles, 50-call soak, headless recovery
+bash scripts/install.sh && tandem --cli doctor  # Install binary + check TCC/Chrome
+launchctl list | grep tandem                    # Verify both LaunchAgents
 ```
 
-## Verification status (2026-12-31 PT, autopilot pass)
+## Verification status (2026-12-31 PT, `ba3fab9`)
 
-- `.build/release/tandem-tests`: **`853/853 passed, 0 failed`**, exit `0` (0 warnings in `TandemCore`; pre-existing `Thread.sleep` warning in `tandem-tests/main.swift:4300`).
-- `benchmarks/mcp_soak_recovery.py`: **`PROFILES_PASS full=16 minimal=4`**, **`SOAK_PASS calls=50 p50=0.27ms p95=5.27ms mean=1.57ms`**, **`HEADLESS_PASS`** (`orphan_count=0`).
-- `bash scripts/install.sh` + `tandem --cli doctor`: exit `0`, `overall_ready: true`, `ax_reach: "all"`, `chrome_running: true`.
-- `com.8020lab.tandem-autopilot`: `plutil -lint` OK, loaded in `gui/$(id -u)` (`09:30` & `18:30` local).
+- `.build/release/tandem-tests`: **`855/855 passed, 0 failed`**, exit `0` (0 warnings in `TandemCore`; pre-existing `Thread.sleep` warning in `tandem-tests/main.swift:4300`).
+- `scripts/autopilot/test_autopilot.py`: **`ALL_AUTOPILOT_TESTS_PASS`**, exit `0`.
+- `benchmarks/mcp_soak_recovery.py`: **`PROFILES_PASS full=16 minimal=4`**, **`SOAK_PASS calls=50 p50=0.27ms p95=6.16ms mean=1.72ms`**, **`HEADLESS_PASS`** (`orphan_count=0`).
+- `bash scripts/install.sh` + `tandem --cli doctor`: exit `0`, **`overall_ready: true`**, `ax_reach: "all"`, `chrome_running: true`.
+- `plutil -lint` OK on both plists; `launchctl list` shows both loaded (`runs = 0`, first autopilot trigger `18:30 PT` on `2026-12-31`).
 
 ## Known limits
 
-- `4` older top-level X media threads (`2138006881016889380`, `2135111796101157170`, `2134166675033637291`, `2133718579862528297`) were intentionally kept per founder decision (deleting destroys media, replies, and views).
+- `flush(includeHints: false)` in `cu_release` / `shutdownCleanup` makes `latest_rl_hints.json` refresh best-effort on short-lived stdio MCP exit (R1 `#9`; caught up by the next session or `tandem --cli insights`).
+- Unattended `agy -p` runs use `--dangerously-skip-permissions`; GitHub descriptions are sanitized/redacted and fenced, and the prompt forbids modifying `Policy.swift` or `scripts/autopilot/`, but external metadata remains a residual prompt-injection surface until reviewed.
+- No new GitHub Release `Tandem.dmg` was tagged beyond `v3.4.0` (only `origin/main` + local `scripts/install.sh` deployed).
+- `4` older top-level X media threads were intentionally kept per founder decision.
 
 ## Decisions in force
 
-- Keep `cu_*` tool names, `computer-use` slot for non-Claude harnesses (`tandem` for Claude Code CLI because `"computer-use"` is reserved), `serverVersion == "3.4.0"`, and `16` full / `4` minimal MCP surface (`>=70%` minimal reduction; currently `84%`).
-- Keep `serverInstructions` `< 2,048 B` retaining `"Browser vs native routing"` and `"JSON.stringify"`.
-- Store hostname-only `domain` in telemetry; never persist raw URLs, query strings, JS code, typed text, or selectors.
+- Keep `cu_*` tool names, `computer-use` slot (`tandem` for Claude Code CLI), `serverVersion == "3.4.0"`, `16`/`4` tools (`84.72%` reduction), and `serverInstructions` `< 2,048 B` (`1,542 B`) retaining `"Browser vs native routing"` and `"JSON.stringify"`.
+- Store hostname-only `domain` in telemetry; never persist raw URLs, JS code, typed text, or selectors.

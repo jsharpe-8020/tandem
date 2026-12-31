@@ -1,33 +1,26 @@
 # Next steps: Tandem
 
-Updated 2026-12-31 PT. Autopilot pass (`853/853`, `PROFILES_PASS`, `SOAK_PASS`, `HEADLESS_PASS`) is release-installed and scheduled twice daily (`09:30` & `18:30` local) with daily GitHub idea scans.
+Updated 2026-12-31 PT. Commit `ba3fab9` (`855/855`, `ALL_AUTOPILOT_TESTS_PASS`, `HEADLESS_PASS`) is release-installed with both LaunchAgents loaded.
 
 ## Do next
 
-1. **Restart open MCP host sessions to pick up the latest installed binary — Owner: Founder.** Why: `bash scripts/install.sh` updated the live binary (`tandem --cli doctor`: `overall_ready: true`, `chrome_running: true`). First action: restart Antigravity/Claude/Cursor sessions hosting `tandem`.
-2. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` holds `4,281` calls (`by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
+1. **Restart open MCP host sessions to pick up installed `ba3fab9` — Owner: Founder.** Why: 9 `tandem` processes spawned before the `15:22`–`15:37` installs remain on prior in-memory binaries (`tandem --cli doctor`: `overall_ready: true`). First action: restart Antigravity/Claude/Cursor sessions hosting `tandem`.
+2. **Confirm first unattended `18:30 PT` autopilot run — Owner: Founder.** Why: `com.8020lab.tandem-autopilot` is loaded with `runs = 0`; end-to-end `launchd` -> `agy -p` execution is unverified until it fires. First action: after `18:30 PT` on `2026-12-31`, inspect `~/.local/share/tandem/autopilot/history.jsonl` and `launchd.log`.
+3. **Decide whether autopilot should also cut `Tandem.dmg` GitHub Releases — Owner: Founder.** Why: currently autopilot updates `origin/main` and installs locally via `scripts/install.sh`; GitHub Release stays at `v3.4.0`. First action: confirm whether `origin/main` + local install is sufficient or if `mac/release.sh` should be wired in.
+4. **Monitor delayed recursive-learning post drafter (`2027-01-02 19:00 PT`) — Owner: Automated / Founder.** Why: `com.8020lab.tandem-recursive-post` waits for `date >= 2027-01-02` AND `>= 2` `shipped` autopilot rows, then opens `/Users/johnsharpe/Work/launch-tandem-recursive-post/index.html` (drafts only) and self-unloads. First action: review drafts when Chrome opens the page.
+5. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` summarizes historical calls (`by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
 
-## Done (2026-12-31 autopilot pass & scheduler)
+## Done (2026-12-31 autopilot, telemetry fixes & R1 review)
 
-- Decoupled `latest_rl_hints.json` insights scan from `cu_release` / `shutdownCleanup` via coalesced `hintsQueue` (`TelemetryStore.swift`, `Session.swift`).
-- Fixed deferred `#10` (`network_body` 2 MiB `SpillStore` pass-through + `OutputGuard` taint metadata) and `#11` (`track_popups` preserved on `verifyExpect` failure).
-- Added case-insensitive `query` filter to `cu_chrome(action: "dom_snapshot")` preserving `index` and `dom_hash` (inspired by `munim-computer-use` v0.21.0).
-- Built and loaded `com.8020lab.tandem-autopilot` (`scripts/autopilot/collect_signals.py`, `scripts/autopilot/run_autopilot.sh`, `09:30` & `18:30` local, daily GitHub scan).
-- Verified `make test` (`853/853`), `make bench-soak` (`orphan_count=0`), `bash scripts/install.sh`, and `tandem --cli doctor` (`overall_ready: true`).
-
-## Done (2026-12-31 magic-scraper controls & review fixes)
-
-- Shipped all 7 `magic-scraper`-inspired controls (`3ac9582`, `838/838`), ran fresh adversarial review (`#1`–`#12`), fixed `#1`–`#9` and `#12` in isolated worktree (`e350d2e`, `846/846`), passed `make bench-soak` (`orphan_count=0`), and installed via `scripts/install.sh`.
-
-## Done (2026-12-31 orphan headless Chrome fix + R2 review fixes)
-
-- Fixed `PID 27654` leak (`3f91b86`, `813/813`) and all 6 adversarial review findings (`e622e22`, `840/840`, `run_probes.sh` RED -> GREEN, installed via `scripts/install.sh`).
+- Shipped `fa7dffe` (async `hintsQueue`, deferred `#10`/`#11`, `dom_snapshot` `query`, twice-daily autopilot) and closed R1 review findings `#1`–`#8`, `#10`–`#15` in `ba3fab9` with `test_autopilot.py` and `run_post_draft.sh`.
+- Verified `make test` (`855/855`), `test_autopilot.py`, `make bench-soak` (`orphan_count=0`), `bash scripts/install.sh`, `tandem --cli doctor`, and `plutil -lint` on both plists.
 
 ## Open questions
 
-None.
+- **Best-effort `latest_rl_hints.json` on immediate stdio exit (R1 `#9`, accepted for now):** `cu_release` / `shutdownCleanup` pass `includeHints: false` to avoid blocking `648–1,538 ms` on full-history insights parsing; reopen only if short-lived CLI sessions need synchronous hints.
+- **Unattended `agy -p` permission surface (`#2` residual):** GitHub text is sanitized/redacted and fenced, and the prompt forbids edits to `Policy.swift` and `scripts/autopilot/`; revisit if a sandboxed read-only GitHub pre-classifier becomes worthwhile.
 
-## Accepted findings (no action planned)
+## Accepted findings
 
 - **Medium (`ChromeBridge.swift:542-575,3947`, accepted):** `eval` `args` alias indexing (`d[args.k]`) defense-in-depth limit.
 - **Low (`ChromeBridge.swift:1563`, accepted):** Same-URL reload returns ready immediately when normalized `targetURL == preURL`.
