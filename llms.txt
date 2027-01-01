@@ -1,4 +1,4 @@
-# Tandem (v3.4.0)
+# Tandem (v3.4.1)
 
 > Native macOS computer use engine and zero-focus Google Chrome bridge over MCP. Zero external dependencies. MIT licensed. Formerly `agy-cu`.
 
