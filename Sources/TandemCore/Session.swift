@@ -322,6 +322,7 @@ public final class CUSession {
     public func requestCancel() {
         stateLock.withLock { cancelFlag = true }
         scriptEngine.requestCancel()
+        _ = guideManager.stop(reason: "cancelled")
     }
 
     public func clearCancel() {
@@ -544,6 +545,7 @@ public final class CUSession {
 
     private func isConcurrentEligible(name: String, args: [String: Any]) -> Bool {
         if Self.readOnlyTools.contains(name) { return true }
+        if name == "cu_guide" { return true }
         if name == "cu_apps" {
             return ((args["action"] as? String) ?? "list").lowercased() == "list"
         }

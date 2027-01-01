@@ -95,11 +95,9 @@ Each spec file is a JSON object with a `steps` array (**max 25 steps** per sessi
 | `url_contains` | No | Chrome | Matches the target Chrome tab by URL substring. |
 | `selector` | No | Chrome | CSS selector for the element to ring. |
 | `target_text` | No | Chrome | Visible text fallback for targeting buttons or links. |
-| `target_label` | No | Chrome | `aria-label` or accessible label fallback. |
-| `app` | No | macOS | App name for native macOS app targeting. |
-| `bundle_id` | No | macOS | Bundle ID (e.g., `com.apple.finder`). |
-| `window_id` | No | macOS | Target `CGWindowID`. |
-| `ax_label` | No | macOS | Accessibility label to ring inside a native Mac app. |
+| `target_label` | No | Chrome | Short callout badge caption shown beside the Target Ring (e.g., `"Click here"`). |
+| `app` | No | macOS | App name for anchoring the Step Card to a native macOS app window (manual mode). |
+| `bundle_id` | No | macOS | Bundle ID (e.g., `com.apple.finder`) for anchoring the Step Card in manual mode. |
 | `receipt` | No | All | Up to 6 short status badge strings rendered on the Step Card. |
 | `warning` | No | All | Amber pre-commit stop callout (pauses before sensitive actions). |
 | `expect` | No | All | Self-advancing completion rule (see below). |
@@ -130,7 +128,7 @@ On sensitive billing, deposit, password, 2FA, or OAuth tabs, Steplight enters **
 
 Instead of manually re-shooting Loom videos and updating screenshots every time a SaaS platform moves a button, treat each tutorial as a versioned `steps.json` file in git:
 
-1. **Author once with semantic targets.** Prefer `target_text`, `target_label`, `aria-label`, `data-cy`, and `expect` predicates over brittle pixel coordinates or generated CSS class names.
+1. **Author once with semantic targets.** Prefer `target_text`, `aria-label` CSS selectors, `data-cy`, and `expect` predicates over brittle pixel coordinates or generated CSS class names.
 2. **Schedule a sandbox drift check.** Run a weekly/monthly job (or trigger after vendor release notes) against a dedicated sandbox or read-only tenant. Check that each step's target still resolves cleanly and every `expect` check advances.
 3. **Auto re-record layout moves.** When a platform restyles a page or shifts a button's position while keeping its label/semantics, Steplight re-targets the live element automatically. Re-run the recording script over the same `steps.json` to emit a fresh 1080p MP4 clip and updated step screenshots from one source of truth.
 4. **Self-heal real UI renames via small PRs.** When a vendor renames a menu item or splits a screen, the scheduled check fails on the exact broken step with a DOM snapshot diff. Have your AI agent propose a targeted PR updating that step in `steps.json`, verify on sandbox, and re-render the video and help docs — keeping any write or billing steps gated behind amber `warning` stops.

@@ -503,7 +503,7 @@ public final class MCPServer: @unchecked Sendable {
                         ],
                         "steps": [
                             "type": "array",
-                            "description": "Ordered step queue for action:'start' (max 25). Each item: {id?, title, instruction, tab_id?, url_contains?, selector?, target_text?, target_label?, app?, bundle_id?, window_id?, receipt?: string[], warning?, expect?: {url_leaves?, url_contains?, text_contains?, selector_absent?, dom_changed?}}.",
+                            "description": "Ordered step queue for action:'start' (max 25). Each item: {id?, title, instruction, tab_id?, url_contains?, selector?, target_text?, target_label?, app?, bundle_id?, receipt?: string[], warning?, expect?: {url_leaves?, url_contains?, text_contains?, selector_absent?, dom_changed?}}. target_label sets the short callout caption beside the Target Ring; Chrome steps require tab_id or url_contains; macOS app steps anchor the Step Card in manual mode.",
                             "items": ["type": "object"]
                         ],
                         "step_index": ["type": "integer", "minimum": 0, "description": "Optional 0-based step index for action:'next'."],

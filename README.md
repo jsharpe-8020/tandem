@@ -26,7 +26,7 @@ Guide yourself (or your team) step by step over any Chrome tab or Mac app with a
 3. **Run it:**
    - **With your AI agent (`cu_guide`):**
      > *"Walk me through creating a webhook in Stripe using Tandem Steplight — don't click for me, just light up each button."*
-   - **From Terminal:** save a `steps.json` (`{"steps": [{"title": "...", "instruction": "...", "selector": "...", "expect": {"url_contains": "..."}}]}`) and run:
+   - **From Terminal:** save a `steps.json` (`{"steps": [{"title": "...", "instruction": "...", "url_contains": "stripe.com", "selector": "...", "expect": {"url_contains": "..."}}]}`) and run:
      ```bash
      tandem --cli steplight --spec steps.json
      ```

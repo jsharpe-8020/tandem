@@ -6463,4 +6463,48 @@ private func runV36GuideHUDTests() async {
     } else {
         check(false, "GuideHUD: tools/list did not return cu_guide description")
     }
+
+    // 8. R1 regression: auth/login/2FA/password/OAuth tabs force strict zero-JS (shouldSkipJS == true)
+    let authCases: [(String, String, String)] = [
+        ("gh_login", "https://github.com/login", "GitHub"),
+        ("gh_2fa", "https://github.com/sessions/two-factor", "Two-factor"),
+        ("gh_oauth", "https://github.com/login/oauth/authorize", "Authorize"),
+        ("st_login", "https://dashboard.stripe.com/login", "Stripe"),
+        ("ms_oauth", "https://login.microsoftonline.com/common/oauth2/v2.0/authorize", "Microsoft"),
+        ("aws_auth", "https://signin.aws.amazon.com/oauth", "AWS"),
+        ("gen_2fa", "https://example.com/security/2fa", "Verify"),
+        ("gen_pwd", "https://example.com/reset-password", "Account")
+    ]
+    for (label, url, title) in authCases {
+        check(GuidePolicy.shouldSkipJS(restrictedFlag: false, url: url, title: title) == true,
+              "GuideHUD: R1 zero-JS blocks auth tab \(label)")
+    }
+
+    // 9. R1 regression: redacted placeholder URLs fail closed for url_leaves & url_contains
+    check(GuideExpect(urlLeaves: "/checkout").evaluate(url: "<RESTRICTED>", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == false,
+          "GuideHUD: R1 url_leaves fails closed on <RESTRICTED>")
+    check(GuideExpect(urlLeaves: "accounts.google").evaluate(url: "<REDACTED>", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == false,
+          "GuideHUD: R1 url_leaves fails closed on <REDACTED>")
+    check(GuideExpect(urlContains: "stripe.com").evaluate(url: "<RESTRICTED>", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == false,
+          "GuideHUD: R1 url_contains fails closed on <RESTRICTED>")
+    check(GuideExpect(urlLeaves: "/checkout").evaluate(url: "https://example.com/receipt", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == true,
+          "GuideHUD: R1 url_leaves still advances on real URL")
+
+    // 10. R1 regression: cu_guide is concurrent-eligible so stop unblocks start(wait:true) without deadlocking mutationGate
+    let waitSess = CUSession(startEventTap: false)
+    let t0 = Date()
+    async let startResp = waitSess.callTool(name: "cu_guide", args: [
+        "action": "start",
+        "steps": [["title": "Wait Step", "instruction": "Click Next", "app": "Finder"]],
+        "wait": true,
+        "timeout_ms": 2000
+    ])
+    try? await Task.sleep(nanoseconds: 120_000_000)
+    let stopT0 = Date()
+    let stopResp = await waitSess.callTool(name: "cu_guide", args: ["action": "stop"])
+    let stopMs = Date().timeIntervalSince(stopT0) * 1000.0
+    _ = await startResp
+    let totalMs = Date().timeIntervalSince(t0) * 1000.0
+    check(!stopResp.isError && stopMs < 500.0 && totalMs < 1200.0,
+          "GuideHUD: R1 concurrent cu_guide(stop) unblocks start(wait:true) fast (stop=\(Int(stopMs))ms total=\(Int(totalMs))ms)")
 }

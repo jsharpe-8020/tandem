@@ -32,5 +32,5 @@
 
   <rect x="684" y="272" width="200" height="82" rx="12" fill="#ffffff" stroke="#dfddd6" stroke-width="1.8"/>
   <text x="784" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#141413">13/13 · 80/80</text>
-  <text x="784" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#5c5a54">Faults · Native Tests (MIT)</text>
+  <text x="784" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#5c5a54">Faults · Open Source</text>
 </svg>

@@ -29,5 +29,5 @@
 
   <rect x="684" y="272" width="200" height="82" rx="12" fill="#1e1915" stroke="#3d3228" stroke-width="1.8"/>
   <text x="784" y="308" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="24" font-weight="800" fill="#f7f3eb">13/13 · 80/80</text>
-  <text x="784" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">Faults · Native Tests (MIT)</text>
+  <text x="784" y="334" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="600" fill="#b8ab99">Faults · Open Source</text>
 </svg>

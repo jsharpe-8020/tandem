@@ -69,11 +69,11 @@ public struct GuideExpect: Sendable, Equatable {
     ) -> Bool {
         guard hasAnyCondition else { return false }
         if let needle = urlLeaves {
-            guard let u = url, !u.isEmpty else { return false }
+            guard let u = url, !u.isEmpty, !(u.hasPrefix("<") && u.hasSuffix(">")) else { return false }
             if u.localizedCaseInsensitiveContains(needle) { return false }
         }
         if let needle = urlContains {
-            guard let u = url, !u.isEmpty else { return false }
+            guard let u = url, !u.isEmpty, !(u.hasPrefix("<") && u.hasSuffix(">")) else { return false }
             if !u.localizedCaseInsensitiveContains(needle) { return false }
         }
         if let needle = textContains {
@@ -627,14 +627,23 @@ public enum GuideCoordinateProjector {
 public enum GuidePolicy {
     private static let sensitivePathTokens = [
         "/deposit", "/buy-connects", "/billing", "/payment", "/checkout",
-        "/verify-identity", "/id-verification", "/wallet", "/cards", "/bank-account"
+        "/verify-identity", "/id-verification", "/wallet", "/cards", "/bank-account",
+        "/login", "/signin", "/sign-in", "/oauth", "/2fa", "/two-factor",
+        "/mfa", "/password", "/reset-password", "/otp", "/sso", "/auth/"
+    ]
+
+    private static let sensitiveTitleTokens = [
+        "sign in", "log in", "two-factor", "2fa", "one-time",
+        "password", "verify your identity", "authorize"
     ]
 
     /// Evaluate whether a tab is restricted (strict zero-JS guarantee on sensitive/billing/auth tabs).
     public static func shouldSkipJS(restrictedFlag: Bool, url: String?, title: String?) -> Bool {
         if restrictedFlag { return true }
         let u = (url ?? "").lowercased()
+        let t = (title ?? "").lowercased()
         if sensitivePathTokens.contains(where: { u.contains($0) }) { return true }
+        if sensitiveTitleTokens.contains(where: { t.contains($0) }) { return true }
         return ChromeBridge.isRestrictedOrSensitiveTab(title: title ?? "", url: url ?? "")
     }
 }
@@ -2081,7 +2090,8 @@ public final class GuideSessionManager: @unchecked Sendable {
 
     private func handleHUDEvent(_ event: String) {
         switch event {
-        case "done":
+        case "done", "auto_done":
+            let source: GuideCompletionSource = (event == "auto_done") ? .autoExpect : .userDone
             let alreadyCelebrating = lock.withLock { () -> Bool in
                 if isCelebrating { return true }
                 isCelebrating = true
@@ -2094,7 +2104,7 @@ public final class GuideSessionManager: @unchecked Sendable {
                 let finished = self.lock.withLock { () -> Bool in
                     self.isCelebrating = false
                     guard var st = self.state else { return true }
-                    st.markDone(by: .userDone)
+                    st.markDone(by: source)
                     self.state = st
                     self.baselineDomHash = nil
                     self.lastRenderedStepIndex = -1
@@ -2489,7 +2499,7 @@ public final class GuideSessionManager: @unchecked Sendable {
                     }
                 }
                 if matched {
-                    handleHUDEvent("done")
+                    handleHUDEvent("auto_done")
                     return
                 }
             }
