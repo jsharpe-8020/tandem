@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "tandem",
-  "version": "3.6.0",
+  "version": "3.6.1",
   "description": "Native macOS computer use and zero-focus Google Chrome bridge over MCP (17 full / 4 minimal MCP tools). AX-first perception, Two-Player Mac background coexistence, Tandem Steplight guided flows, exact-call approvals, and local PostHog telemetry.",
   "author": {
     "name": "John Sharpe (8020lab)"

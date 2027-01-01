@@ -449,6 +449,37 @@ public enum GuideCoordinateProjector {
         )
     }
 
+    /// Convert the target window (or screen fallback) top-left corner into AppKit coordinates
+    /// so `pillDidMove()` and `render()` share one consistent coordinate system.
+    public static func appKitAnchorTopLeft(
+        windowRect: GlobalRect?,
+        screenVisibleFrame: GlobalRect,
+        primaryScreenHeight: Double
+    ) -> CGPoint {
+        let anchorRect = windowRect ?? screenVisibleFrame
+        let ns = DisplayGeometry.globalRectToAppKit(anchorRect, primaryScreenHeight: primaryScreenHeight)
+        return CGPoint(x: ns.minX, y: ns.maxY)
+    }
+
+    /// Place a user-dragged Step Card relative to `anchorTopLeft` in AppKit coordinates,
+    /// clamped inside `screenVisibleAppKit` with 12 pt padding.
+    public static func anchoredPillFrame(
+        anchorTopLeft: CGPoint,
+        userOffset: CGPoint,
+        pillSize: CGSize,
+        screenVisibleAppKit: NSRect
+    ) -> NSRect {
+        let candidate = NSRect(
+            x: anchorTopLeft.x + userOffset.x,
+            y: (anchorTopLeft.y + userOffset.y) - pillSize.height,
+            width: pillSize.width,
+            height: pillSize.height
+        )
+        let clampedX = max(screenVisibleAppKit.minX + 12, min(candidate.origin.x, screenVisibleAppKit.maxX - pillSize.width - 12))
+        let clampedY = max(screenVisibleAppKit.minY + 12, min(candidate.origin.y, screenVisibleAppKit.maxY - pillSize.height - 12))
+        return NSRect(x: clampedX, y: clampedY, width: pillSize.width, height: pillSize.height)
+    }
+
     /// Anchor the sculpted Steplight Step Card cleanly inside `windowRect` (default top-right),
     /// clamping inside `screenVisibleFrame` and auto-dodging `avoidRect` when present.
     public static func pillFrame(
@@ -1719,21 +1750,22 @@ private final class GuideHUDController: NSObject {
             avoidRect: avoidRect
         )
         let defaultNsPill = DisplayGeometry.globalRectToAppKit(desiredPill, primaryScreenHeight: pivot)
-        let anchorOrigin = CGPoint(x: windowRect?.x ?? screenVisible.x, y: windowRect?.y ?? screenVisible.y)
+        let anchorOrigin = GuideCoordinateProjector.appKitAnchorTopLeft(
+            windowRect: windowRect,
+            screenVisibleFrame: screenVisible,
+            primaryScreenHeight: pivot
+        )
         lastAnchorOrigin = anchorOrigin
 
         let targetNsPill: NSRect
         if let userOff = userOffsetFromAnchor {
-            let candidate = NSRect(
-                x: anchorOrigin.x + userOff.x,
-                y: (anchorOrigin.y + userOff.y) - totalH,
-                width: cardWidth,
-                height: totalH
-            )
             let visNs = DisplayGeometry.globalRectToAppKit(screenVisible, primaryScreenHeight: pivot)
-            let clampedX = max(visNs.minX + 12, min(candidate.origin.x, visNs.maxX - cardWidth - 12))
-            let clampedY = max(visNs.minY + 12, min(candidate.origin.y, visNs.maxY - totalH - 12))
-            targetNsPill = NSRect(x: clampedX, y: clampedY, width: cardWidth, height: totalH)
+            targetNsPill = GuideCoordinateProjector.anchoredPillFrame(
+                anchorTopLeft: anchorOrigin,
+                userOffset: userOff,
+                pillSize: CGSize(width: cardWidth, height: totalH),
+                screenVisibleAppKit: visNs
+            )
         } else {
             targetNsPill = defaultNsPill
         }

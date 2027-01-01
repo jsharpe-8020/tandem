@@ -49,7 +49,7 @@ public struct GlobalRect: Equatable, Sendable {
     public let width: Double
     public let height: Double
 
-    internal init(x: Double, y: Double, width: Double, height: Double) {
+    public init(x: Double, y: Double, width: Double, height: Double) {
         self.x = x
         self.y = y
         self.width = max(0, width)
@@ -89,7 +89,7 @@ public struct WindowRect: Equatable, Sendable {
     public let width: Double
     public let height: Double
 
-    internal init(x: Double, y: Double, width: Double, height: Double) {
+    public init(x: Double, y: Double, width: Double, height: Double) {
         self.x = x
         self.y = y
         self.width = max(0, width)
@@ -111,7 +111,7 @@ public struct ImageRect: Equatable, Sendable {
     public let width: Double
     public let height: Double
 
-    internal init(x: Double, y: Double, width: Double, height: Double) {
+    public init(x: Double, y: Double, width: Double, height: Double) {
         self.x = x
         self.y = y
         self.width = max(0, width)

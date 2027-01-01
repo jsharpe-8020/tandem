@@ -6507,4 +6507,23 @@ private func runV36GuideHUDTests() async {
     let totalMs = Date().timeIntervalSince(t0) * 1000.0
     check(!stopResp.isError && stopMs < 500.0 && totalMs < 1200.0,
           "GuideHUD: R1 concurrent cu_guide(stop) unblocks start(wait:true) fast (stop=\(Int(stopMs))ms total=\(Int(totalMs))ms)")
+
+    // 11. v3.6.1 regression: dragged Step Card Y-axis uses AppKit coordinates (no sign inversion on window move)
+    let scrVis = GlobalRect(x: 0, y: 25, width: 1440, height: 875)
+    let scrVisNs = DisplayGeometry.globalRectToAppKit(scrVis, primaryScreenHeight: 900)
+    let winA = GlobalRect(x: 100, y: 100, width: 1000, height: 600)
+    let winB = GlobalRect(x: 100, y: 220, width: 1000, height: 600) // moved +120 px down in CG top-left Y
+    let anchorA = GuideCoordinateProjector.appKitAnchorTopLeft(windowRect: winA, screenVisibleFrame: scrVis, primaryScreenHeight: 900)
+    let anchorB = GuideCoordinateProjector.appKitAnchorTopLeft(windowRect: winB, screenVisibleFrame: scrVis, primaryScreenHeight: 900)
+    let cardSize = CGSize(width: 300, height: 150)
+    let dragOffset = CGPoint(x: 40, y: -20)
+    let pillA = GuideCoordinateProjector.anchoredPillFrame(anchorTopLeft: anchorA, userOffset: dragOffset, pillSize: cardSize, screenVisibleAppKit: scrVisNs)
+    let pillB = GuideCoordinateProjector.anchoredPillFrame(anchorTopLeft: anchorB, userOffset: dragOffset, pillSize: cardSize, screenVisibleAppKit: scrVisNs)
+    check(abs(anchorA.y - 800.0) < 0.01 && abs(anchorB.y - 680.0) < 0.01,
+          "GuideHUD: v3.6.1 appKitAnchorTopLeft tracks CG +120 down as AppKit -120")
+    check(abs((pillB.origin.y - pillA.origin.y) - (-120.0)) < 0.01 && abs(pillB.origin.x - pillA.origin.x) < 0.01,
+          "GuideHUD: v3.6.1 dragged Step Card moves down with target window (dy=\(pillB.origin.y - pillA.origin.y))")
+    let clampedDraggedPill = GuideCoordinateProjector.anchoredPillFrame(anchorTopLeft: CGPoint(x: 2000, y: -500), userOffset: .zero, pillSize: cardSize, screenVisibleAppKit: scrVisNs)
+    check(clampedDraggedPill.maxX <= scrVisNs.maxX - 11.9 && clampedDraggedPill.minY >= scrVisNs.minY + 11.9,
+          "GuideHUD: v3.6.1 anchoredPillFrame clamps inside visible screen")
 }
