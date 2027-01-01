@@ -1,26 +1,23 @@
 # Next steps: Tandem
 
-Updated 2026-12-31 PT. Commit `ba3fab9` (`855/855`, `ALL_AUTOPILOT_TESTS_PASS`, `HEADLESS_PASS`) is release-installed with both LaunchAgents loaded.
+Updated 2027-01-01 PT. `5779044` (`902/902`) is installed locally and pushed to `main`; `8/8` launch pack posts are live.
 
 ## Do next
 
-1. **Restart open MCP host sessions to pick up installed `ba3fab9` — Owner: Founder.** Why: 9 `tandem` processes spawned before the `15:22`–`15:37` installs remain on prior in-memory binaries (`tandem --cli doctor`: `overall_ready: true`). First action: restart Antigravity/Claude/Cursor sessions hosting `tandem`.
-2. **Confirm first unattended `18:30 PT` autopilot run — Owner: Founder.** Why: `com.8020lab.tandem-autopilot` is loaded with `runs = 0`; end-to-end `launchd` -> `agy -p` execution is unverified until it fires. First action: after `18:30 PT` on `2026-12-31`, inspect `~/.local/share/tandem/autopilot/history.jsonl` and `launchd.log`.
-3. **Monitor delayed recursive-learning post drafter (`2027-01-02 19:00 PT`) — Owner: Automated / Founder.** Why: `com.8020lab.tandem-recursive-post` waits for `date >= 2027-01-02` AND `>= 2` `shipped` autopilot rows, then opens `/Users/johnsharpe/Work/launch-tandem-recursive-post/index.html` (drafts only) and self-unloads. First action: review drafts when Chrome opens the page.
-4. **Review Round-2 RL backlog in `dashboard.html` — Owner: Founder.** Why: `~/.local/share/tandem/dashboard.html` summarizes historical calls (`by_client`, `net_savings`). First action: open it and mark items in **RL Autopilot Backlog**.
+1. **Cut `Tandem v3.6.1` `Tandem.dmg` GitHub Release from `main` (`5779044`) — Owner: Founder.** Why: public `v3.6.0` DMG (`aa2da60`) predates R1 Steplight auth zero-JS (`#1`), redacted `url_leaves` fail-closed (`#2`), and `wait:true` deadlock (`#3`) fixes. First action: approve running `scripts/bump_version.py` + `mac/release.sh` for `v3.6.1`.
+2. **Approve pending `/learn` proposal (3 skill updates) — Owner: Founder.** Why: captures verified X Articles publishing, LinkedIn `ProseMirror` paste, SCOUT `.docx` → PDF batch pipeline, and `johnsharpe.8020lab.com` `visual-qa` traps. First action: review `/Users/johnsharpe/.gemini/antigravity-cli/brain/878a7749-7315-4d59-ae2f-653a4bf37372/learning_proposal.md` (`/artifact`) and reply with approved edits.
+3. **Apply staged external profile updates & decide on live LinkedIn Article 2 — Owner: Founder.** Why: local copy packs are ready (`job-hunt/debrief/profile-refresh-2027-01-01/profile-updates.md`, `tandem-gigs/profile-copy-pack.md`), and live LinkedIn Article 2 (`...-fyy9c`) still holds pre-ban `"spine"` wording. First action: name which live profiles (LinkedIn, Upwork, Freelancer, PeoplePerHour, Contra, GitHub bio/pin) to update via Tandem, and confirm whether to edit Article 2 in place.
+4. **Discard old partial X draft `2139077176767184896` & restart MCP hosts — Owner: Founder.** Why: clears stray X draft and loads installed `5779044` binary into open host sessions. First action: delete draft in X Drafts and restart Antigravity/Cursor/Claude hosts.
+5. **Confirm `com.8020lab.tandem-autopilot` log & `2027-01-02 19:00 PT` post drafter — Owner: Automated / Founder.** First action: inspect `~/.local/share/tandem/autopilot/history.jsonl` and review drafts when `run_post_draft.sh` opens HTML.
 
-## Done (2026-12-31 autopilot, telemetry fixes, R1 review & `v3.4.1` DMG release)
+## Done (`2027-01-01`)
 
-- Wired `scripts/bump_version.py` + `mac/release.sh` into `run_autopilot.sh` and cut `v3.4.1` `Tandem.dmg` GitHub Release.
-- Shipped `fa7dffe` (async `hintsQueue`, deferred `#10`/`#11`, `dom_snapshot` `query`, twice-daily autopilot) and closed R1 review findings `#1`–`#8`, `#10`–`#15` in `ba3fab9` with `test_autopilot.py` and `run_post_draft.sh`.
-- Verified `make test` (`855/855`), `test_autopilot.py`, `make bench-soak` (`orphan_count=0`), `bash scripts/install.sh`, `tandem --cli doctor`, and `plutil -lint` on both plists.
+- Shipped Tandem Steplight `v3.6.0` (`aa2da60`, `047525d`, `07de7a1`), DMG release, `15.8 s` UiPath demo, and `8/8` live X/LinkedIn pack.
+- Enforced `"MIT"` and `"spine"` blacklists across Python/C++ hooks, `lint_copy.py`, and `tone-check.mjs` (`23/23` + `7/7` + `5/5`).
+- Shipped `johnsharpe.8020lab.com` Steplight card + 1-page PDF + `10/10` strict-audited resumes (`job-hunt`).
+- Fixed all 8 `Gemini Neon (XHigh)` R1 review defects across `tandem` (`5779044`, `902/902`), guards, and site case studies/resume.
 
 ## Open questions
 
-- **Best-effort `latest_rl_hints.json` on immediate stdio exit (R1 `#9`, accepted for now):** `cu_release` / `shutdownCleanup` pass `includeHints: false` to avoid blocking `648–1,538 ms` on full-history insights parsing; reopen only if short-lived CLI sessions need synchronous hints.
-- **Unattended `agy -p` permission surface (`#2` residual):** GitHub text is sanitized/redacted and fenced, and the prompt forbids edits to `Policy.swift` and `scripts/autopilot/`; revisit if a sandboxed read-only GitHub pre-classifier becomes worthwhile.
-
-## Accepted findings
-
-- **Medium (`ChromeBridge.swift:542-575,3947`, accepted):** `eval` `args` alias indexing (`d[args.k]`) defense-in-depth limit.
-- **Low (`ChromeBridge.swift:1563`, accepted):** Same-URL reload returns ready immediately when normalized `targetURL == preURL`.
+- **Steplight window-drag Y-axis sign inversion (`GuideHUD.swift:1502-1510,1731-1748`):** noted as unreachable headlessly (requires live AppKit drag events); re-check on next live Steplight GUI test.
+- **Best-effort `latest_rl_hints.json` on immediate stdio exit (R1 `#9`, accepted):** reopen only if short-lived CLI calls need synchronous hints.
