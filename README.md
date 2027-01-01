@@ -4,7 +4,7 @@
 
 *"Another macOS screenshot wrapper? Legacy `NSButton` clicks still take 137.9 ms — no wrapper cheats macOS physics. Here is where the real 3.33x speedup, 46.7% token cut, and mouse/keyboard coexistence actually come from."*
 
-Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringing native macOS speed, **Two-Player Mac** Background Coexistence Mode, and Chrome bridging to **Gemini**, **Claude**, **Cursor**, **Codex**, and any open MCP client. Zero external dependencies. MIT licensed.
+Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringing native macOS speed, **Two-Player Mac** Background Coexistence Mode, and Chrome bridging to **Gemini**, **Claude**, **Cursor**, **Codex**, and any open MCP client. Zero external dependencies. Free and open source.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-dark.svg">
@@ -12,6 +12,26 @@ Built in awe of what **Claude Code** and **OpenAI Skydive** pioneered — bringi
 </picture>
 
 ![Player 3 Joins the Open Arcade — Tandem](docs/assets/cu-gemini.gif)
+
+## Try Tandem Steplight in 60 Seconds
+
+Guide yourself (or your team) step by step over any Chrome tab or Mac app with a click-through **Target Ring** and draggable **Step Card** — no vendor SDK, no browser extension, and your hand stays on the mouse.
+
+1. **Install** (Apple Silicon, macOS 14+):
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/jsharpe-8020/tandem/main/scripts/download_install.sh | sh
+   ```
+   *(Or clone and run `make install` below.)*
+2. **Allow 2 Mac settings:** Grant **Accessibility** to your host app (Terminal / Antigravity / Cursor / Claude), enable Chrome **View → Developer → Allow JavaScript from Apple Events**, and check with `tandem --cli doctor`.
+3. **Run it:**
+   - **With your AI agent (`cu_guide`):**
+     > *"Walk me through creating a webhook in Stripe using Tandem Steplight — don't click for me, just light up each button."*
+   - **From Terminal:** save a `steps.json` (`{"steps": [{"title": "...", "instruction": "...", "selector": "...", "expect": {"url_contains": "..."}}]}`) and run:
+     ```bash
+     tandem --cli steplight --spec steps.json
+     ```
+
+Full step schema, privacy mode, and scheduled tutorial re-recording guide: **[`docs/STEPLIGHT.md`](docs/STEPLIGHT.md)**.
 
 ## 60-Second Setup (Works With Every MCP Client)
 
@@ -221,4 +241,4 @@ Built by [8020lab.com](https://8020lab.com) — fast, calm Mac tools and AI work
 
 ## License
 
-[MIT](LICENSE)
+[Open source license](LICENSE)
