@@ -31,11 +31,16 @@ tandem --cli doctor
 
 ### 3A. Use it with your AI agent
 
-Once Tandem is configured as an MCP server (see the [README setup](../README.md#60-second-setup-works-with-every-mcp-client)), paste a single prompt:
+Once Tandem is configured as an MCP server (see the [README setup](../README.md#60-second-setup-works-with-every-mcp-client)), talk to your AI normally — tell it what you want to learn and to guide you with Tandem Steplight instead of clicking for you:
 
-> Walk me through creating a webhook in Stripe using Tandem Steplight — don't click for me, just light up each button.
+- **Learn one specific workflow:**
+  > *"I have Stripe open in Chrome. Walk me through creating a webhook using Tandem Steplight. Don't click anything for me — light up each button and explain what it does."*
+- **Explore a brand-new platform (read-only tour):**
+  > *"I've never used UiPath Test Manager. Use Tandem Steplight to give me a 5-step read-only tour of the main workspace in my open Chrome tab so I learn where Requirements, Test Cases, and Executions live."*
+- **Live production account (safety stop before committing):**
+  > *"Guide me through setting up a new IAM role in AWS using Tandem Steplight. Keep my hand on the mouse, explain each field in one sentence, and add a warning stop before the final Create button so nothing goes live until I check it."*
 
-Your AI agent calls `cu_guide` directly and floats each step over your real browser tab.
+Your AI agent inspects the open tab, calls `cu_guide` with a short step list, rings button #1, and advances each step to green as you click through it.
 
 ### 3B. Or run a guided tour from Terminal
 
