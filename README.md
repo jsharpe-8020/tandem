@@ -21,7 +21,7 @@ git clone https://github.com/jsharpe-8020/tandem && cd tandem && make install &&
 
 Run `make test` anytime to verify all unit tests before installing.
 
-For **Antigravity**, `make install` automatically installs the binary, plugin manifest (`plugin/plugin.json`), `mcp_config.json`, intent-driven auto-routing skill (`plugin/skills/computer-use/SKILL.md`), and removes duplicate entries in `~/.gemini/config/mcp_config.json` so all **16 MCP tools** load cleanly without spawning two server instances.
+For **Antigravity**, `make install` automatically installs the binary, plugin manifest (`plugin/plugin.json`), `mcp_config.json`, intent-driven auto-routing skill (`plugin/skills/computer-use/SKILL.md`), and removes duplicate entries in `~/.gemini/config/mcp_config.json` so all **17 MCP tools** load cleanly without spawning two server instances.
 
 For **Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`), Codex, or Cline**, add `tandem` to your MCP config (or keep it only here if you don't install via Antigravity plugin):
 
@@ -104,7 +104,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 - **Calculator (9-op arithmetic):** Passed in `171 ms`, AX readback `val="45"`.
 - **TextEdit (Unicode + emoji + multi-line clipboard restore):** Passed (`"Carmack + Dean 🚀 λ=42\nLine two ✓"`), clipboard SHA-256 intact.
 - **Claude Held-Out Faults ([`benchmarks/claude_heldout_faults.json`](benchmarks/claude_heldout_faults.json)):** **13/13 passed** (`D1`, `D2a`, `D2b`, `D3`, `D4`, `D5`, `S1`–`S7`) — SHA-256 `79486930e0ee3134631a2cc2284b2ee7bd03b034ce5fe305628bb3c81bc270f8`.
-- **Unit Test Suite (`tandem-tests`):** **727/727 native checks pass, 0 failed** (`make test`).
+- **Unit Test Suite (`tandem-tests`):** **889/889 native checks pass, 0 failed** (`make test`).
 
 ### Structured Benchmark Ledger ([`benchmarks/ledger.json`](benchmarks/ledger.json))
 
@@ -116,6 +116,11 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | Live-model D1 divergence (`cu_run`) | `3.33x` wall p50 · `-46.7%` out tokens | `n=6` (`6/6` vs `5/6`) | verified |
 | Held-out fault suite | `13/13` faults blocked | Locked SHA-256 spec | verified |
 | AppKit `NSButton` click | `137.92 ms` p50 (`N=200`) | Honest OS animation floor | OS floor |
+
+### What's New in v3.6.0 (Tandem Steplight)
+
+- **Tandem Steplight (`cu_guide` / `tandem --cli steplight`, alias `guide`):** Click-through **Target Ring** (`ignoresMouseEvents = true`, `canBecomeKey = false`) and draggable Warm Paper **Step Card** (`.nonactivatingPanel`) via the zero-Dock-icon `--steplight` helper (alias `--guide-hud`). Guides humans step-by-step across Chrome tabs and macOS apps with zero focus steal, on-glass pre-commit `receipt` pills, optional `warning` callouts, zero-JS privacy protection on restricted billing/auth pages (`Private · no JS`), and self-advancing `expect` predicates (`url_leaves`, `url_contains`, `text_contains`, `selector_absent`, `dom_changed`).
+- **v3.5.0 verification & recovery controls (included):** Strict MCP unknown-arg validation, soft-block `page_status` classification, DOM mutation-settle `expect: {settle_ms}`, `track_popups`, `since_action_seq`, hash-verified seekable `SpillStore` (`read_spill`), opt-in `structured: true` extraction, and download magic-byte quarantine (`downloads`).
 
 ### What's New in v3.4.0 (Local Telemetry, RL Playbook & Round-1 Chrome Speedups)
 
@@ -165,7 +170,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 
 ---
 
-## MCP Tools (16 Tools)
+## MCP Tools (17 Tools)
 
 | Tool | Purpose |
 |---|---|
@@ -184,6 +189,7 @@ Measured on Apple Silicon (`arm64`, macOS `27.2.0`, 12 CPUs, Dell U4919DW `5120x
 | `cu_file_pick` | Fallback native-app `NSOpenPanel` file upload via sheet-focused Go to Folder (`cmd+shift+g`) + `Open` confirmation |
 | `cu_script` | In-process sandboxed `JavaScriptCore` orchestration (`cu.*`, `inspect()`, `sleep(ms)`) with persistent state and full safety gates |
 | `cu_system` | Zero-window reversible macOS actions (volume, mute, dark mode, media keys) with `look`/`change`/`final` risk tiers & `dry_run` |
+| `cu_guide` | **Tandem Steplight** — click-through Target Ring, draggable Warm Paper Step Card, pre-commit receipts, zero-JS restricted-page privacy, and self-advancing `expect` predicates |
 | `cu_release` | Unscope window, release held inputs, reset script context, disarm watchdog, sweep unpinned ephemeral Chrome tabs / ephemeral apps, restore enhanced-UI attributes |
 
 ---

@@ -1,7 +1,7 @@
 {
   "name": "tandem",
-  "version": "3.4.1",
-  "description": "Tandem \u2014 native macOS computer use & zero-focus Chrome bridge for Claude Code (16 full / 4 minimal MCP tools, AX-first perception, Two-Player Mac coexistence, exact-call approvals).",
+  "version": "3.6.0",
+  "description": "Tandem \u2014 native macOS computer use & zero-focus Chrome bridge for Claude Code (17 full / 4 minimal MCP tools, Tandem Steplight, AX-first perception, Two-Player Mac coexistence, exact-call approvals).",
   "author": {
     "name": "John Sharpe (8020lab)"
   },

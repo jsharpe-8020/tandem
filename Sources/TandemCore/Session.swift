@@ -149,6 +149,7 @@ public final class CUSession {
     public let hostAttribution: HostAttribution
     private let runner: ActionRunner
     private let chromeBridge: ChromeBridge
+    private lazy var guideManager = GuideSessionManager(chromeBridge: chromeBridge)
     private let foregroundLock: ForegroundLock
     private let mutationGate = AsyncSerialGate()
     public let ownedResources = OwnedResources()
@@ -629,6 +630,7 @@ public final class CUSession {
         OutputGuard.SpillStore.shared.clear()
         input.releaseAllHeldInputs()
         scriptEngine.reset()
+        guideManager.stop(reason: "shutdown")
         clearScope(markHardKilled: hardKilled)
         capture.stopWarmStream()
         eventObserver.stop()
@@ -929,6 +931,8 @@ public final class CUSession {
                 resp = try handleScript(args, timer: timer)
             case "cu_system":
                 resp = try handleSystem(args, timer: timer)
+            case "cu_guide":
+                resp = try handleGuide(args, timer: timer)
             case "cu_release":
                 stuckDetector.reset()
                 resp = try await handleRelease(args, timer: timer)
@@ -2864,6 +2868,31 @@ public final class CUSession {
         ])
     }
 
+    private func handleGuide(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
+        try checkKillLatch(for: "cu_guide")
+        let action = ((args["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let result: [String: Any]
+        switch action {
+        case "start":
+            let steps = try GuideStep.parseList(args["steps"])
+            let wait = (args["wait"] as? Bool) ?? false
+            let timeoutMs = (args["timeout_ms"] as? NSNumber)?.intValue ?? 600_000
+            result = guideManager.start(steps: steps, wait: wait, timeoutMs: timeoutMs)
+        case "status":
+            result = guideManager.status()
+        case "next":
+            let stepIdx = (args["step_index"] as? NSNumber)?.intValue
+            result = guideManager.advance(stepIndex: stepIdx)
+        case "stop":
+            guideManager.stop(reason: "agent_stopped")
+            result = guideManager.status()
+        default:
+            throw CUError(.invalidParams, "Unsupported cu_guide action '\(action)'. Use start, status, next, or stop.")
+        }
+        audit.record(tool: "cu_guide", windowId: nil, bundleId: "com.google.Chrome", ok: true, method: action, targetSummary: action, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])
+        return ToolResponse(payload: result)
+    }
+
     private func handleScript(_ args: [String: Any], timer: PhaseTimer? = nil) throws -> ToolResponse {
         guard let code = args["code"] as? String else {
             throw CUError(.invalidParams, "cu_script requires 'code' string.")
@@ -3033,6 +3062,7 @@ public final class CUSession {
             }
         }
 
+        guideManager.stop(reason: "released")
         chromeBridge.stopHeadlessChrome()
         clearScope(markHardKilled: false)
         audit.record(tool: "cu_release", windowId: wid, bundleId: bid, ok: true, method: "release", targetSummary: reason, extra: timer.map { ["timing_ms": $0.snapshot()["total"] ?? 0] } ?? [:])

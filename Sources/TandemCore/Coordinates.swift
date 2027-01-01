@@ -196,6 +196,16 @@ public enum DisplayGeometry {
         )
     }
 
+    /// Convert a CG top-left global rect to AppKit bottom-left space.
+    public static func globalRectToAppKit(_ rect: GlobalRect, primaryScreenHeight: Double) -> CGRect {
+        CGRect(
+            x: rect.x,
+            y: primaryScreenHeight - (rect.y + rect.height),
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
     /// Primary screen height used as the AppKit/CG origin pivot.
     public static func primaryScreenHeight() -> Double {
         let mainScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first

@@ -419,7 +419,7 @@ private func runMCPProtocolTest() async {
        let result = obj["result"] as? [String: Any],
        let tools = result["tools"] as? [[String: Any]] {
         let names = Set(tools.compactMap { $0["name"] as? String })
-        check(tools.count == 16 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick") && names.contains("cu_script") && names.contains("cu_system"), "MCP tools/list returns all 16 tools including cu_run, cu_chrome, cu_file_pick, cu_script, and cu_system (got \(tools.count))")
+        check(tools.count == 17 && names.contains("cu_run") && names.contains("cu_chrome") && names.contains("cu_file_pick") && names.contains("cu_script") && names.contains("cu_system") && names.contains("cu_guide"), "MCP tools/list returns all 17 tools including cu_run, cu_chrome, cu_file_pick, cu_script, cu_system, and cu_guide (got \(tools.count))")
         let scopeSchema = (tools.first(where: { ($0["name"] as? String) == "cu_scope" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
         let chromeProps = ((tools.first(where: { ($0["name"] as? String) == "cu_chrome" })?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
         let chromeActionEnum = (chromeProps["action"] as? [String: Any])?["enum"] as? [String] ?? []
@@ -1403,7 +1403,7 @@ func runV25ScriptAndCarmackTests() async {
     let names = Set(defs.compactMap { $0["name"] as? String })
     let curVer = MCPServer.serverVersion
     check(curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0"), "MCPServer.serverVersion (\(curVer)) >= 3.4.0")
-    check(defs.count == 16 && names.contains("cu_script") && names.contains("cu_system"), "MCP exposes 16 tools including cu_script and cu_system")
+    check(defs.count == 17 && names.contains("cu_script") && names.contains("cu_system") && names.contains("cu_guide"), "MCP exposes 17 tools including cu_script, cu_system, and cu_guide")
     let obsProps = ((defs.first { ($0["name"] as? String) == "cu_observe" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     check(obsProps["diff"] != nil && obsProps["include_menus"] != nil, "cu_observe schema exposes diff and include_menus")
     let clkProps = ((defs.first { ($0["name"] as? String) == "cu_click" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
@@ -2388,7 +2388,7 @@ func runV30Tests() async throws {
     let minTools = MCPServer.toolDefinitions(profile: .minimal)
     let curVer = MCPServer.serverVersion
     check(curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0"), "MCPServer version (\(curVer)) >= 3.4.0")
-    check(fullTools.count == 16 && minTools.count == 4, "MCPServer full has 16 tools and minimal has 4 tools")
+    check(fullTools.count == 17 && minTools.count == 4, "MCPServer full has 17 tools and minimal has 4 tools")
     let fullBytes = JSONCodec.stringify(["tools": fullTools]).utf8.count
     let minBytes = JSONCodec.stringify(["tools": minTools]).utf8.count
     let reductionPct = (1.0 - Double(minBytes) / Double(fullBytes)) * 100.0
@@ -4028,7 +4028,7 @@ private func runV33EcosystemControlsTests() async {
 
     let fullCount = allDefs.count
     let minCount = MCPServer.toolDefinitions(profile: .minimal).count
-    check(fullCount == 16 && minCount == 4, "v3.3 MCP surface stays strictly 16 full / 4 minimal")
+    check(fullCount == 17 && minCount == 4, "v3.3 MCP surface stays strictly 17 full / 4 minimal")
 }
 
 private func runV34TelemetryAndRLTests() async {
@@ -4388,13 +4388,13 @@ private func runV34TelemetryAndRLTests() async {
     let instr = MCPServer.serverInstructions
     let curVer = MCPServer.serverVersion
     check((curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")) &&
-          allDefs.count == 16 && minDefs.count == 4 &&
+          allDefs.count == 17 && minDefs.count == 4 &&
           actionEnum.contains("fill_fields") && chromeProps["fields"] != nil &&
           reduction >= 0.70 &&
           instr.utf8.count < 2048 &&
           instr.contains("Browser vs native routing") &&
           instr.contains("JSON.stringify"),
-          "v3.4 MCP invariants: v\(curVer), 16/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
+          "v3.4 MCP invariants: v\(curVer), 17/4 tools, fill_fields schema, >=70% min reduction (\(Int(reduction*100))%), instructions \(instr.utf8.count)B < 2048B")
 }
 
 private func runCTandemFastTests() {
@@ -4783,13 +4783,13 @@ func runV344SendToBackTests() {
     let chromeProps = ((allDefs.first { ($0["name"] as? String) == "cu_chrome" }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
     let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     check(
-        allDefs.count == 16 &&
+        allDefs.count == 17 &&
         minDefs.count == 4 &&
         scopeProps["send_to_back"] != nil &&
         chromeProps["send_to_back"] != nil &&
         chromeActions.contains("send_to_back") &&
         MCPServer.serverInstructions.utf8.count < 2048,
-        "v3.4.4 MCP schema exposes send_to_back on cu_scope and cu_chrome while keeping 16/4 tools and <2KB instructions"
+        "v3.4.4 MCP schema exposes send_to_back on cu_scope and cu_chrome while keeping 17/4 tools and <2KB instructions"
     )
 }
 
@@ -5407,6 +5407,7 @@ struct TandemTestsRunner {
             try await runRecursiveRadarHardeningTests()
             await runHeadlessOrphanFixTests()
             try await runV35MagicScraperLessonsTests()
+            await runV36GuideHUDTests()
         } catch {
             failedTests += 1
             print("UNEXPECTED ERROR: \(error)")
@@ -5834,7 +5835,7 @@ private func runV35MagicScraperLessonsTests() async throws {
     let chromeActions = ((chromeProps["action"] as? [String: Any])?["enum"] as? [String]) ?? []
     let curVer = MCPServer.serverVersion
     check((curVer == "3.4.0" || TandemSemver.isNewer(curVer, than: "3.4.0")) &&
-          allDefs.count == 16 && minDefs.count == 4 &&
+          allDefs.count == 17 && minDefs.count == 4 &&
           reduction >= 0.70 &&
           chromeActions.contains("read_spill") &&
           chromeActions.contains("downloads") &&
@@ -6298,4 +6299,168 @@ private func runV35MagicScraperLessonsTests() async throws {
     let coalObj = (try? Data(contentsOf: URL(fileURLWithPath: coalHints))).flatMap { JSONCodec.parseObject($0) } ?? [:]
     check((coalObj["last_session_calls"] as? Int) == 12,
           "Review R1 #8: coalesced hintsQueue preserves newest session summary (got \(String(describing: coalObj["last_session_calls"])))")
+}
+
+private func runV36GuideHUDTests() async {
+    // 1. DisplayGeometry.globalRectToAppKit round-trip
+    let sampleGlobal = CoordinateSpace.globalRect(x: 140, y: 220, width: 320, height: 180)
+    let nsPrimary = DisplayGeometry.globalRectToAppKit(sampleGlobal, primaryScreenHeight: 1080)
+    let rtPrimary = DisplayGeometry.appKitRectToGlobal(nsPrimary, primaryScreenHeight: 1080)
+    check(rtPrimary.approxEquals(sampleGlobal), "GuideHUD: globalRectToAppKit round-trips on primary display")
+    let secondaryGlobal = CoordinateSpace.globalRect(x: 1920, y: -120, width: 410, height: 160)
+    let nsSecondary = DisplayGeometry.globalRectToAppKit(secondaryGlobal, primaryScreenHeight: 1080)
+    let rtSecondary = DisplayGeometry.appKitRectToGlobal(nsSecondary, primaryScreenHeight: 1080)
+    check(rtSecondary.approxEquals(secondaryGlobal), "GuideHUD: globalRectToAppKit round-trips on secondary display")
+
+    // 2. GuideCoordinateProjector projection, clamping & zero-size rejection
+    let winRect = CoordinateSpace.globalRect(x: 100, y: 50, width: 1200, height: 900)
+    let projected = GuideCoordinateProjector.projectChromeRectToGlobal(
+        viewportX: 200, viewportY: 300, viewportWidth: 160, viewportHeight: 40,
+        screenX: 100, screenY: 50, outerHeight: 900, innerHeight: 810,
+        windowRect: winRect
+    )
+    check(projected == CoordinateSpace.globalRect(x: 300, y: 440, width: 160, height: 40),
+          "GuideHUD: projects Chrome viewport rect with toolbar offset accurately")
+    let clamped = GuideCoordinateProjector.projectChromeRectToGlobal(
+        viewportX: -40, viewportY: 10, viewportWidth: 120, viewportHeight: 36,
+        screenX: 100, screenY: 50, outerHeight: 900, innerHeight: 810,
+        windowRect: winRect
+    )
+    check(clamped == CoordinateSpace.globalRect(x: 100, y: 150, width: 80, height: 36),
+          "GuideHUD: clamps projected rect to parent window bounds")
+    let rejected = GuideCoordinateProjector.projectChromeRectToGlobal(
+        viewportX: 10, viewportY: 10, viewportWidth: 0, viewportHeight: 20,
+        screenX: 0, screenY: 0, outerHeight: 800, innerHeight: 720,
+        windowRect: winRect
+    )
+    check(rejected == nil, "GuideHUD: rejects zero-width target rect")
+
+    let screenVis = CoordinateSpace.globalRect(x: 0, y: 25, width: 1440, height: 875)
+    let offEdgeWin = CoordinateSpace.globalRect(x: 1380, y: 860, width: 400, height: 200)
+    let clampedPill = GuideCoordinateProjector.pillFrame(
+        windowRect: offEdgeWin, screenVisibleFrame: screenVis, pillSize: CGSize(width: 430, height: 180)
+    )
+    check(clampedPill.x >= 12 && (clampedPill.x + clampedPill.width) <= (screenVis.x + screenVis.width - 12) &&
+          (clampedPill.y + clampedPill.height) <= (screenVis.y + screenVis.height - 12),
+          "GuideHUD: pillFrame clamps cleanly inside visible screen bounds")
+
+    // 2b. Ultrawide window-locked docking, target-dodge & anti-jitter deadband
+    let ultrawide = CoordinateSpace.globalRect(x: 0, y: 25, width: 5120, height: 1415)
+    let rightChromeWin = CoordinateSpace.globalRect(x: 2419, y: 31, width: 1866, height: 1335)
+    let dockedPill = GuideCoordinateProjector.pillFrame(
+        windowRect: rightChromeWin, screenVisibleFrame: ultrawide,
+        pillSize: CGSize(width: 430, height: 190), avoidRect: nil
+    )
+    check(dockedPill.x >= rightChromeWin.x && dockedPill.maxX <= rightChromeWin.maxX &&
+          dockedPill.x > (rightChromeWin.x + rightChromeWin.width * 0.5),
+          "GuideHUD: docks top-right inside Chrome window on ultrawide display")
+
+    let topRightTarget = CoordinateSpace.globalRect(x: 3860, y: 140, width: 140, height: 42)
+    let dodgedPill = GuideCoordinateProjector.pillFrame(
+        windowRect: rightChromeWin, screenVisibleFrame: ultrawide,
+        pillSize: CGSize(width: 430, height: 190), avoidRect: topRightTarget
+    )
+    check(!dodgedPill.intersects(topRightTarget) && dodgedPill.y > topRightTarget.maxY,
+          "GuideHUD: auto-dodges to bottom-right when target overlaps top-right dock")
+
+    let baseRect = CoordinateSpace.globalRect(x: 100, y: 200, width: 120, height: 36)
+    let jitterRect = CoordinateSpace.globalRect(x: 101.2, y: 200.8, width: 120, height: 36)
+    let movedRect = CoordinateSpace.globalRect(x: 103.5, y: 200, width: 120, height: 36)
+    check(!GuideCoordinateProjector.rectDeltaExceeded(old: baseRect, new: jitterRect, threshold: 2.0),
+          "GuideHUD: suppresses sub-2px jitter")
+    check(GuideCoordinateProjector.rectDeltaExceeded(old: baseRect, new: movedRect, threshold: 2.0),
+          "GuideHUD: propagates movement exceeding 2px threshold")
+
+    // 3. Zero-`prototype` JS guard check on injected target/poll scripts
+    let locateValid: Bool = { if case .success = ChromeBridge.validateJavaScript(GuideCoordinateProjector.buildLocateTargetJS()) { return true }; return false }()
+    let pollValid: Bool = { if case .success = ChromeBridge.validateJavaScript(GuideCoordinateProjector.buildPollExpectJS()) { return true }; return false }()
+    check(locateValid && pollValid,
+          "GuideHUD: locate & poll JS pass ChromeBridge safety filter")
+
+    // 4. Restricted-page zero-JS guarantee
+    check(GuidePolicy.shouldSkipJS(restrictedFlag: true, url: "https://example.com", title: "Safe") == true,
+          "GuideHUD: restrictedFlag=true enforces zero-JS")
+    check(GuidePolicy.shouldSkipJS(restrictedFlag: false, url: "https://www.freelancer.com/deposit", title: "Add Funds") == true,
+          "GuideHUD: sensitive URL enforces zero-JS even if flag false")
+    check(GuidePolicy.shouldSkipJS(restrictedFlag: false, url: "https://www.freelancer.com/projects/data-extraction/Bulk-Apollo-Hunter-scraping/details", title: "Apollo") == false,
+          "GuideHUD: normal project page permits JS spotlight")
+
+    // 5. GuideExpect predicates
+    check(GuideExpect(urlLeaves: "/deposit").evaluate(url: "https://www.freelancer.com/dashboard", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == true,
+          "GuideHUD: url_leaves passes after leaving")
+    check(GuideExpect(urlLeaves: "/deposit").evaluate(url: "https://www.freelancer.com/deposit", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == false,
+          "GuideHUD: url_leaves stays false on page")
+    check(GuideExpect(urlContains: "success").evaluate(url: "https://example.com/checkout/success", pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: nil) == true,
+          "GuideHUD: url_contains matches")
+    check(GuideExpect(textContains: "bid placed").evaluate(url: nil, pageText: "Your bid placed cleanly!", selectorPresent: nil, domHash: nil, baselineDomHash: nil) == true,
+          "GuideHUD: text_contains matches case-insensitively")
+    check(GuideExpect(selectorAbsent: "a[href='/deposit']").evaluate(url: nil, pageText: nil, selectorPresent: false, domHash: nil, baselineDomHash: nil) == true,
+          "GuideHUD: selector_absent passes when gone")
+    check(GuideExpect(selectorAbsent: "a[href='/deposit']").evaluate(url: nil, pageText: nil, selectorPresent: true, domHash: nil, baselineDomHash: nil) == false,
+          "GuideHUD: selector_absent fails while present")
+    check(GuideExpect(domChanged: true).evaluate(url: nil, pageText: nil, selectorPresent: nil, domHash: "b2", baselineDomHash: "a1") == true,
+          "GuideHUD: dom_changed passes on hash drift")
+    check(GuideExpect(domChanged: true).evaluate(url: nil, pageText: nil, selectorPresent: nil, domHash: "a1", baselineDomHash: "a1") == false,
+          "GuideHUD: dom_changed fails when unchanged")
+    check(GuideExpect(domChanged: true).evaluate(url: nil, pageText: nil, selectorPresent: nil, domHash: nil, baselineDomHash: "a1") == false,
+          "GuideHUD: missing signal fails closed")
+
+    // 6. GuideStateMachine lifecycle
+    let steps = (try? GuideStep.parseList([
+        ["title": "Step One", "instruction": "Click A", "receipt": ["$20 balance"]],
+        ["title": "Step Two", "instruction": "Click B"],
+        ["title": "Step Three", "instruction": "Click C"]
+    ])) ?? []
+    check(steps.count == 3, "GuideHUD: parseList parses valid 3-step queue")
+    var sm = GuideStateMachine(steps: steps)
+    check(sm.activeIndex == 0 && !sm.isFinished && sm.statuses[0] == .active, "GuideHUD: initial state active at 0")
+    sm.markDone(by: .autoExpect)
+    check(sm.activeIndex == 1 && sm.statuses[0] == .done && sm.completedBy[0] == .autoExpect, "GuideHUD: autoExpect advances to step 2")
+    sm.markSkipped()
+    check(sm.activeIndex == 2 && sm.statuses[1] == .skipped, "GuideHUD: skip advances to step 3")
+    sm.goPrev()
+    check(sm.activeIndex == 1 && sm.statuses[1] == .active && sm.statuses[2] == .pending, "GuideHUD: goPrev restores step 2")
+    sm.markDone(by: .userDone)
+    sm.markDone(by: .userDone)
+    check(sm.isFinished && sm.completedCount == 3 && sm.skippedCount == 0, "GuideHUD: completes all 3 cleanly")
+    let statusDict = sm.toStatusDict(active: true, restrictedMode: false)
+    check((statusDict["finished"] as? Bool) == true && (statusDict["completed_count"] as? Int) == 3, "GuideHUD: status dict reports completion")
+
+    // 7. MCPServer cu_guide schema + strict unknown-arg rejection + cu.guide in ScriptEngine
+    let server = MCPServer(session: CUSession(startEventTap: false), profile: .full)
+    if let badResp = await server.handleJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cu_guide","arguments":{"action":"status","bogus_arg":1}}}"#),
+       let obj = JSONCodec.parseObject(Data(badResp.utf8)),
+       let res = obj["result"] as? [String: Any],
+       let content = res["content"] as? [[String: Any]],
+       let txt = content.first?["text"] as? String {
+        check(txt.contains("INVALID_PARAMS") && txt.contains("bogus_arg"), "GuideHUD: MCP rejects unknown cu_guide arg with INVALID_PARAMS")
+    } else {
+        check(false, "GuideHUD: MCP unknown-arg check returned unexpected response")
+    }
+    if let statusResp = await server.handleJSONLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cu_guide","arguments":{"action":"status"}}}"#),
+       let obj = JSONCodec.parseObject(Data(statusResp.utf8)),
+       let res = obj["result"] as? [String: Any],
+       let isErr = res["isError"] as? Bool {
+        check(!isErr, "GuideHUD: MCP cu_guide(status) succeeds cleanly")
+    } else {
+        check(false, "GuideHUD: MCP cu_guide(status) failed")
+    }
+    let testSess = CUSession(startEventTap: false)
+    let scResp = await testSess.callTool(name: "cu_script", args: ["code": "return cu.guide('status');"])
+    check(!scResp.isError && (scResp.payload["ok"] as? Bool) == true, "GuideHUD: cu.guide('status') works inside cu_script")
+
+    if let listResp = await server.handleJSONLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#),
+       let obj = JSONCodec.parseObject(Data(listResp.utf8)),
+       let res = obj["result"] as? [String: Any],
+       let tools = res["tools"] as? [[String: Any]],
+       let guideTool = tools.first(where: { ($0["name"] as? String) == "cu_guide" }),
+       let desc = guideTool["description"] as? String {
+        check(
+            desc.contains("Tandem Steplight") && desc.contains("Target Ring") && desc.contains("Step Card")
+                && !desc.contains("Co-Pilot HUD") && !desc.contains("Spotlight"),
+            "GuideHUD: cu_guide tool description uses Tandem Steplight naming"
+        )
+    } else {
+        check(false, "GuideHUD: tools/list did not return cu_guide description")
+    }
 }

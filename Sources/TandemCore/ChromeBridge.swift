@@ -5543,7 +5543,7 @@ public final class ChromeBridge {
 
     // MARK: - Internal Helpers
 
-    private static func isRestrictedOrSensitiveTab(title: String, url: String) -> Bool {
+    static func isRestrictedOrSensitiveTab(title: String, url: String) -> Bool {
         if case .failure = validateTargetURL(url) {
             return true
         }

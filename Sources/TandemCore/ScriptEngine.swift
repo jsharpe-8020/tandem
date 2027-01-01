@@ -367,6 +367,7 @@ public final class ScriptEngine {
             chromeFill: function(fields, opts) { var o = Object.assign({}, opts || {}); o.action = "fill_fields"; o.fields = fields; return call("cu_chrome", o); },
             filePick: function(a) { return call("cu_file_pick", a || {}); },
             system: function(a) { return call("cu_system", typeof a === "string" ? { action: a } : (a || {})); },
+            guide: function(a) { return call("cu_guide", typeof a === "string" ? { action: a } : (a || {})); },
             release: function(a) { return call("cu_release", a || {}); }
           });
         })();

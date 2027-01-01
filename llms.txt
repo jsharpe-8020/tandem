@@ -1,4 +1,4 @@
-# Tandem (v3.4.1)
+# Tandem (v3.6.0)
 
 > Native macOS computer use engine and zero-focus Google Chrome bridge over MCP. Zero external dependencies. MIT licensed. Formerly `agy-cu`.
 
@@ -9,6 +9,7 @@
 - **Two-Player Mac coexistence (`cu_scope`)**: background mode (`AXPress`/`AXSetValue`/`postToPid`), cross-process foreground lock, `send_to_back`, occlusion fail-closed (`WINDOW_OCCLUDED`), and sub-20 ms hardware `Esc-Esc` hard kill.
 - **Transactional batching (`cu_run`, `cu_script`)**: collapses sequential UI steps into one turn with postcondition predicates and `PlanCache`.
 - **Safety & controls**: state-bound single-use `confirm_token` approvals (`approve`/`deny`), `idempotency_key` + tri-state `dispatch_status`, prompt-injection scrubbing and taint escalation, per-app TCC reach checks, and out-of-process stuck-key crash reaper (`--grip-helper`).
+- **Tandem Steplight (`cu_guide` / `tandem --cli steplight`, alias `guide`)**: click-through Target Ring, draggable Warm Paper Step Card, pre-commit receipt pills, zero-JS privacy protection on billing/auth pages (`Private · no JS`), and self-advancing `expect` predicates (`--steplight` helper, alias `--guide-hud`).
 - **Multi-agent & local analytics**: `ResourceLeaseTable` with `proc_pidinfo` owner attribution, Unix-socket daemon (`--daemon` / `--connect`), sanitized hostname-only telemetry (`~/.local/share/tandem/telemetry/events.jsonl`), conservative net-savings accounting, and Warm Paper dashboard (`tandem --cli dashboard`).
 
 ## Install
@@ -20,7 +21,7 @@
 
 ## CLI
 
-`tandem install`, `tandem uninstall`, `tandem --profile full|minimal`, `tandem --daemon`, `tandem --connect [--autostart]`, `tandem --cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>`
+`tandem install`, `tandem uninstall`, `tandem --profile full|minimal`, `tandem --daemon`, `tandem --connect [--autostart]`, `tandem --cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>|steplight --spec <json>`
 
 ## Benchmarks
 
@@ -31,7 +32,7 @@
 - AX tree snapshot: `8.71 ms` p50 (`N=200`)
 - Live unscripted D1 divergence: `3.33x` faster wall p50, `-46.7%` output tokens (`6/6` vs `5/6`)
 - Held-out safety faults: `13/13` passed
-- Unit test suite (`make test`): `727/727` passed, `0` failed
+- Unit test suite (`make test`): `889/889` passed, `0` failed
 - Energy & memory benchmark: `make bench-energy` (`benchmarks/bench_energy.py`)
 
 ## Links

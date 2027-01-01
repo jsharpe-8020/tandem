@@ -311,9 +311,9 @@ def main() -> int:
         print(f"ERROR: binary not found at {args.binary}", file=sys.stderr)
         return 1
 
-    run_profile_checks(args.binary, "full", 16)
+    run_profile_checks(args.binary, "full", 17)
     run_profile_checks(args.binary, "minimal", 4)
-    print("PROFILES_PASS full=16 minimal=4")
+    print("PROFILES_PASS full=17 minimal=4")
     run_soak_and_downloads(args.binary)
     if not args.no_headless:
         run_live_headless_checks(args.binary)

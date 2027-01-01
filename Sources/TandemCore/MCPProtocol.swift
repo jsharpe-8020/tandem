@@ -15,7 +15,7 @@ public enum MCPToolProfile: String, Sendable {
 public final class MCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
     public static let serverName = "tandem"
-    public static let serverVersion = "3.4.1"
+    public static let serverVersion = "3.6.0"
 
     public static let minimalToolNames: Set<String> = [
         "cu_observe",
@@ -59,7 +59,7 @@ public final class MCPServer: @unchecked Sendable {
             case "cu_observe":
                 compact["description"] = "Observe scoped window (ax, image, ocr, both)."
             case "cu_script":
-                compact["description"] = "Run sandboxed JSC script with cu.* (all 16 tools)."
+                compact["description"] = "Run sandboxed JSC script with cu.* (all 17 tools)."
             case "cu_chrome":
                 compact["description"] = "Direct Chrome bridge (tabs, nav, extract, eval, upload, errors)."
             case "cu_release":
@@ -486,6 +486,29 @@ public final class MCPServer: @unchecked Sendable {
                         "dry_run": ["type": "boolean", "description": "Classify risk_tier and check preconditions without executing."],
                         "confirm_token": ["type": "string", "description": "Single-use approval_id for an approved CONFIRM_REQUIRED call."],
                         "idempotency_key": ["type": "string", "description": "Optional key preventing duplicate dispatch or uncertain replay."]
+                    ],
+                    "required": ["action"]
+                ]
+            ],
+            [
+                "name": "cu_guide",
+                "description": "Tandem Steplight: display a native macOS click-through Target Ring and Warm Paper Step Card guiding the human step-by-step across Chrome tabs or macOS apps with zero focus steal, on-glass pre-commit receipts, zero-JS privacy protection on restricted billing/auth pages, and self-advancing expect predicates.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "enum": ["start", "status", "next", "stop"],
+                            "description": "Steplight session action."
+                        ],
+                        "steps": [
+                            "type": "array",
+                            "description": "Ordered step queue for action:'start' (max 25). Each item: {id?, title, instruction, tab_id?, url_contains?, selector?, target_text?, target_label?, app?, bundle_id?, window_id?, receipt?: string[], warning?, expect?: {url_leaves?, url_contains?, text_contains?, selector_absent?, dom_changed?}}.",
+                            "items": ["type": "object"]
+                        ],
+                        "step_index": ["type": "integer", "minimum": 0, "description": "Optional 0-based step index for action:'next'."],
+                        "wait": ["type": "boolean", "description": "For action:'start': block until all steps complete, user stops, or timeout_ms expires (default false)."],
+                        "timeout_ms": ["type": "integer", "minimum": 1000, "maximum": 1800000, "description": "Max wait duration in ms when wait:true (default 600000)."]
                     ],
                     "required": ["action"]
                 ]

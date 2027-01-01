@@ -47,6 +47,12 @@ struct TandemEntrypoint {
             exit(0)
         }
 
+        // Out-of-process Tandem Steplight (click-through Target Ring & Warm Paper Step Card) helper.
+        if args.contains("--steplight") || args.contains("--guide-hud") {
+            GuideHUDRunner.runMainLoop()
+            exit(0)
+        }
+
         Task {
             await runAsyncMain(args: args)
         }
@@ -420,8 +426,29 @@ struct TandemEntrypoint {
                 let report = installer.uninstall(purge: purge, dryRun: dryRun)
                 stdoutWriter.writeLine(asJSON ? JSONCodec.stringify(report.toDict(), pretty: true) : report.formatText())
                 exit(report.ok ? 0 : 1)
+            case "steplight", "guide":
+                guard let specPath = flagValue(args, name: "--spec") else {
+                    writeStderr("Usage: tandem --cli steplight --spec <path-to-json> [--timeout-ms <ms>] (alias: guide)")
+                    exit(2)
+                }
+                let expanded = (specPath as NSString).expandingTildeInPath
+                guard let data = FileManager.default.contents(atPath: expanded),
+                      let obj = JSONCodec.parseObject(data) else {
+                    stdoutWriter.writeLine(JSONCodec.stringify(["ok": false, "error_code": "INVALID_PARAMS", "message": "Could not read JSON spec at '\(expanded)'."], pretty: true))
+                    exit(1)
+                }
+                let timeoutMs = flagValue(args, name: "--timeout-ms").flatMap(Int.init) ?? ((obj["timeout_ms"] as? NSNumber)?.intValue ?? 1_200_000)
+                let guideArgs: [String: Any] = [
+                    "action": "start",
+                    "steps": obj["steps"] ?? [],
+                    "wait": true,
+                    "timeout_ms": timeoutMs
+                ]
+                let resp = await session.callTool(name: "cu_guide", args: guideArgs)
+                stdoutWriter.writeLine(JSONCodec.stringify(resp.payload, pretty: true))
+                exit(resp.isError ? 1 : 0)
             default:
-                writeStderr("Usage: tandem [install [--dry-run] [--with-daemon] [--no-launchd] [--json]|uninstall [--purge] [--dry-run] [--no-launchd] [--json]] [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>|install|uninstall]")
+                writeStderr("Usage: tandem [install [--dry-run] [--with-daemon] [--no-launchd] [--json]|uninstall [--purge] [--dry-run] [--no-launchd] [--json]] [--profile full|minimal] [--daemon [--node-port <p>]|--connect [--autostart]] [--socket <path>] [--cli status|doctor|apps|reap|replay|export-fault|export-trajectory|insights|dashboard|recipes|approvals|approve <id>|deny <id>|steplight --spec <json>|install|uninstall]")
                 exit(2)
             }
         }
