@@ -322,7 +322,7 @@ public final class CUSession {
     public func requestCancel() {
         stateLock.withLock { cancelFlag = true }
         scriptEngine.requestCancel()
-        _ = guideManager.stop(reason: "cancelled")
+        guideManager.stop(reason: "cancelled")
     }
 
     public func clearCancel() {

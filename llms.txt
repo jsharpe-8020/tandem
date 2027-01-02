@@ -32,7 +32,7 @@
 - AX tree snapshot: `8.71 ms` p50 (`N=200`)
 - Live unscripted D1 divergence: `3.33x` faster wall p50, `-46.7%` output tokens (`6/6` vs `5/6`)
 - Held-out safety faults: `13/13` passed
-- Unit test suite (`make test`): `889/889` passed, `0` failed
+- Unit test suite (`make test`): `909/909` passed, `0` failed
 - Energy & memory benchmark: `make bench-energy` (`benchmarks/bench_energy.py`)
 
 ## Links

@@ -3,7 +3,7 @@ name: computer-use
 description: Native macOS computer use and Google Chrome browser control via Tandem (formerly agy-cu) MCP (AX-first perception, ScreenCaptureKit, transactional cu_run micro-VM, background Chrome bridge with zero-focus upload_file, cross-process foreground lock, and NSOpenPanel picker). Activate automatically whenever a task involves Google Chrome, open browser tabs, logged-in websites (X, LinkedIn, Gmail, Notion, Cal.com, GitHub web UI, dashboards), uploading or attaching files, posting, clicking/typing in web or macOS apps, or reading live UI on macOS — even when the user does not mention Tandem or agy-cu.
 ---
 
-# Native macOS Computer Use (`Tandem` v3.4.0, formerly `agy-cu`)
+# Native macOS Computer Use (`Tandem` v3.6.1, formerly `agy-cu`)
 
 ## When to Use Automatically
 

@@ -4315,7 +4315,7 @@ private func runV34TelemetryAndRLTests() async {
     nestStore.recordToolCall(tool: "cu_script", ok: true, timingMs: 420)
     nestStore.recordSessionSummary(reason: "first_release")
     nestStore.recordSessionSummary(reason: "dup_release_should_skip")
-    Thread.sleep(forTimeInterval: 0.06)
+    try? await Task.sleep(nanoseconds: 60_000_000)
     nestStore.recordToolCall(tool: "cu_status", ok: true, timingMs: 500)
     nestStore.recordSessionSummary(reason: "second_release")
     nestStore.flush(timeoutSec: 2.0)
@@ -6526,4 +6526,17 @@ private func runV36GuideHUDTests() async {
     let clampedDraggedPill = GuideCoordinateProjector.anchoredPillFrame(anchorTopLeft: CGPoint(x: 2000, y: -500), userOffset: .zero, pillSize: cardSize, screenVisibleAppKit: scrVisNs)
     check(clampedDraggedPill.maxX <= scrVisNs.maxX - 11.9 && clampedDraggedPill.minY >= scrVisNs.minY + 11.9,
           "GuideHUD: v3.6.1 anchoredPillFrame clamps inside visible screen")
+    check(abs(pillA.origin.x - 140.0) < 0.01 && abs(pillA.origin.y - 630.0) < 0.01,
+          "GuideHUD: v3.6.1 anchoredPillFrame applies exact signed userOffset")
+    let clampedTopLeft = GuideCoordinateProjector.anchoredPillFrame(anchorTopLeft: CGPoint(x: -500, y: 1500), userOffset: .zero, pillSize: cardSize, screenVisibleAppKit: scrVisNs)
+    check(clampedTopLeft.minX >= scrVisNs.minX + 11.9 && clampedTopLeft.maxY <= scrVisNs.maxY - 11.9,
+          "GuideHUD: v3.6.1 anchoredPillFrame clamps left and top edges")
+    let anchorNil = GuideCoordinateProjector.appKitAnchorTopLeft(windowRect: nil, screenVisibleFrame: scrVis, primaryScreenHeight: 900)
+    check(abs(anchorNil.x - scrVis.x) < 0.01 && abs(anchorNil.y - 875.0) < 0.01,
+          "GuideHUD: v3.6.1 appKitAnchorTopLeft falls back to screenVisibleFrame when windowRect is nil")
+    let negG = GlobalRect(x: 10, y: 20, width: -10, height: -5)
+    let negW = WindowRect(x: 10, y: 20, width: -10, height: -5)
+    let negI = ImageRect(x: 10, y: 20, width: -10, height: -5)
+    check(negG.width == 0 && negG.height == 0 && negW.width == 0 && negW.height == 0 && negI.width == 0 && negI.height == 0,
+          "Coordinates: v3.6.1 public rect inits clamp negative width/height to zero")
 }
